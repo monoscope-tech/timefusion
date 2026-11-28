@@ -563,7 +563,7 @@ insert(project_id, table_name, batches)
 ## Key Configuration (via environment)
 
 - `AWS_S3_BUCKET`, `AWS_S3_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`
-- `PGWIRE_PORT` (default 5432)
+- `PGWIRE_PORT` (default 5432), `PGWIRE_HOST` (bind IP, default `0.0.0.0`; `::` for dual-stack)
 - `GRPC_PORT` (default 50051), `GRPC_TOKEN` (optional bearer token; if unset, gRPC ingest is open)
 - `TIMEFUSION_DATA_DIR` (base directory for WAL and cache, default `./data`)
 - `TIMEFUSION_FLUSH_INTERVAL_SECS` (default 60; `.env` sets 300), `TIMEFUSION_BUFFER_MAX_MEMORY_MB` (default 4096), `TIMEFUSION_BUCKET_DURATION_SECS` (default 300)

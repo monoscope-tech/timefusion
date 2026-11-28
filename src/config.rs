@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeSet, HashMap},
+    net::{IpAddr, Ipv4Addr},
     num::NonZeroUsize,
     path::PathBuf,
     sync::{
@@ -1351,6 +1352,8 @@ pub struct CoreConfig {
     pub timefusion_data_dir: PathBuf,
     #[serde_inline_default(5432)]
     pub pgwire_port: u16,
+    #[serde_inline_default(IpAddr::V4(Ipv4Addr::UNSPECIFIED))]
+    pub pgwire_host: IpAddr,
     #[serde_inline_default("timefusion".to_string())]
     pub timefusion_table_prefix: String,
     #[serde(default)]
@@ -2681,6 +2684,7 @@ mod tests {
     fn test_default_config() {
         let config = AppConfig::default();
         assert_eq!(config.core.pgwire_port, 5432);
+        assert_eq!(config.core.pgwire_host.to_string(), "0.0.0.0");
         assert_eq!(config.buffer.timefusion_flush_interval_secs, 60);
         assert_eq!(config.buffer.timefusion_bucket_duration_secs, 300);
         // Unset WAL byte-threshold = derive (AppConfig::effective_wal_max_unflushed_bytes).
