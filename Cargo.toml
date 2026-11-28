@@ -111,7 +111,7 @@ parquet-variant = "59"
 # identical to Postgres's jsonpath parser — accepts/rejects the same grammar —
 # so jsonb_path_exists matches Timescale by construction. Replaces serde_json_path
 # (RFC 9535), which cannot parse the PG dialect (`? (@ ..)`, like_regex, etc.).
-sql-json-path = "0.1"
+sql-json-path = "0.2"
 base64 = "0.22"
 aes-gcm = "0.10"
 tantivy = "0.22"

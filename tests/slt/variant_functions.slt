@@ -146,6 +146,15 @@ SELECT jsonb_path_exists('{"a": 1}', '$.b');
 ----
 false
 
+# .datetime() compares instants, not strings: monoscope's KQL compiles `events[*].ts > ago(1h)` to this
+# shape, and a whole-second "…00Z" must not sort after "…00.5Z". An unparseable item is unknown, not an error.
+query BBB
+SELECT jsonb_path_exists(json_to_variant('[{"ts": "2026-11-28T12:00:00Z"}]'), '$[*]."ts" ? (@.datetime() > "2026-11-28T12:00:00.5Z".datetime())'),
+       jsonb_path_exists(json_to_variant('[{"ts": "bad"}, {"ts": "2026-11-28T12:00:00.75Z"}]'), '$[*]."ts" ? (@.datetime() > "2026-11-28T12:00:00.5Z".datetime())'),
+       jsonb_path_exists(json_to_variant('[{"ts": "2026-11-28T13:00:00+01:00"}]'), '$[*]."ts" ? (@.datetime() == "2026-11-28T12:00:00Z".datetime())');
+----
+false true true
+
 # === PostgreSQL-style Arrow Operators on Variant ===
 
 # Test -> operator (returns Variant)
