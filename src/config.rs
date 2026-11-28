@@ -1279,6 +1279,11 @@ pub struct AwsConfig {
     /// never silently re-sent; `probe_commit_landed` decides the outcome.
     #[serde(default)]
     pub timefusion_s3_log_request_timeout: Option<String>,
+    /// Storage class for every object TimeFusion creates (PUT and multipart),
+    /// passed verbatim so provider-defined names work. Unset or empty keeps the
+    /// bucket default.
+    #[serde(default)]
+    pub timefusion_s3_storage_class: Option<String>,
 }
 
 /// Warm-connection pool size per host, shared by both object-store client

@@ -1953,11 +1953,83 @@ impl ObjectStore for RequestClassRouter {
     }
 }
 
+/// Stamps `x-amz-storage-class` on object-creating requests only (PUT and
+/// CreateMultipartUpload). A client default header would also ride on
+/// GET/HEAD/LIST/DELETE, which S3-compatible providers may reject.
+#[derive(Debug, derive_more::Display)]
+#[display("StorageClassStore({class}, {inner})")]
+pub struct StorageClassStore {
+    pub inner: Arc<dyn ObjectStore>,
+    pub class: String,
+}
+
+impl StorageClassStore {
+    fn stamp(&self, attributes: &mut Attributes) {
+        attributes.insert(object_store::Attribute::StorageClass, self.class.clone().into());
+    }
+}
+
+#[async_trait]
+impl ObjectStore for StorageClassStore {
+    async fn put_opts(&self, location: &Path, payload: PutPayload, mut opts: PutOptions) -> ObjectStoreResult<PutResult> {
+        self.stamp(&mut opts.attributes);
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(&self, location: &Path, mut opts: PutMultipartOptions) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
+        self.stamp(&mut opts.attributes);
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> ObjectStoreResult<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> ObjectStoreResult<Vec<Bytes>> {
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(&self, locations: BoxStream<'static, ObjectStoreResult<Path>>) -> BoxStream<'static, ObjectStoreResult<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(&self, prefix: Option<&Path>, offset: &Path) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> ObjectStoreResult<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> ObjectStoreResult<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use object_store::{ObjectStoreExt, memory::InMemory};
 
     use super::*;
+
+    #[tokio::test]
+    async fn storage_class_store_stamps_puts_and_multipart() -> anyhow::Result<()> {
+        let mem = Arc::new(InMemory::new());
+        let store = StorageClassStore { inner: mem.clone(), class: "STANDARD_IA".into() };
+        let (single, multi) = (Path::from("a.parquet"), Path::from("b.parquet"));
+        store.put(&single, Bytes::from_static(b"x").into()).await?;
+        let mut upload = store.put_multipart(&multi).await?;
+        upload.put_part(Bytes::from_static(b"y").into()).await?;
+        upload.complete().await?;
+        for path in [&single, &multi] {
+            assert_eq!(mem.get(path).await?.attributes.get(&object_store::Attribute::StorageClass).map(|v| v.as_ref()), Some("STANDARD_IA"));
+        }
+        Ok(())
+    }
 
     /// The in-flight guard is released and the latency recorded whether a
     /// real-store request completes or is cancelled mid-flight.
