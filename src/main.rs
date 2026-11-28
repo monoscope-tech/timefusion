@@ -15,7 +15,10 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[unsafe(export_name = "malloc_conf")]
 pub static MALLOC_CONF: &[u8] = b"prof:true,prof_active:false,lg_prof_sample:19,lg_prof_interval:35,prof_prefix:/app/data/timefusion/profiles/jeprof,background_thread:true,dirty_decay_ms:10000,muzzy_decay_ms:10000\0";
 
-use std::sync::Arc;
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::Arc,
+};
 
 use anyhow::Context;
 use datafusion_postgres::ServerOptions;
@@ -91,7 +94,24 @@ fn main() -> anyhow::Result<()> {
 /// PGWire error remains unhealthy.
 fn run_pgwire_healthcheck() -> anyhow::Result<()> {
     let port = std::env::var("TIMEFUSION_PGWIRE_PORT").or_else(|_| std::env::var("PGWIRE_PORT")).ok().and_then(|v| v.parse::<u16>().ok()).unwrap_or(5432);
-    pgwire_ready_at(([127, 0, 0, 1], port).into())
+    let host = std::env::var("PGWIRE_HOST").ok().and_then(|v| v.parse().ok()).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    pgwire_ready_at((probe_ip(host), port).into())
+}
+
+fn probe_ip(bind: IpAddr) -> IpAddr {
+    match bind {
+        IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
+        IpAddr::V6(ip) if ip.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
+    }
+}
+
+/// `bind_listener` parses `"{host}:{port}"`, so IPv6 needs brackets.
+fn listener_host(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    }
 }
 
 /// Per-operation deadline for the readiness probe; worst case is 3x this
@@ -438,7 +458,7 @@ async fn async_main(cfg: &'static AppConfig) -> anyhow::Result<()> {
     // recovery). Clients connecting in that window get SQLSTATE 57P03
     // ("starting up") from the early-bind responder instead of ECONNREFUSED,
     // which standard drivers retry on cleanly.
-    let pg_opts = ServerOptions::new().with_host("0.0.0.0".to_string()).with_port(cfg.core.pgwire_port);
+    let pg_opts = ServerOptions::new().with_host(listener_host(cfg.core.pgwire_host)).with_port(cfg.core.pgwire_port);
     let pg_listener = datafusion_postgres::bind_listener(pg_opts.host(), *pg_opts.port(), *pg_opts.backlog()).await?;
     let early_shutdown = tokio_util::sync::CancellationToken::new();
     let early_task = tokio::spawn({
@@ -1081,6 +1101,19 @@ mod healthcheck_tests {
     fn error_frame(code: &[u8]) -> Vec<u8> {
         let payload = [&b"C"[..], code, &[0, 0]].concat();
         [&b"E"[..], &((payload.len() + 4) as u32).to_be_bytes(), &payload[..]].concat()
+    }
+
+    #[test_case::test_case("0.0.0.0" => "127.0.0.1" ; "ipv4 wildcard probes ipv4 loopback")]
+    #[test_case::test_case("::" => "::1" ; "ipv6 wildcard probes ipv6 loopback")]
+    #[test_case::test_case("fd00::5" => "fd00::5" ; "specific address probes itself")]
+    fn probe_targets_a_reachable_address(bind: &str) -> String {
+        super::probe_ip(bind.parse().unwrap()).to_string()
+    }
+
+    #[test_case::test_case("0.0.0.0" ; "ipv4")]
+    #[test_case::test_case("::" ; "ipv6")]
+    fn listener_host_parses_as_a_socket_addr(ip: &str) {
+        assert!(format!("{}:5432", super::listener_host(ip.parse().unwrap())).parse::<std::net::SocketAddr>().is_ok());
     }
 
     #[test_case::test_case(vec![b'R'] => true ; "authentication request")]

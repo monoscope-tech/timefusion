@@ -23,6 +23,7 @@ six cron fields: `sec min hour dom mon dow`.
 | Variable                          | Default      | Description |
 | --------------------------------- | ------------ | ----------- |
 | `PGWIRE_PORT`                     | `5432`       | PostgreSQL wire protocol port. |
+| `PGWIRE_HOST`                     | `0.0.0.0`    | PostgreSQL wire bind address (IP literal). `::` serves IPv6 and IPv4 when `net.ipv6.bindv6only=0`, the Linux default; the healthcheck probes the matching loopback. |
 | `PGWIRE_USER`                     | `postgres`   | pgwire username. |
 | `PGWIRE_PASSWORD`                 | —            | pgwire password (required unless insecure auth is allowed). |
 | `TIMEFUSION_ALLOW_INSECURE_AUTH`  | `false`      | Allow PGWire startup without a password for local development. |

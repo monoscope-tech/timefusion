@@ -244,6 +244,7 @@ TimeFusion is configured entirely through environment variables.
 | Variable      | Description                   | Default |
 | ------------- | ----------------------------- | ------- |
 | `PGWIRE_PORT` | PostgreSQL wire protocol port | `5432`  |
+| `PGWIRE_HOST` | PostgreSQL wire bind address (IP literal). `::` serves IPv6 and IPv4 when `net.ipv6.bindv6only=0`, the Linux default | `0.0.0.0` |
 
 **Write buffer & flushing**
 
