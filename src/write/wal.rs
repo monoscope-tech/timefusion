@@ -1484,7 +1484,7 @@ pub(crate) fn write_atomic_with(target: &Path, durable: bool, write: impl FnOnce
         (|| {
             let mut f = std::fs::File::create(&tmp)?;
             write(&mut f)?;
-            if durable { f.sync_all() } else { Ok(()) }
+            if durable { f.sync_data() } else { Ok(()) }
         })()
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
