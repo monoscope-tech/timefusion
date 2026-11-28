@@ -17,7 +17,7 @@ six cron fields: `sec min hour dom mon dow`.
 | `AWS_ALLOW_HTTP`                | —                          | Set `true` to allow plain HTTP (local MinIO). |
 | `TIMEFUSION_S3_CONNECT_TIMEOUT` | `60s`                      | TCP/TLS connect bound (humantime; bare numbers are read as seconds). |
 | `TIMEFUSION_S3_REQUEST_TIMEOUT` | `900s`                     | Total per-request bound; must exceed the time to PUT one large multipart part under load. |
-| `TIMEFUSION_S3_STORAGE_CLASS`   | —                          | Storage class for new objects (PUT, multipart, compaction output), sent verbatim as `x-amz-storage-class`, e.g. `STANDARD_IA` or a provider-defined name. Unset keeps the bucket default. |
+| `TIMEFUSION_S3_STORAGE_CLASS`   | —                          | Storage class for new objects (PUT, multipart, compaction output), sent verbatim as `x-amz-storage-class`, e.g. `STANDARD_IA` or a provider-defined name. Unset keeps the bucket default. Copy destinations (delta-rs `rename_if_not_exists` commits on stores without conditional put) get the bucket default. Classes with minimum size/duration billing (e.g. `STANDARD_IA`) also apply to small `_delta_log` and short-lived compaction files. |
 
 ## Server
 

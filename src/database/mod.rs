@@ -4885,8 +4885,8 @@ impl Database {
         let builder = builder.with_endpoint(endpoint).with_allow_http(endpoint.starts_with("http://"));
 
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(builder.build()?);
-        Ok(match self.config.aws.timefusion_s3_storage_class.clone().filter(|c| !c.is_empty()) {
-            Some(class) => Arc::new(crate::storage::StorageClassStore { inner: s3, class }),
+        Ok(match self.config.aws.timefusion_s3_storage_class.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+            Some(class) => Arc::new(crate::storage::StorageClassStore { inner: s3, class: class.to_owned() }),
             None => s3,
         })
     }
