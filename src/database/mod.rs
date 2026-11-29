@@ -780,6 +780,126 @@ type RollupSourceKey = (String, String, String);
 type RollupCoverageKey = (String, String, String, String);
 type RollupSliceCoverageKey = (String, String, String, i64, i64);
 
+/// Rollup slice coverage, plus each `(project, source)`'s keys in order. Reads deref to the
+/// map; mutations go through the shadowing methods below, which keep the index in step, so
+/// the per-insert invalidation can visit one project's slices instead of every slice held.
+/// The index is written before the map on insert and after it on removal, and neither lock
+/// is held across the other.
+/// One `(project, source)`'s slices as `(start, end, tier)`.
+type SlicesOf = std::collections::BTreeSet<(i64, i64, String)>;
+
+#[derive(Debug)]
+struct CoverageBySource<V = RollupCoverage> {
+    map: dashmap::DashMap<RollupSliceCoverageKey, V>,
+    index: dashmap::DashMap<(String, String), SlicesOf>,
+}
+
+impl<V> Default for CoverageBySource<V> {
+    fn default() -> Self {
+        Self { map: Default::default(), index: Default::default() }
+    }
+}
+
+impl<V> std::ops::Deref for CoverageBySource<V> {
+    type Target = dashmap::DashMap<RollupSliceCoverageKey, V>;
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl<V> CoverageBySource<V> {
+    fn split(key: &RollupSliceCoverageKey) -> ((String, String), (i64, i64, String)) {
+        ((key.0.clone(), key.1.clone()), (key.3, key.4, key.2.clone()))
+    }
+
+    fn unindex(&self, key: &RollupSliceCoverageKey) {
+        let (pair, slice) = Self::split(key);
+        self.index.remove_if_mut(&pair, |_, slices| {
+            slices.remove(&slice);
+            slices.is_empty()
+        });
+    }
+
+    fn insert(&self, key: RollupSliceCoverageKey, value: V) -> Option<V> {
+        let (pair, slice) = Self::split(&key);
+        self.index.entry(pair).or_default().insert(slice);
+        self.map.insert(key, value)
+    }
+
+    fn remove(&self, key: &RollupSliceCoverageKey) -> Option<(RollupSliceCoverageKey, V)> {
+        self.map.remove(key).inspect(|_| self.unindex(key))
+    }
+
+    fn remove_if(&self, key: &RollupSliceCoverageKey, f: impl FnOnce(&RollupSliceCoverageKey, &V) -> bool) -> Option<(RollupSliceCoverageKey, V)> {
+        self.map.remove_if(key, f).inspect(|_| self.unindex(key))
+    }
+
+    fn retain(&self, mut f: impl FnMut(&RollupSliceCoverageKey, &mut V) -> bool) {
+        let mut dropped = vec![];
+        self.map.retain(|key, value| {
+            let keep = f(key, value);
+            if !keep {
+                dropped.push(key.clone());
+            }
+            keep
+        });
+        dropped.iter().for_each(|key| self.unindex(key));
+    }
+
+    #[cfg(test)]
+    fn clear(&self) {
+        self.map.clear();
+        self.index.clear();
+    }
+
+    /// `(project, source)`'s keys, ordered by slice start: the hot paths' view.
+    fn keys_in(&self, project: &str, source: &str) -> Vec<RollupSliceCoverageKey> {
+        self.index
+            .get(&(project.to_owned(), source.to_owned()))
+            .map(|slices| slices.iter().map(|(start, end, tier)| (project.to_owned(), source.to_owned(), tier.clone(), *start, *end)).collect())
+            .unwrap_or_default()
+    }
+
+    /// [`Self::retain`] over one `(project, source)`.
+    fn retain_in(&self, project: &str, source: &str, mut keep: impl FnMut(&RollupSliceCoverageKey) -> bool) {
+        for key in self.keys_in(project, source).into_iter().filter(|key| !keep(key)) {
+            self.remove(&key);
+        }
+    }
+}
+
+#[cfg(test)]
+mod coverage_by_source_tests {
+    use super::*;
+
+    /// The per-insert invalidation must visit only its own `(project, source)`, and every
+    /// mutation must leave the index naming exactly the map's keys.
+    #[test]
+    fn scoped_invalidation_visits_one_pair_and_the_index_tracks_the_map() {
+        let coverage = CoverageBySource::<u32>::default();
+        let key = |p: usize, start: i64| (format!("p{p}"), "logs".to_owned(), "1m".to_owned(), start, start + 60);
+        for p in 0..100 {
+            (0..10).for_each(|s| {
+                coverage.insert(key(p, s * 60), 0);
+            });
+        }
+        let mut visited = 0;
+        coverage.retain_in("p7", "logs", |k| {
+            visited += 1;
+            k.3 >= 300
+        });
+        assert_eq!(visited, 10, "only p7's slices are visited, not all 1,000");
+        coverage.remove_if(&key(8, 0), |_, _| true);
+        coverage.retain(|k, _| k.0 != "p9");
+        let indexed = |c: &CoverageBySource<u32>| (0..100).flat_map(|p| c.keys_in(&format!("p{p}"), "logs")).collect::<std::collections::BTreeSet<_>>();
+        let held = coverage.iter().map(|e| e.key().clone()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(indexed(&coverage), held);
+        assert_eq!(held.len(), 1_000 - 5 - 1 - 10);
+        coverage.clear();
+        assert!(indexed(&coverage).is_empty());
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RollupOutputEvidence {
     /// No publication count. Date summaries still require independent slice output proof.
@@ -2718,7 +2838,7 @@ pub struct Database {
     /// producer**: permanently empty, so date-level routing falls through to
     /// `rollup_slice_coverage`.
     rollup_coverage: Arc<dashmap::DashMap<RollupCoverageKey, RollupCoverage>>,
-    rollup_slice_coverage: Arc<dashmap::DashMap<RollupSliceCoverageKey, RollupCoverage>>,
+    rollup_slice_coverage: Arc<CoverageBySource>,
     /// Witnesses carried across row-dropping rewrites, by slice and build `(generation,
     /// source_fp)`; persisted so recovery can apply them over the tier tags.
     rollup_carried_witnesses: Arc<dashmap::DashMap<RollupSliceCoverageKey, crate::storage::StoredCarriedWitness>>,

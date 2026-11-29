@@ -2186,9 +2186,17 @@ impl TantivyIndexService {
 
     /// Cover a rewrite's outputs from its inputs' indexes: carried when few enough, else merged.
     /// A merge failure only costs the caller's rebuild. `output_rows`, when known, bounds drift.
-    pub async fn carry_forward(&self, table: &str, project_id: &str, removed: &[String], added: &[String], output_rows: Option<u64>) -> Result<bool> {
+    /// A `converged` output is not merged: neither form keeps physical ordinals, and backfill
+    /// rebuilds converged files for them, so the caller's direct rebuild is the single pass.
+    pub async fn carry_forward(
+        &self, table: &str, project_id: &str, removed: &[String], added: &[String], output_rows: Option<u64>, converged: bool,
+    ) -> Result<bool> {
         if self.carry_forward_after_compaction(table, project_id, removed, added).await? {
             return Ok(true);
+        }
+        if converged {
+            info!(table, project_id, reason = "converged", event = "tantivy_merge_declined");
+            return Ok(false);
         }
         Ok(self
             .merge_forward_after_compaction(table, project_id, removed, added, output_rows)

@@ -4976,9 +4976,8 @@ impl Database {
                 self.rollup_backoff.remove(&key);
             }
         }
-        self.rollup_slice_coverage.retain(|(project, table, _, start, end), _| {
-            project != project_id || table != source || !ranges.iter().any(|(dirty_start, dirty_end)| *start < *dirty_end && *end > *dirty_start)
-        });
+        self.rollup_slice_coverage
+            .retain_in(project_id, source, |(.., start, end)| !ranges.iter().any(|(dirty_start, dirty_end)| *start < *dirty_end && *end > *dirty_start));
         // Becomes durable in `commit_journal`, which the caller MUST reach before
         // acknowledging the write.
         self.mint_invalidations(project_id, source, date, Some(&ranges), true).map_err(std::io::Error::other)
@@ -5020,7 +5019,7 @@ impl Database {
             self.mint_maintenance_hours(&key.0, &key.1, &key.2, crate::rollup::ALL_HOURS, true)?;
         }
         self.rollup_coverage.retain(|(project, table, _, _), _| project != project_id || table != source);
-        self.rollup_slice_coverage.retain(|(project, table, ..), _| project != project_id || table != source);
+        self.rollup_slice_coverage.retain_in(project_id, source, |_| false);
         self.rollup_backoff.retain(|(project, table, _, _), _| project != project_id || table != source);
         drop(_journal_guard);
         self.commit_journal()
@@ -5845,9 +5844,12 @@ impl Database {
     /// Highest live slice `covered_through` per date of `project_id`'s `source` (W31 step 0).
     fn live_coverage_bounds(&self, project_id: &str, source: &str) -> HashMap<String, i64> {
         self.rollup_slice_coverage
-            .iter()
-            .filter(|entry| entry.key().0 == project_id && entry.key().1 == source)
-            .filter_map(|entry| Some((chrono::DateTime::from_timestamp_micros(entry.key().3)?.date_naive().to_string(), entry.value().covered_through)))
+            .keys_in(project_id, source)
+            .into_iter()
+            .filter_map(|key| {
+                let through = self.rollup_slice_coverage.get(&key)?.covered_through;
+                Some((chrono::DateTime::from_timestamp_micros(key.3)?.date_naive().to_string(), through))
+            })
             .fold(HashMap::new(), |mut bounds, (date, through)| {
                 bounds.entry(date).and_modify(|held: &mut i64| *held = (*held).max(through)).or_insert(through);
                 bounds
@@ -5869,9 +5871,10 @@ impl Database {
         let day = day_start..day_start.saturating_add(DAY_MICROS);
         let covered = self
             .rollup_slice_coverage
-            .iter()
-            .filter(|entry| entry.key().0 == project_id && entry.key().1 == source && day.contains(&entry.key().3))
-            .map(|entry| entry.value().covered_through);
+            .keys_in(project_id, source)
+            .into_iter()
+            .filter(|key| day.contains(&key.3))
+            .filter_map(|key| self.rollup_slice_coverage.get(&key).map(|coverage| coverage.covered_through));
         Some(slice_bounds(covered, day_start))
     }
 
@@ -9481,7 +9484,16 @@ impl Database {
                     _ => Some(0),
                 })
                 .sum::<Option<u64>>();
-            match svc.carry_forward(table_name, &bin.project_id, &target_paths, &for_bin, output_rows).await {
+            // Backfill's own test: an output off today's partition or already at the packing
+            // target is rebuilt within minutes to restore physical ordinals, so merging it is
+            // work done twice.
+            let today = chrono::Utc::now().date_naive().to_string();
+            let target = self.config.maintenance.timefusion_light_optimize_target_size.max(1);
+            let converged = bin.adds.iter().any(|action| {
+                matches!(action, deltalake::kernel::Action::Add(add)
+                    if add.partition_values.get("date").cloned().flatten().is_some_and(|date| date != today) || add.size >= target)
+            });
+            match svc.carry_forward(table_name, &bin.project_id, &target_paths, &for_bin, output_rows, converged).await {
                 Ok(true) => carried.extend(for_bin),
                 Ok(false) => {}
                 Err(error) => warn!(table_name, %error, event = "tantivy_wave_carry_forward_failed"),
