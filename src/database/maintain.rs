@@ -9493,7 +9493,7 @@ impl Database {
                 matches!(action, deltalake::kernel::Action::Add(add)
                     if add.partition_values.get("date").cloned().flatten().is_some_and(|date| date != today) || add.size >= target)
             });
-            match svc.carry_forward(table_name, &bin.project_id, &target_paths, &for_bin, output_rows, converged).await {
+            match svc.carry_forward(table_name, &bin.project_id, &target_paths, &for_bin, output_rows, converged.then(|| store.clone())).await {
                 Ok(true) => carried.extend(for_bin),
                 Ok(false) => {}
                 Err(error) => warn!(table_name, %error, event = "tantivy_wave_carry_forward_failed"),

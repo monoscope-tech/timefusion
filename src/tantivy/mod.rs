@@ -717,7 +717,7 @@ impl Ordinals {
     pub(crate) fn max_value(&self) -> u64 {
         match self {
             Self::Field(column) => column.max_value(),
-            Self::Remap(bytes) => bytes.as_slice().chunks_exact(4).map(|b| u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))).max().unwrap_or(0),
+            Self::Remap(bytes) => bytes.as_slice().as_chunks::<4>().0.iter().map(|b| u64::from(u32::from_le_bytes(*b))).max().unwrap_or(0),
         }
     }
 }
