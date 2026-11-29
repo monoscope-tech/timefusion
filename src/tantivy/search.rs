@@ -353,7 +353,7 @@ impl TantivySearchService {
             [source] => super::visibility::relative_source_path(file.table_root, source)?,
             _ => None,
         };
-        anyhow::ensure!(entry.ordinals_valid && covered.as_deref() == Some(file.source_file), "histogram requires exact single-file ordinal coverage");
+        anyhow::ensure!(entry.physical_ordinals() && covered.as_deref() == Some(file.source_file), "histogram requires exact single-file ordinal coverage");
         anyhow::ensure!(u64::try_from(file.visible.len())? == entry.rows, "histogram mask does not cover the physical source rows");
         let (index, searcher) = self.histogram_reader(table, project_id, file.manifest_key, entry).await?;
         crate::support::without_blocking_the_worker(|| {
@@ -378,7 +378,7 @@ impl TantivySearchService {
 
     async fn histogram_reader(&self, table: &str, project_id: &str, key: &str, entry: &ManifestEntry) -> Result<(Index, tantivy::Searcher)> {
         anyhow::ensure!(entry.schema_version == SCHEMA_VERSION && entry.error.is_none(), "histogram index is not usable");
-        anyhow::ensure!(entry.ordinals_valid && entry.covered_files.len() == 1, "histogram requires physical single-file coverage");
+        anyhow::ensure!(entry.physical_ordinals() && entry.covered_files.len() == 1, "histogram requires physical single-file coverage");
         let blob = entry.index.as_deref().context("histogram index is missing")?;
         let opened = self.open_index(table, project_id, file_uuid(key), blob, entry.bundle_head).await?;
         crate::support::without_blocking_the_worker(|| {
@@ -480,7 +480,7 @@ impl TantivySearchService {
                     blob_path.to_string(),
                     e.rows,
                     e.covered_files.clone(),
-                    e.ordinals_valid && e.covered_files.len() == 1,
+                    e.physical_ordinals() && e.covered_files.len() == 1,
                     window,
                     e.bundle_head,
                 ))
@@ -1859,8 +1859,21 @@ mod reader_tests {
     }
 }
 
+/// How a published index's docs map to physical rows of the file it covers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ordinality {
+    /// Indexed before the writer's sort, or merged from other files: no physical claim.
+    Unknown,
+    /// `_row_ordinal` is the row position: built by reading the committed file back.
+    Physical,
+    /// The index's row remap holds the position.
+    Remapped,
+}
+
 /// `columns` of every row of the parquet file at `rel`, each row row-encoded so equal values
-/// compare equal across files; `types` casts to another file's column types first.
+/// compare equal across files; `types` casts to another file's column types first. The last
+/// column is the version tiebreak and must be non-null: a null tiebreak no longer separates
+/// two versions of a key, so a row could be paired with the wrong one.
 async fn version_keys(
     store: Arc<dyn ObjectStore>, rel: &str, columns: &[String], types: Option<&[arrow::datatypes::DataType]>,
 ) -> Result<(Vec<arrow::datatypes::DataType>, Vec<Box<[u8]>>)> {
@@ -1881,6 +1894,7 @@ async fn version_keys(
         let projected = batch.schema();
         let cols =
             columns.iter().zip(&types).map(|(name, ty)| Ok(arrow::compute::cast(batch.column(projected.index_of(name)?), ty)?)).collect::<Result<Vec<_>>>()?;
+        anyhow::ensure!(cols.last().is_none_or(|tiebreak| tiebreak.null_count() == 0), "{rel} has rows without a version tiebreak");
         keys.extend(converter.convert_columns(&cols)?.iter().map(|row| row.as_ref().into()));
     }
     Ok((types, keys))
@@ -2020,7 +2034,7 @@ impl TantivyIndexService {
         // Flush path: batches are indexed BEFORE the Delta writer's sort, so doc
         // order ≠ parquet row order and ordinals must not drive row selection;
         // merging is deferred to keep it off the ingest path.
-        let (ordinals_valid, merge) = (false, MergeMode::Deferred);
+        let (ordinals, merge) = (Ordinality::Unknown, MergeMode::Deferred);
         let svc_table = crate::schema::get_schema(table_name).with_context(|| format!("schema not found for {table_name}"))?;
         let pack = self.pack();
         let scratch = self.scratch_root.clone();
@@ -2031,7 +2045,7 @@ impl TantivyIndexService {
         })
         .await
         .context("join build")?;
-        self.publish_built_index(table_name, project_id, &key, blob_path, added_files, ordinals_valid, pack_result, false).await.map(|_| ())
+        self.publish_built_index(table_name, project_id, &key, blob_path, added_files, ordinals, pack_result, false).await.map(|_| ())
     }
 
     /// Build & publish an index for a single already-committed parquet file,
@@ -2065,12 +2079,12 @@ impl TantivyIndexService {
         let path = super::index_path_for_parquet(table_name, parquet_rel);
         let table = crate::schema::get_schema(table_name).with_context(|| format!("schema not found for {table_name}"))?;
         let result = super::build_parquet_and_pack(delta_store, parquet_rel, table, self.pack(), MergeMode::Now, &self.scratch_root).await;
-        self.publish_built_index(table_name, project_id, parquet_rel, path, vec![parquet_uri.to_string()], true, result, defer).await
+        self.publish_built_index(table_name, project_id, parquet_rel, path, vec![parquet_uri.to_string()], Ordinality::Physical, result, defer).await
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn publish_built_index(
-        &self, table_name: &str, project_id: &str, manifest_key: &str, blob_path: object_store::path::Path, covered_files: Vec<String>, ordinals_valid: bool,
+        &self, table_name: &str, project_id: &str, manifest_key: &str, blob_path: object_store::path::Path, covered_files: Vec<String>, ordinals: Ordinality,
         result: Result<(bytes::Bytes, crate::tantivy::IndexBuildStats)>, defer: bool,
     ) -> Result<(String, ManifestEntry)> {
         let (blob, stats) = match result {
@@ -2102,7 +2116,8 @@ impl TantivyIndexService {
             max_timestamp_micros: stats.max_timestamp_micros,
             error: None,
             covered_files,
-            ordinals_valid,
+            ordinals_valid: ordinals == Ordinality::Physical,
+            remapped: ordinals == Ordinality::Remapped,
             bundle_head,
             positional: true,
         };
@@ -2201,6 +2216,7 @@ impl TantivyIndexService {
                 let fresh: Vec<String> = added.iter().filter(|u| !e.covered_files.contains(u)).cloned().collect();
                 e.covered_files.extend(fresh);
                 e.ordinals_valid = false;
+                e.remapped = false;
             });
             (carried > 0, carried > 0)
         })
@@ -2294,7 +2310,8 @@ impl TantivyIndexService {
         .await
         .context("join tantivy merge")??;
         let rel = rel_of(first_added);
-        self.publish_built_index(table, project_id, &rel, super::index_path_for_parquet(table, &rel), added.to_vec(), false, Ok(merged), false).await?;
+        self.publish_built_index(table, project_id, &rel, super::index_path_for_parquet(table, &rel), added.to_vec(), Ordinality::Unknown, Ok(merged), false)
+            .await?;
         metrics::counter!(crate::database::scan_metric_names::TANTIVY_MERGED_FORWARD).increment(added.len() as u64);
         info!(table, project_id, merged = carried.len(), rows, output_rows, event = "tantivy_merged_forward");
         Ok(true)
@@ -2320,7 +2337,7 @@ impl TantivyIndexService {
             manifest.entries.into_iter().filter(|(_, e)| usable_entry(e) && e.covered_files.iter().any(|u| removed_rel.contains(&rel_of(u)))).collect();
         let Some((_, first)) = carried.first() else { return Ok(false) };
         let physical = |e: &ManifestEntry| {
-            e.ordinals_valid && e.positional && e.fields == first.fields && e.element_fields == first.element_fields && e.covered_files.len() == 1
+            e.physical_ordinals() && e.positional && e.fields == first.fields && e.element_fields == first.element_fields && e.covered_files.len() == 1
         };
         let covered: HashSet<String> = carried.iter().map(|(_, e)| rel_of(&e.covered_files[0])).collect();
         if removed_rel.is_empty() || !carried.iter().all(|(_, e)| physical(e)) || covered != removed_rel {
@@ -2393,7 +2410,17 @@ impl TantivyIndexService {
             segments: 1,
         };
         let rel = rel_of(output);
-        self.publish_built_index(table, project_id, &rel, super::index_path_for_parquet(table, &rel), added.to_vec(), true, Ok((blob, stats)), false).await?;
+        self.publish_built_index(
+            table,
+            project_id,
+            &rel,
+            super::index_path_for_parquet(table, &rel),
+            added.to_vec(),
+            Ordinality::Remapped,
+            Ok((blob, stats)),
+            false,
+        )
+        .await?;
         metrics::counter!(crate::database::scan_metric_names::TANTIVY_MERGED_FORWARD).increment(1);
         info!(table, project_id, merged = carried.len(), rows, event = "tantivy_remap_merged");
         Ok(true)
@@ -2427,6 +2454,7 @@ impl TantivyIndexService {
                 .map(|e| {
                     e.covered_files.retain(|u| live.contains(u.as_str()));
                     e.ordinals_valid = false;
+                    e.remapped = false;
                 })
                 .count();
             m.entries = kept;
@@ -2554,12 +2582,30 @@ mod remap_merge_tests {
         svc.gc_after_compaction(TABLE, PROJECT, std::slice::from_ref(&out)).await.unwrap();
         let manifest = super::super::load_manifest(store.as_ref(), TABLE, PROJECT).await.unwrap();
         let entry = manifest.entries.values().find(|e| e.covered_files == [out.clone()]).expect("the output has one entry");
-        assert!(entry.ordinals_valid && entry.rows == 3, "one doc per output row, with physical ordinals: {entry:?}");
+        // `remapped`, never `ordinals_valid`: a binary predating the remap would read the
+        // inputs' positions out of `_row_ordinal` and serve them as physical.
+        assert!(entry.remapped && !entry.ordinals_valid && entry.rows == 3, "one doc per output row, physical through the remap: {entry:?}");
         let ordinal = async |hash: &str| search.search(TABLE, PROJECT, "name", hash).await.unwrap().unwrap().iter().map(|h| h.row_ordinal).collect::<Vec<_>>();
         assert_eq!(ordinal("h-b1").await, [Some(0)]);
         assert_eq!(ordinal("h-new").await, [Some(1)], "the winning version owns x's row");
         assert_eq!(ordinal("h-a1").await, [Some(2)]);
         assert!(ordinal("h-old").await.is_empty(), "the superseded version is not in the merged index");
+
+        // The exact-count path: the histogram's visibility filter must see OUTPUT rows. `x`'s
+        // input position (0 in `b`) would pass a filter excluding output row 1.
+        let key = manifest.entries.iter().find(|(_, e)| e.covered_files == [out.clone()]).map(|(k, _)| k.clone()).unwrap();
+        let (index, searcher) = search.histogram_reader(TABLE, PROJECT, &key, entry).await.unwrap();
+        let window = super::super::histogram::HistogramWindow::new(0, 40, 10, 0, 8).unwrap();
+        let counts = |name: &str, visible: fn(u64) -> bool| {
+            let PredsQuery::Query(query) = build_node_query(&index, &PredNode::Leaf(TextMatchPred { column: "name".into(), query: name.into() })).unwrap()
+            else {
+                panic!("name is indexed")
+            };
+            window.search(&searcher, query, visible).unwrap()
+        };
+        assert_eq!(counts("h-new", |row| row == 1), std::collections::BTreeMap::from([(20, 1)]));
+        assert!(counts("h-new", |row| row != 1).is_empty(), "x's doc is output row 1, nothing else");
+        assert_eq!(counts("h-b1", |row| row == 0), std::collections::BTreeMap::from([(30, 1)]));
     }
 
     /// An output row no input doc can claim means the inputs' indexes did not see it: the
