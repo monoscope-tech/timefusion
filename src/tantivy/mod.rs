@@ -685,6 +685,46 @@ pub const ID_SOURCE: &str = "id";
 /// meaningful when the index was built by reading the parquet back in row order
 /// (`ManifestEntry.ordinals_valid`); flush-path indexes see pre-sort batches.
 pub const ROW_ORDINAL_FIELD: &str = "_row_ordinal";
+/// A merged index's doc → physical-row map over its single segment, little-endian `u32` per
+/// doc in doc-id order. Present only when the merge could prove each doc's row in the file it
+/// covers; it then supersedes [`ROW_ORDINAL_FIELD`], which holds the inputs' positions.
+pub const ROW_REMAP_FILE: &str = "row_ordinals.v1";
+
+/// Physical row ordinals of one segment's docs, from the remap when the index carries one.
+#[derive(Clone)]
+pub(crate) enum Ordinals {
+    Field(tantivy::columnar::Column<u64>),
+    Remap(tantivy::directory::OwnedBytes),
+}
+
+impl Ordinals {
+    pub(crate) fn of(index: &Index, segment: &tantivy::SegmentReader) -> tantivy::Result<Self> {
+        let remap = Path::new(ROW_REMAP_FILE);
+        let directory: &dyn tantivy::Directory = index.directory();
+        if directory.exists(remap)? {
+            // Doc ids restart per segment, so a remap addresses only a single-segment index.
+            if index.searchable_segment_ids()?.len() != 1 {
+                return Err(tantivy::TantivyError::InvalidArgument("row remap on a multi-segment index".into()));
+            }
+            return Ok(Self::Remap(directory.open_read(remap)?.read_bytes()?));
+        }
+        Ok(Self::Field(segment.fast_fields().u64(ROW_ORDINAL_FIELD)?))
+    }
+
+    pub(crate) fn get(&self, doc: tantivy::DocId) -> Option<u64> {
+        match self {
+            Self::Field(column) => column.first(doc),
+            Self::Remap(bytes) => bytes.as_slice().get(doc as usize * 4..doc as usize * 4 + 4).map(|b| u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))),
+        }
+    }
+
+    pub(crate) fn max_value(&self) -> u64 {
+        match self {
+            Self::Field(column) => column.max_value(),
+            Self::Remap(bytes) => bytes.as_slice().as_chunks::<4>().0.iter().map(|b| u64::from(u32::from_le_bytes(*b))).max().unwrap_or(0),
+        }
+    }
+}
 
 /// Result of building a tantivy schema for a table.
 pub struct BuiltSchema {
@@ -892,7 +932,7 @@ impl Manifest {
         anyhow::ensure!(paths.len() == files.len(), "histogram snapshot has duplicate physical file paths");
         let mut selected = BTreeMap::new();
         for (key, entry) in &self.entries {
-            if !entry.is_usable() || !entry.ordinals_valid {
+            if !entry.is_usable() || !entry.physical_ordinals() {
                 continue;
             }
             let [source] = entry.covered_files.as_slice() else { continue };
@@ -973,6 +1013,11 @@ pub struct ManifestEntry {
     /// row selection.
     #[serde(default)]
     pub ordinals_valid: bool,
+    /// Physical ordinals come from the index's [`ROW_REMAP_FILE`] instead of `_row_ordinal`,
+    /// which then holds its inputs' positions. Kept apart from `ordinals_valid` so a binary
+    /// predating the remap treats the entry as non-physical and rebuilds it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remapped: bool,
     /// Set iff `index` is a range-readable bundle: the bytes one GET fetches to open it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_head: Option<u64>,
@@ -1197,7 +1242,11 @@ impl ManifestEntry {
     /// Element histograms also require one-file physical ordinal coverage.
     /// Built from one committed file read back: holds every physical row of that file.
     pub fn is_complete(&self) -> bool {
-        self.is_usable() && self.ordinals_valid && self.covered_files.len() == 1
+        self.is_usable() && self.physical_ordinals() && self.covered_files.len() == 1
+    }
+    /// Its docs map to physical rows of the file it covers, directly or through a remap.
+    pub fn physical_ordinals(&self) -> bool {
+        self.ordinals_valid || self.remapped
     }
 
     pub fn covers_current_elements(&self, table: &TableSchema) -> bool {
@@ -1207,7 +1256,7 @@ impl ManifestEntry {
     /// and only awaits a rebuild.
     pub fn covers_current_fields(&self, table: &TableSchema) -> bool {
         self.is_usable()
-            && (self.element_fields.is_empty() || (self.ordinals_valid && self.covered_files.len() == 1))
+            && (self.element_fields.is_empty() || (self.physical_ordinals() && self.covered_files.len() == 1))
             && self.element_fields == element_field_names(&table.fields)
             && indexed_fields(table).all(|(fd, cfg)| self.fields.contains(&fd.name) || fd.name == TS_FIELD || fd.name == ID_FIELD || aliases_id_field(fd, cfg))
     }

@@ -3,18 +3,19 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Bound,
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, ensure};
 use tantivy::{
     DocId, Score, Searcher, SegmentReader, Term,
-    collector::{Collector, FilterCollector, SegmentCollector},
+    collector::{Collector, SegmentCollector},
     fastfield::Column,
     query::{BooleanQuery, Occur, Query, RangeQuery, TermQuery},
     schema::{FieldType, IndexRecordOption, Schema},
 };
 
-use super::{ROW_ORDINAL_FIELD, TS_FIELD};
+use super::TS_FIELD;
 
 fn bump(target: &mut BTreeMap<i64, u64>, bucket: i64, count: u64) -> Result<()> {
     let total = target.entry(bucket).or_default();
@@ -173,8 +174,8 @@ impl HistogramWindow {
         P: Fn(u64) -> bool + Clone + Send + Sync + 'static,
     {
         // Fail on indexes lacking physical ordinals instead of returning an empty result.
-        searcher.segment_readers().iter().try_for_each(|segment| segment.fast_fields().u64(ROW_ORDINAL_FIELD).map(drop))?;
-        let collector = FilterCollector::new(ROW_ORDINAL_FIELD.into(), visible, HistogramCollector(*self));
+        searcher.segment_readers().iter().try_for_each(|segment| super::Ordinals::of(searcher.index(), segment).map(drop))?;
+        let collector = HistogramCollector { window: *self, index: searcher.index().clone(), visible: Arc::new(visible) };
         Ok(searcher.search(&self.query(predicate), &collector)?)
     }
 
@@ -189,14 +190,25 @@ impl HistogramWindow {
     }
 }
 
-struct HistogramCollector(HistogramWindow);
+/// Counts each matching doc whose physical row `visible` admits.
+struct HistogramCollector {
+    window: HistogramWindow,
+    index: tantivy::Index,
+    visible: Arc<dyn Fn(u64) -> bool + Send + Sync>,
+}
 
 impl Collector for HistogramCollector {
     type Fruit = BTreeMap<i64, u64>;
     type Child = HistogramSegment;
 
     fn for_segment(&self, _: u32, reader: &SegmentReader) -> tantivy::Result<Self::Child> {
-        Ok(HistogramSegment { timestamps: reader.fast_fields().i64(TS_FIELD)?, window: self.0, counts: vec![0; self.0.bucket_count] })
+        Ok(HistogramSegment {
+            timestamps: reader.fast_fields().i64(TS_FIELD)?,
+            ordinals: super::Ordinals::of(&self.index, reader)?,
+            visible: self.visible.clone(),
+            window: self.window,
+            counts: vec![0; self.window.bucket_count],
+        })
     }
 
     fn requires_scoring(&self) -> bool {
@@ -204,18 +216,20 @@ impl Collector for HistogramCollector {
     }
 
     fn merge_fruits(&self, fruits: Vec<Vec<u64>>) -> tantivy::Result<Self::Fruit> {
-        let mut counts = vec![0_u64; self.0.bucket_count];
+        let mut counts = vec![0_u64; self.window.bucket_count];
         for fruit in fruits {
             for (total, count) in counts.iter_mut().zip(fruit) {
                 *total = total.checked_add(count).ok_or_else(|| tantivy::TantivyError::InvalidArgument("histogram count overflow".into()))?;
             }
         }
-        Ok(counts.into_iter().enumerate().filter(|(_, count)| *count != 0).map(|(i, count)| (self.0.bucket_start(i), count)).collect())
+        Ok(counts.into_iter().enumerate().filter(|(_, count)| *count != 0).map(|(i, count)| (self.window.bucket_start(i), count)).collect())
     }
 }
 
 struct HistogramSegment {
     timestamps: Column<i64>,
+    ordinals: super::Ordinals,
+    visible: Arc<dyn Fn(u64) -> bool + Send + Sync>,
     window: HistogramWindow,
     counts: Vec<u64>,
 }
@@ -224,7 +238,8 @@ impl SegmentCollector for HistogramSegment {
     type Fruit = Vec<u64>;
 
     fn collect(&mut self, doc: DocId, _: Score) {
-        if let Some(timestamp) = self.timestamps.first(doc)
+        if self.ordinals.get(doc).is_some_and(|ordinal| (self.visible)(ordinal))
+            && let Some(timestamp) = self.timestamps.first(doc)
             && timestamp >= self.window.start
             && timestamp < self.window.end
         {
@@ -251,7 +266,7 @@ mod tests {
         for base in [0_i64, 1_788_941_234_567_890, 9_007_199_254_740_992, i64::MAX - 100] {
             let mut schema = Schema::builder();
             let timestamp = schema.add_i64_field(TS_FIELD, FAST | INDEXED);
-            let ordinal = schema.add_u64_field(ROW_ORDINAL_FIELD, FAST);
+            let ordinal = schema.add_u64_field(super::super::ROW_ORDINAL_FIELD, FAST);
             let hashes = schema.add_text_field("hashes", STRING);
             let index = Index::create_in_ram(schema.build());
             let mut writer = index.writer_with_num_threads(1, 15_000_000)?;
