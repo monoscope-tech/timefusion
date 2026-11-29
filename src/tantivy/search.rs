@@ -386,7 +386,7 @@ impl TantivySearchService {
             let searcher = reader.searcher();
             anyhow::ensure!(searcher.num_docs() == entry.rows, "histogram index row count differs from its manifest");
             for segment in searcher.segment_readers().iter().filter(|s| s.num_docs() != 0) {
-                let ordinals = segment.fast_fields().u64(super::ROW_ORDINAL_FIELD)?;
+                let ordinals = super::Ordinals::of(&index, segment)?;
                 anyhow::ensure!(ordinals.max_value() < entry.rows, "histogram index ordinal exceeds its physical source");
             }
             Ok((index, searcher))
@@ -1465,7 +1465,7 @@ use tantivy::{
     schema::{Field, FieldType, IndexRecordOption, Value},
 };
 
-use crate::tantivy::{ID_FIELD, ROW_ORDINAL_FIELD, TS_FIELD};
+use crate::tantivy::{ID_FIELD, TS_FIELD};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Hit {
@@ -1619,16 +1619,17 @@ pub fn query_with_searcher(searcher: &Searcher, query: &dyn Query, limit: Option
     // Per-segment fast-field columns, resolved lazily on first hit in that
     // segment. `None` in the outer Option = not yet resolved; inner `None`
     // = this segment has no fast `_id` (pre-fast-field index) → doc store.
-    type FfCols = (tantivy::columnar::Column<i64>, tantivy::columnar::StrColumn, Option<tantivy::columnar::Column<u64>>);
+    type FfCols = (tantivy::columnar::Column<i64>, tantivy::columnar::StrColumn, Option<super::Ordinals>);
     let mut ff_cols: Vec<Option<Option<FfCols>>> = vec![None; searcher.segment_readers().len()];
     // Reused across hits so the fast path allocates once per hit, not twice.
     let mut id_buf = String::new();
     top.into_iter()
         .map(|(_score, addr)| {
             let cols = ff_cols[addr.segment_ord as usize].get_or_insert_with(|| {
-                let ff = searcher.segment_reader(addr.segment_ord).fast_fields();
+                let segment = searcher.segment_reader(addr.segment_ord);
+                let ff = segment.fast_fields();
                 match (ff.i64(TS_FIELD), ff.str(ID_FIELD)) {
-                    (Ok(ts), Ok(Some(id))) => Some((ts, id, ff.u64(ROW_ORDINAL_FIELD).ok())),
+                    (Ok(ts), Ok(Some(id))) => Some((ts, id, super::Ordinals::of(searcher.index(), segment).ok())),
                     _ => None,
                 }
             });
@@ -1639,7 +1640,7 @@ pub fn query_with_searcher(searcher: &Searcher, query: &dyn Query, limit: Option
             {
                 id_buf.clear();
                 if id_col.ord_to_str(ord, &mut id_buf).map_err(|e| anyhow!("fast _id read: {e}"))? {
-                    return Ok(Hit { timestamp_micros: ts, id: id_buf.clone(), row_ordinal: ord_col.as_ref().and_then(|c| c.first(addr.doc_id)) });
+                    return Ok(Hit { timestamp_micros: ts, id: id_buf.clone(), row_ordinal: ord_col.as_ref().and_then(|c| c.get(addr.doc_id)) });
                 }
             }
             let doc: TantivyDocument = searcher.doc(addr).map_err(|e| anyhow!("doc fetch: {e}"))?;

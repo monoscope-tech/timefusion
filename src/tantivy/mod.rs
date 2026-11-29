@@ -685,6 +685,42 @@ pub const ID_SOURCE: &str = "id";
 /// meaningful when the index was built by reading the parquet back in row order
 /// (`ManifestEntry.ordinals_valid`); flush-path indexes see pre-sort batches.
 pub const ROW_ORDINAL_FIELD: &str = "_row_ordinal";
+/// A merged index's doc → physical-row map over its single segment, little-endian `u32` per
+/// doc in doc-id order. Present only when the merge could prove each doc's row in the file it
+/// covers; it then supersedes [`ROW_ORDINAL_FIELD`], which holds the inputs' positions.
+pub const ROW_REMAP_FILE: &str = "row_ordinals.v1";
+
+/// Physical row ordinals of one segment's docs, from the remap when the index carries one.
+#[derive(Clone)]
+pub(crate) enum Ordinals {
+    Field(tantivy::columnar::Column<u64>),
+    Remap(tantivy::directory::OwnedBytes),
+}
+
+impl Ordinals {
+    pub(crate) fn of(index: &Index, segment: &tantivy::SegmentReader) -> tantivy::Result<Self> {
+        let remap = Path::new(ROW_REMAP_FILE);
+        let directory: &dyn tantivy::Directory = index.directory();
+        if directory.exists(remap)? {
+            return Ok(Self::Remap(directory.open_read(remap)?.read_bytes()?));
+        }
+        Ok(Self::Field(segment.fast_fields().u64(ROW_ORDINAL_FIELD)?))
+    }
+
+    pub(crate) fn get(&self, doc: tantivy::DocId) -> Option<u64> {
+        match self {
+            Self::Field(column) => column.first(doc),
+            Self::Remap(bytes) => bytes.as_slice().get(doc as usize * 4..doc as usize * 4 + 4).map(|b| u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))),
+        }
+    }
+
+    pub(crate) fn max_value(&self) -> u64 {
+        match self {
+            Self::Field(column) => column.max_value(),
+            Self::Remap(bytes) => bytes.as_slice().chunks_exact(4).map(|b| u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))).max().unwrap_or(0),
+        }
+    }
+}
 
 /// Result of building a tantivy schema for a table.
 pub struct BuiltSchema {

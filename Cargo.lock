@@ -8623,6 +8623,7 @@ dependencies = [
  "strum 0.27.2",
  "sysinfo 0.32.1",
  "tantivy",
+ "tantivy-common",
  "tap",
  "tar",
  "tdigests",
