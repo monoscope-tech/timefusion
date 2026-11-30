@@ -222,9 +222,9 @@ const CAP_EXCEEDED_TTL: Duration = Duration::from_secs(600);
 const MAX_CARRIED_ENTRIES: usize = 2;
 /// Indexed docs per live output row a merged index may reach before a rebuild resets it.
 const MAX_MERGED_DRIFT: u64 = 2;
-/// Source docs one remap merge may key, bounding its memory to a few hundred MB: 16 bytes per
-/// source row plus 32 per output row.
-const MAX_REMAP_ROWS: u64 = 8_000_000;
+/// Source docs one remap merge may key: 16 bytes per source row plus 32 per output row, so
+/// ~190 MB at the cap, times the backfill's build concurrency (6 in prod).
+const MAX_REMAP_ROWS: u64 = 4_000_000;
 
 fn window_width(time_range: Option<(i64, i64)>) -> u64 {
     time_range.map_or(u64::MAX, |(lo, hi)| hi.abs_diff(lo))

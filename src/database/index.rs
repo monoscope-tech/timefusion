@@ -534,7 +534,12 @@ impl Database {
                     let one = std::slice::from_ref(&uri);
                     let built = match svc.remap_merge(&table, &pid, one, one, store.clone(), true).await {
                         Ok(mut published) if !published.is_empty() => Ok(published.remove(0)),
-                        _ => svc.build_index_for_file_deferred(&table, &pid, &rel, &uri, store).await,
+                        result => {
+                            if let Err(error) = result {
+                                debug!(table, project_id = %pid, %error, event = "tantivy_remap_merge_failed");
+                            }
+                            svc.build_index_for_file_deferred(&table, &pid, &rel, &uri, store).await
+                        }
                     };
                     (pid.clone(), built)
                 }
