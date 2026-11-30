@@ -2353,7 +2353,7 @@ impl TantivyIndexService {
         let mut sources: Vec<(String, ManifestEntry)> = vec![];
         for shard in removed_rel.iter().map(|rel| super::shard_of(rel)).collect::<std::collections::BTreeSet<_>>() {
             let entries = super::load_manifest_shard(self.object_store.as_ref(), table, project_id, &shard).await?.entries;
-            sources.extend(entries.into_iter().filter(|(_, e)| e.remap_source(&schema) && e.covered_files.iter().any(|u| removed_rel.contains(&rel_of(u)))));
+            sources.extend(entries.into_iter().filter(|(_, e)| e.remap_source(schema) && e.covered_files.iter().any(|u| removed_rel.contains(&rel_of(u)))));
         }
         if let Some((_, first)) = sources.first().cloned() {
             sources.retain(|(_, e)| e.fields == first.fields && e.element_fields == first.element_fields && e.positional == first.positional);

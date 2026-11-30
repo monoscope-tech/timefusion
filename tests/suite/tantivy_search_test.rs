@@ -674,15 +674,21 @@ async fn past_the_cap_a_rewrite_merges_its_inputs_indexes_instead_of_rebuilding(
     }
     let (removed, added) = (inputs.clone(), vec!["out".to_string()]);
     assert!(
-        !env.svc.carry_forward(env.table, env.project, &removed, &added, Some(1), None).await.unwrap(),
+        !env.svc.carry_forward(env.table, env.project, &removed, &added, Some(1), env.store.clone(), false).await.unwrap(),
         "three indexed rows for one live row is drift a rebuild must reset"
     );
-    assert!(!env.svc.carry_forward(env.table, env.project, &removed, &added, None, None).await.unwrap(), "an output nobody can price is rebuilt, never merged");
     assert!(
-        !env.svc.carry_forward(env.table, env.project, &removed, &added, Some(3), Some(env.store.clone())).await.unwrap(),
+        !env.svc.carry_forward(env.table, env.project, &removed, &added, None, env.store.clone(), false).await.unwrap(),
+        "an output nobody can price is rebuilt, never merged"
+    );
+    assert!(
+        !env.svc.carry_forward(env.table, env.project, &removed, &added, Some(3), env.store.clone(), true).await.unwrap(),
         "a converged output is rebuilt with ordinals once, never merged and rebuilt again"
     );
-    assert!(env.svc.carry_forward(env.table, env.project, &removed, &added, Some(3), None).await.unwrap(), "a covered rewrite past the cap must be merged");
+    assert!(
+        env.svc.carry_forward(env.table, env.project, &removed, &added, Some(3), env.store.clone(), false).await.unwrap(),
+        "a covered rewrite past the cap must be merged"
+    );
     let m = env.manifest().await;
     let covering: Vec<_> = m.entries.values().filter(|e| e.covered_files.contains(&"out".to_string())).collect();
     assert_eq!(covering.len(), 1, "the merge replaces the carried entries with one, so a query over the output searches one index");
@@ -692,7 +698,7 @@ async fn past_the_cap_a_rewrite_merges_its_inputs_indexes_instead_of_rebuilding(
     assert_eq!(ids(env.hits("level", "ERROR").await.expect("covered")), ["id1"], "the merged index answers for the inputs once they are gone");
     assert_eq!(ids(env.hits("level", "INFO").await.expect("covered")).len(), 2);
     assert!(
-        !env.svc.carry_forward(env.table, env.project, &["never_indexed".to_string()], &["out2".to_string()], None, None).await.unwrap(),
+        !env.svc.carry_forward(env.table, env.project, &["never_indexed".to_string()], &["out2".to_string()], None, env.store.clone(), false).await.unwrap(),
         "an uncovered input is never merged"
     );
 }
