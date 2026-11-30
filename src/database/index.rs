@@ -529,7 +529,20 @@ impl Database {
             let mut pending_since: HashMap<String, std::time::Instant> = HashMap::new();
             let mut jobs = futures::stream::iter(work.into_iter().map(|(pid, rel, uri)| {
                 let (svc, store, table) = (svc.clone(), delta_store.clone(), table_owned.clone());
-                async move { (pid.clone(), svc.build_index_for_file_deferred(&table, &pid, &rel, &uri, store).await) }
+                async move {
+                    // Fragments whose docs are this file's rows consolidate without re-tokenizing it.
+                    let one = std::slice::from_ref(&uri);
+                    let built = match svc.remap_merge(&table, &pid, one, one, store.clone(), true).await {
+                        Ok(mut published) if !published.is_empty() => Ok(published.remove(0)),
+                        result => {
+                            if let Err(error) = result {
+                                debug!(table, project_id = %pid, %error, event = "tantivy_remap_merge_failed");
+                            }
+                            svc.build_index_for_file_deferred(&table, &pid, &rel, &uri, store).await
+                        }
+                    };
+                    (pid.clone(), built)
+                }
             }))
             .buffer_unordered(self.config.tantivy.timefusion_tantivy_build_concurrency.max(1));
             // Flush on a timer, not only on build completions: builds take minutes, so a

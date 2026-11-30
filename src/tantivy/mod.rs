@@ -1018,6 +1018,11 @@ pub struct ManifestEntry {
     /// predating the remap treats the entry as non-physical and rebuilds it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remapped: bool,
+    /// Its docs' ordinals (through the remap when present) are rows of the file its key names,
+    /// which survives carries and prunes of `covered_files`, so it can seed a remap merge.
+    /// Plain merges mix files and never set it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub key_ordinals: bool,
     /// Set iff `index` is a range-readable bundle: the bytes one GET fetches to open it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_head: Option<u64>,
@@ -1255,10 +1260,16 @@ impl ManifestEntry {
     /// [`Self::covers_current_elements`] short of positional grams: such an entry serves queries
     /// and only awaits a rebuild.
     pub fn covers_current_fields(&self, table: &TableSchema) -> bool {
+        (self.element_fields.is_empty() || (self.physical_ordinals() && self.covered_files.len() == 1)) && self.holds_current_fields(table)
+    }
+    fn holds_current_fields(&self, table: &TableSchema) -> bool {
         self.is_usable()
-            && (self.element_fields.is_empty() || (self.physical_ordinals() && self.covered_files.len() == 1))
             && self.element_fields == element_field_names(&table.fields)
             && indexed_fields(table).all(|(fd, cfg)| self.fields.contains(&fd.name) || fd.name == TS_FIELD || fd.name == ID_FIELD || aliases_id_field(fd, cfg))
+    }
+    /// Can seed a remap merge: the table's current fields, docs locatable in its key's file.
+    pub fn remap_source(&self, table: &TableSchema) -> bool {
+        (self.key_ordinals || self.physical_ordinals()) && (self.positional || !has_positional_fields(table)) && self.holds_current_fields(table)
     }
     /// Entry recorded when the index build itself failed: no index, no rows,
     /// but the covered files are still tracked so GC can reap it later.
