@@ -222,6 +222,9 @@ const CAP_EXCEEDED_TTL: Duration = Duration::from_secs(600);
 const MAX_CARRIED_ENTRIES: usize = 2;
 /// Indexed docs per live output row a merged index may reach before a rebuild resets it.
 const MAX_MERGED_DRIFT: u64 = 2;
+/// Source docs one remap merge may key, bounding its memory to a few hundred MB: 16 bytes per
+/// source row plus 32 per output row.
+const MAX_REMAP_ROWS: u64 = 8_000_000;
 
 fn window_width(time_range: Option<(i64, i64)>) -> u64 {
     time_range.map_or(u64::MAX, |(lo, hi)| hi.abs_diff(lo))
@@ -1870,13 +1873,14 @@ enum Ordinality {
     Remapped,
 }
 
-/// `columns` of every row of the parquet file at `rel`, each row row-encoded so equal values
-/// compare equal across files; `types` casts to another file's column types first. The last
+/// `columns` of every row of the parquet file at `rel`, row-encoded so equal values compare
+/// equal across files and hashed to 128 bits (a collision is never expected at file scale);
+/// `types` casts to another file's column types first. The last
 /// column is the version tiebreak and must be non-null: a null tiebreak no longer separates
 /// two versions of a key, so a row could be paired with the wrong one.
 async fn version_keys(
     store: Arc<dyn ObjectStore>, rel: &str, columns: &[String], types: Option<&[arrow::datatypes::DataType]>,
-) -> Result<(Vec<arrow::datatypes::DataType>, Vec<Box<[u8]>>)> {
+) -> Result<(Vec<arrow::datatypes::DataType>, Vec<u128>)> {
     use deltalake::datafusion::parquet::arrow::{ProjectionMask, async_reader::ParquetRecordBatchStreamBuilder};
     use futures::TryStreamExt;
     let path = ObjPath::from(rel);
@@ -1895,7 +1899,7 @@ async fn version_keys(
         let cols =
             columns.iter().zip(&types).map(|(name, ty)| Ok(arrow::compute::cast(batch.column(projected.index_of(name)?), ty)?)).collect::<Result<Vec<_>>>()?;
         anyhow::ensure!(cols.last().is_none_or(|tiebreak| tiebreak.null_count() == 0), "{rel} has rows without a version tiebreak");
-        keys.extend(converter.convert_columns(&cols)?.iter().map(|row| row.as_ref().into()));
+        keys.extend(converter.convert_columns(&cols)?.iter().map(|row| twox_hash::XxHash3_128::oneshot(row.as_ref())));
     }
     Ok((types, keys))
 }
@@ -2118,6 +2122,7 @@ impl TantivyIndexService {
             covered_files,
             ordinals_valid: ordinals == Ordinality::Physical,
             remapped: ordinals == Ordinality::Remapped,
+            key_ordinals: ordinals != Ordinality::Unknown,
             bundle_head,
             positional: true,
         };
@@ -2215,6 +2220,7 @@ impl TantivyIndexService {
             m.entries.values_mut().filter(|e| carries(e)).for_each(|e| {
                 let fresh: Vec<String> = added.iter().filter(|u| !e.covered_files.contains(u)).cloned().collect();
                 e.covered_files.extend(fresh);
+                e.key_ordinals |= e.physical_ordinals();
                 e.ordinals_valid = false;
                 e.remapped = false;
             });
@@ -2230,22 +2236,24 @@ impl TantivyIndexService {
 
     /// Cover a rewrite's outputs from its inputs' indexes: carried when few enough, else merged.
     /// A merge failure only costs the caller's rebuild. `output_rows`, when known, bounds drift.
-    /// A `converged` output (`Some` of the Delta store its parquet lives in) is one backfill
-    /// rebuilds to restore physical ordinals, so it takes only [`Self::remap_merge`], which keeps
-    /// them; when that cannot prove every row, the caller's rebuild is the single pass.
+    /// [`Self::remap_merge`] goes first: it keeps physical ordinals, so its output seeds the next
+    /// remap and backfill never rebuilds it. A `converged` output, one backfill rebuilds
+    /// regardless, takes only that; when it cannot prove every row, the caller's rebuild is the
+    /// single pass.
+    #[allow(clippy::too_many_arguments)]
     pub async fn carry_forward(
-        &self, table: &str, project_id: &str, removed: &[String], added: &[String], output_rows: Option<u64>, converged: Option<Arc<dyn ObjectStore>>,
+        &self, table: &str, project_id: &str, removed: &[String], added: &[String], output_rows: Option<u64>, store: Arc<dyn ObjectStore>, converged: bool,
     ) -> Result<bool> {
         if self.carry_forward_after_compaction(table, project_id, removed, added).await? {
             return Ok(true);
         }
-        if let Some(store) = converged {
-            // Only a merge that keeps physical ordinals survives backfill on a converged output.
-            return Ok(self
-                .remap_merge(table, project_id, removed, added, store)
-                .await
-                .inspect_err(|error| warn!(table, project_id, %error, event = "tantivy_remap_merge_failed"))
-                .unwrap_or(false));
+        let remapped = self
+            .remap_merge(table, project_id, removed, added, store, false)
+            .await
+            .inspect_err(|error| warn!(table, project_id, %error, event = "tantivy_remap_merge_failed"))
+            .is_ok_and(|published| !published.is_empty());
+        if remapped || converged {
+            return Ok(remapped);
         }
         Ok(self
             .merge_forward_after_compaction(table, project_id, removed, added, output_rows)
@@ -2317,113 +2325,149 @@ impl TantivyIndexService {
         Ok(true)
     }
 
-    /// Merge a converged output's input indexes keeping only the docs whose row survived the
-    /// rewrite, and record each kept doc's physical row in the output ([`super::ROW_REMAP_FILE`]),
-    /// so the entry keeps valid ordinals and backfill never re-tokenizes the file.
+    /// Merge the indexes covering a rewrite's inputs into one per output, keeping only the docs
+    /// whose row survived, and record each kept doc's physical row in its output
+    /// ([`super::ROW_REMAP_FILE`]), so the entry keeps valid ordinals and backfill never
+    /// re-tokenizes the file. `removed == added` consolidates one file's fragments the same way.
     ///
-    /// Rows are matched on the table's version key (dedup keys + tiebreak). Every merge-on-read
-    /// version is stamped with a fresh tiebreak, so rows sharing a key are byte-identical
-    /// replays and any pairing among them yields the same rows. `Ok(false)` — an input without
-    /// physical ordinals, an output row no doc claims — leaves the caller to rebuild.
-    pub async fn remap_merge(&self, table: &str, project_id: &str, removed: &[String], added: &[String], store: Arc<dyn ObjectStore>) -> Result<bool> {
-        let (Some(reader), [output]) = (self.reader(), added) else { return Ok(false) };
+    /// Sources are the entries whose docs are rows of their key's file
+    /// ([`ManifestEntry::remap_source`]); others are ignored. Docs claim output rows on the
+    /// table's version key (dedup keys + tiebreak), one row each. Every merge-on-read version is
+    /// stamped with a fresh tiebreak, so rows sharing a key are byte-identical replays and any
+    /// pairing among them yields the same rows. Nothing is published — `tantivy_remap_declined`
+    /// names why — unless every output row is claimed; the caller then rebuilds.
+    pub async fn remap_merge(
+        &self, table: &str, project_id: &str, removed: &[String], added: &[String], store: Arc<dyn ObjectStore>, defer: bool,
+    ) -> Result<Vec<(String, ManifestEntry)>> {
+        let declined = |reason: &str, error: Option<anyhow::Error>| {
+            info!(table, project_id, reason, error = error.map(|e| format!("{e:#}")), event = "tantivy_remap_declined");
+            Ok(vec![])
+        };
+        let Some(reader) = self.reader().filter(|_| !added.is_empty()) else { return Ok(vec![]) };
         let schema = crate::schema::get_schema(table).with_context(|| format!("schema not found for {table}"))?;
-        let Some(tiebreak) = schema.dedup_tiebreak.clone().filter(|_| !schema.dedup_keys.is_empty()) else { return Ok(false) };
+        let Some(tiebreak) = schema.dedup_tiebreak.clone().filter(|_| !schema.dedup_keys.is_empty()) else { return declined("unversioned", None) };
         let key_columns: Vec<String> = schema.dedup_keys.iter().cloned().chain([tiebreak]).collect();
         let rel_of = |u: &str| parquet_rel_of_uri(u).unwrap_or(u).to_string();
         let removed_rel: HashSet<String> = removed.iter().map(|u| rel_of(u)).collect();
-        let manifest = super::load_manifest(self.object_store.as_ref(), table, project_id).await?;
-        let carried: Vec<(String, ManifestEntry)> =
-            manifest.entries.into_iter().filter(|(_, e)| usable_entry(e) && e.covered_files.iter().any(|u| removed_rel.contains(&rel_of(u)))).collect();
-        let Some((_, first)) = carried.first() else { return Ok(false) };
-        let physical = |e: &ManifestEntry| {
-            e.physical_ordinals() && e.positional && e.fields == first.fields && e.element_fields == first.element_fields && e.covered_files.len() == 1
-        };
-        let covered: HashSet<String> = carried.iter().map(|(_, e)| rel_of(&e.covered_files[0])).collect();
-        if removed_rel.is_empty() || !carried.iter().all(|(_, e)| physical(e)) || covered != removed_rel {
-            return Ok(false);
+        // A source lives in its key's date shard, which is the date its rewrite stays within.
+        let mut sources: Vec<(String, ManifestEntry)> = vec![];
+        for shard in removed_rel.iter().map(|rel| super::shard_of(rel)).collect::<std::collections::BTreeSet<_>>() {
+            let entries = super::load_manifest_shard(self.object_store.as_ref(), table, project_id, &shard).await?.entries;
+            sources.extend(entries.into_iter().filter(|(_, e)| e.remap_source(&schema) && e.covered_files.iter().any(|u| removed_rel.contains(&rel_of(u)))));
         }
-        let (out_types, out_keys) = version_keys(store.clone(), &rel_of(output), &key_columns, None).await?;
-        let mut inputs = Vec::with_capacity(carried.len());
-        for (key, e) in &carried {
-            let (_, keys) = version_keys(store.clone(), &rel_of(&e.covered_files[0]), &key_columns, Some(&out_types)).await?;
+        if let Some((_, first)) = sources.first().cloned() {
+            sources.retain(|(_, e)| e.fields == first.fields && e.element_fields == first.element_fields && e.positional == first.positional);
+        }
+        let covered: HashSet<String> = sources.iter().flat_map(|(_, e)| e.covered_files.iter().map(|u| rel_of(u))).collect();
+        let rows: u64 = sources.iter().map(|(_, e)| e.rows).sum();
+        if sources.is_empty() || !removed_rel.is_subset(&covered) {
+            return declined("uncovered", None);
+        }
+        if rows > MAX_REMAP_ROWS {
+            return declined("too_large", None);
+        }
+        let (mut types, mut out_keys) = (None, vec![]);
+        for (output, uri) in added.iter().enumerate() {
+            let (read, keys) = match version_keys(store.clone(), &rel_of(uri), &key_columns, types.as_deref()).await {
+                Ok(read) => read,
+                Err(error) => return declined("unreadable", Some(error)),
+            };
+            out_keys.extend(keys.into_iter().enumerate().map(|(row, key)| (key, output, row)));
+            types = Some(read);
+        }
+        if out_keys.len() as u64 > rows {
+            return declined("short", None);
+        }
+        let mut inputs = Vec::with_capacity(sources.len());
+        for (key, e) in &sources {
+            let keys = match version_keys(store.clone(), key, &key_columns, types.as_deref()).await {
+                Ok((_, keys)) => keys,
+                Err(error) => return declined("unreadable", Some(error)),
+            };
             let blob = e.index.as_deref().context("usable entry has an index")?;
             inputs.push((reader.opened(reader.open_index(table, project_id, file_uuid(key), blob, e.bundle_head).await?)?.0, keys));
         }
-        let (pack, scratch) = (self.pack(), self.scratch_root.clone());
+        let (pack, scratch, outputs) = (self.pack(), self.scratch_root.clone(), added.len());
         let built = tokio::task::spawn_blocking(move || {
-            let mut unclaimed: HashMap<Box<[u8]>, std::collections::VecDeque<u32>> = HashMap::new();
-            for (row, key) in out_keys.into_iter().enumerate() {
-                unclaimed.entry(key).or_default().push_back(u32::try_from(row)?);
-            }
-            let (mut segments, mut alive, mut remap) = (vec![], vec![], Vec::<u32>::new());
+            out_keys.sort_unstable();
+            let mut claimed = tantivy_common::BitSet::with_max_value(u32::try_from(out_keys.len())?);
+            let (mut segments, mut alive, mut remap) = (vec![], vec![vec![]; outputs], vec![Vec::<u32>::new(); outputs]);
             for (index, keys) in &inputs {
                 for segment in index.searchable_segments()? {
                     let segment_reader = tantivy::SegmentReader::open(&segment)?;
                     let ordinals = super::Ordinals::of(index, &segment_reader)?;
-                    let mut kept = tantivy_common::BitSet::with_max_value(segment_reader.max_doc());
+                    let mut kept = vec![tantivy_common::BitSet::with_max_value(segment_reader.max_doc()); outputs];
                     for doc in segment_reader.doc_ids_alive() {
-                        let ordinal = ordinals.get(doc).context("input doc lacks a physical ordinal")?;
-                        let key = keys.get(usize::try_from(ordinal)?).context("input ordinal past its file's rows")?;
-                        if let Some(row) = unclaimed.get_mut(key).and_then(std::collections::VecDeque::pop_front) {
-                            kept.insert(doc);
-                            remap.push(row);
-                        }
+                        let ordinal = ordinals.get(doc).context("source doc lacks a physical ordinal")?;
+                        let key = *keys.get(usize::try_from(ordinal)?).context("source ordinal past its file's rows")?;
+                        let first = out_keys.partition_point(|(k, ..)| *k < key);
+                        let Some(i) = (first..out_keys.len()).take_while(|&i| out_keys[i].0 == key).find(|&i| !claimed.contains(i as u32)) else { continue };
+                        claimed.insert(i as u32);
+                        let (_, output, row) = out_keys[i];
+                        kept[output].insert(doc);
+                        remap[output].push(u32::try_from(row)?);
                     }
-                    let mut bytes = vec![];
-                    tantivy::fastfield::write_alive_bitset(&kept, &mut bytes)?;
-                    alive.push(Some(tantivy::fastfield::AliveBitSet::open(tantivy::directory::OwnedBytes::new(bytes))));
+                    alive.iter_mut().zip(kept).for_each(|(alive, kept)| alive.push(kept));
                     segments.push(segment);
                 }
             }
-            anyhow::ensure!(unclaimed.values().all(std::collections::VecDeque::is_empty), "an output row has no doc in its inputs' indexes");
-            let tmp = super::scratch_tempdir(&scratch)?;
-            let dir = tantivy::directory::MmapDirectory::open(tmp.path()).map_err(|e| anyhow!("open mmap dir: {e}"))?;
+            anyhow::ensure!(claimed.len() == out_keys.len(), "an output row has no doc in its sources' indexes");
             let settings = inputs.first().map(|(index, _)| index.settings().clone()).unwrap_or_default();
-            let merged = tantivy::indexer::merge_filtered_segments(&segments, settings, alive, dir).map_err(|e| anyhow!("merge indexes: {e}"))?;
-            let merged_docs = super::immutable_reader(&merged)?.searcher().num_docs();
-            anyhow::ensure!(merged_docs == remap.len() as u64, "merged {merged_docs} docs for {} remapped rows", remap.len());
-            // Through the index's directory, so the file carries the footer its reads verify.
-            let mut file = tantivy::Directory::open_write(merged.directory(), std::path::Path::new(super::ROW_REMAP_FILE))?;
-            std::io::Write::write_all(&mut file, &remap.iter().flat_map(|row| row.to_le_bytes()).collect::<Vec<u8>>())?;
-            tantivy::directory::TerminatingWrite::terminate(file)?;
-            let blob = pack.pack(tmp.path())?;
-            super::verify_blob(&blob).context("verify merged blob")?;
-            Ok::<_, anyhow::Error>((blob, remap.len() as u64))
+            remap
+                .into_iter()
+                .zip(alive)
+                .map(|(remap, kept)| {
+                    let alive = kept
+                        .iter()
+                        .map(|kept| {
+                            let mut bytes = vec![];
+                            tantivy::fastfield::write_alive_bitset(kept, &mut bytes)?;
+                            Ok(Some(tantivy::fastfield::AliveBitSet::open(tantivy::directory::OwnedBytes::new(bytes))))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let tmp = super::scratch_tempdir(&scratch)?;
+                    let dir = tantivy::directory::MmapDirectory::open(tmp.path()).map_err(|e| anyhow!("open mmap dir: {e}"))?;
+                    let merged =
+                        tantivy::indexer::merge_filtered_segments(&segments, settings.clone(), alive, dir).map_err(|e| anyhow!("merge indexes: {e}"))?;
+                    let merged_docs = super::immutable_reader(&merged)?.searcher().num_docs();
+                    anyhow::ensure!(merged_docs == remap.len() as u64, "merged {merged_docs} docs for {} remapped rows", remap.len());
+                    // Through the index's directory, so the file carries the footer its reads verify.
+                    let mut file = tantivy::Directory::open_write(merged.directory(), std::path::Path::new(super::ROW_REMAP_FILE))?;
+                    std::io::Write::write_all(&mut file, &remap.iter().flat_map(|row| row.to_le_bytes()).collect::<Vec<u8>>())?;
+                    tantivy::directory::TerminatingWrite::terminate(file)?;
+                    let blob = pack.pack(tmp.path())?;
+                    super::verify_blob(&blob).context("verify merged blob")?;
+                    Ok((blob, remap.len() as u64))
+                })
+                .collect::<Result<Vec<_>>>()
         })
         .await
         .context("join tantivy remap merge")?;
-        let (blob, rows) = match built {
+        let built = match built {
             Ok(built) => built,
-            Err(error) => {
-                info!(table, project_id, %error, reason = "unproven", event = "tantivy_merge_declined");
-                return Ok(false);
-            }
+            Err(error) => return declined("unproven", Some(error)),
         };
-        let stats = super::IndexBuildStats {
-            element_fields: first.element_fields.clone(),
-            fields: first.fields.clone(),
-            rows,
-            batches: 0,
-            min_timestamp_micros: carried.iter().map(|(_, e)| e.min_timestamp_micros).collect::<Option<Vec<_>>>().and_then(|v| v.into_iter().min()),
-            max_timestamp_micros: carried.iter().map(|(_, e)| e.max_timestamp_micros).collect::<Option<Vec<_>>>().and_then(|v| v.into_iter().max()),
-            segments: 1,
-        };
-        let rel = rel_of(output);
-        self.publish_built_index(
-            table,
-            project_id,
-            &rel,
-            super::index_path_for_parquet(table, &rel),
-            added.to_vec(),
-            Ordinality::Remapped,
-            Ok((blob, stats)),
-            false,
-        )
-        .await?;
-        metrics::counter!(crate::database::scan_metric_names::TANTIVY_MERGED_FORWARD).increment(1);
-        info!(table, project_id, merged = carried.len(), rows, event = "tantivy_remap_merged");
-        Ok(true)
+        let bound = |f: fn(&ManifestEntry) -> Option<i64>| sources.iter().map(|(_, e)| f(e)).collect::<Option<Vec<_>>>();
+        let (lo, hi) =
+            (bound(|e| e.min_timestamp_micros).and_then(|v| v.into_iter().min()), bound(|e| e.max_timestamp_micros).and_then(|v| v.into_iter().max()));
+        let mut published = Vec::with_capacity(added.len());
+        for (uri, (blob, rows)) in added.iter().zip(built) {
+            let stats = super::IndexBuildStats {
+                element_fields: sources[0].1.element_fields.clone(),
+                fields: sources[0].1.fields.clone(),
+                rows,
+                batches: 0,
+                min_timestamp_micros: lo,
+                max_timestamp_micros: hi,
+                segments: 1,
+            };
+            let rel = rel_of(uri);
+            let path = super::index_path_for_parquet(table, &rel);
+            published.push(self.publish_built_index(table, project_id, &rel, path, vec![uri.clone()], Ordinality::Remapped, Ok((blob, stats)), defer).await?);
+        }
+        metrics::counter!(crate::database::scan_metric_names::TANTIVY_MERGED_FORWARD).increment(added.len() as u64);
+        info!(table, project_id, sources = sources.len(), outputs = added.len(), rows, event = "tantivy_remap_merged");
+        Ok(published)
     }
 
     /// Targeted compaction GC: drop manifest entries none of whose
@@ -2453,6 +2497,7 @@ impl TantivyIndexService {
                 .filter(|e| e.covered_files.iter().any(|u| !live.contains(u.as_str())))
                 .map(|e| {
                     e.covered_files.retain(|u| live.contains(u.as_str()));
+                    e.key_ordinals |= e.physical_ordinals();
                     e.ordinals_valid = false;
                     e.remapped = false;
                 })
@@ -2578,7 +2623,7 @@ mod remap_merge_tests {
         for input in [&a, &b] {
             svc.build_index_for_file(TABLE, PROJECT, input, input, store.clone()).await.unwrap();
         }
-        assert!(svc.remap_merge(TABLE, PROJECT, &[a.clone(), b.clone()], std::slice::from_ref(&out), store.clone()).await.unwrap());
+        assert_eq!(svc.remap_merge(TABLE, PROJECT, &[a.clone(), b.clone()], std::slice::from_ref(&out), store.clone(), false).await.unwrap().len(), 1);
         svc.gc_after_compaction(TABLE, PROJECT, std::slice::from_ref(&out)).await.unwrap();
         let manifest = super::super::load_manifest(store.as_ref(), TABLE, PROJECT).await.unwrap();
         let entry = manifest.entries.values().find(|e| e.covered_files == [out.clone()]).expect("the output has one entry");
@@ -2622,6 +2667,47 @@ mod remap_merge_tests {
         let a = put(&store, &format!("{dir}/a.parquet"), vec![row("a1", 10, 1, "h-a1")]).await;
         let out = put(&store, &format!("{dir}/out.parquet"), vec![row("a1", 10, 1, "h-a1"), row("stray", 11, 1, "h-s")]).await;
         svc.build_index_for_file(TABLE, PROJECT, &a, &a, store.clone()).await.unwrap();
-        assert!(!svc.remap_merge(TABLE, PROJECT, std::slice::from_ref(&a), std::slice::from_ref(&out), store).await.unwrap());
+        assert!(svc.remap_merge(TABLE, PROJECT, std::slice::from_ref(&a), std::slice::from_ref(&out), store, false).await.unwrap().is_empty());
+    }
+
+    /// Indexes carried onto an earlier rewrite's output, then pruned off their own files, still
+    /// seed a remap through the files their keys name: they consolidate that output in place
+    /// (backfill's path), and a later rewrite splitting it takes one index per output, each
+    /// holding exactly its rows although two entries now index every row.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_remap_merge_finds_carried_sources_through_their_key_and_splits_across_outputs() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let cache = tempfile::tempdir().unwrap();
+        let cfg: Arc<TantivyConfig> = Arc::new(serde_json::from_str("{}").unwrap());
+        let svc = Arc::new(TantivyIndexService::new(store.clone(), cfg.clone(), cache.path().join("scratch")));
+        let search = Arc::new(TantivySearchService::new(store.clone(), cache.path().to_path_buf(), cfg));
+        svc.with_reader(&search);
+        let dir = format!("project_id={PROJECT}/date=2026-11-01");
+        let a = put(&store, &format!("{dir}/a.parquet"), vec![row("a1", 10, 1, "h-a1"), row("x", 20, 1, "h-old")]).await;
+        let b = put(&store, &format!("{dir}/b.parquet"), vec![row("x", 20, 2, "h-new"), row("b1", 30, 1, "h-b1")]).await;
+        let mid = put(&store, &format!("{dir}/mid.parquet"), vec![row("b1", 30, 1, "h-b1"), row("x", 20, 2, "h-new"), row("a1", 10, 1, "h-a1")]).await;
+        for input in [&a, &b] {
+            svc.build_index_for_file(TABLE, PROJECT, input, input, store.clone()).await.unwrap();
+        }
+        // As published before `key_ordinals` existed: the carry must derive it.
+        super::super::mutate(store.as_ref(), TABLE, PROJECT, |m| (m.entries.values_mut().for_each(|e| e.key_ordinals = false), true)).await.unwrap();
+        let mid_only = std::slice::from_ref(&mid);
+        assert!(svc.carry_forward_after_compaction(TABLE, PROJECT, &[a.clone(), b.clone()], mid_only).await.unwrap());
+        svc.gc_after_compaction(TABLE, PROJECT, mid_only).await.unwrap();
+        let consolidated = svc.remap_merge(TABLE, PROJECT, mid_only, mid_only, store.clone(), false).await.unwrap();
+        assert!(matches!(&consolidated[..], [(key, e)] if *key == mid && e.remapped && e.rows == 3), "{consolidated:?}");
+
+        let out1 = put(&store, &format!("{dir}/out1.parquet"), vec![row("b1", 30, 1, "h-b1")]).await;
+        let out2 = put(&store, &format!("{dir}/out2.parquet"), vec![row("x", 20, 2, "h-new"), row("a1", 10, 1, "h-a1")]).await;
+        let outs = [out1.clone(), out2.clone()];
+        let split = svc.remap_merge(TABLE, PROJECT, mid_only, &outs, store.clone(), false).await.unwrap();
+        let rows: Vec<_> = split.iter().map(|(key, e)| (key.clone(), e.rows, e.key_ordinals)).collect();
+        assert_eq!(rows, [(out1, 1, true), (out2, 2, true)], "one doc per output row");
+        svc.gc_after_compaction(TABLE, PROJECT, &outs).await.unwrap();
+        let ordinal = async |hash: &str| search.search(TABLE, PROJECT, "name", hash).await.unwrap().unwrap().iter().map(|h| h.row_ordinal).collect::<Vec<_>>();
+        assert_eq!(ordinal("h-b1").await, [Some(0)]);
+        assert_eq!(ordinal("h-new").await, [Some(0)]);
+        assert_eq!(ordinal("h-a1").await, [Some(1)]);
+        assert!(ordinal("h-old").await.is_empty());
     }
 }
