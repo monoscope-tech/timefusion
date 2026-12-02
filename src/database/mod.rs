@@ -3191,10 +3191,7 @@ impl Database {
 
     fn build_storage_options(&self) -> HashMap<String, String> {
         let storage_options = self.config.aws.build_storage_options(self.default_s3_endpoint.as_deref());
-        debug!(
-            "Storage options configured: {:?}",
-            storage_options.iter().filter(|(k, _)| !k.contains("secret") && !k.contains("password")).collect::<HashMap<_, _>>()
-        );
+        debug!("Storage options configured: {:?}", storage_options.iter().filter(|(k, _)| !is_sensitive_option_key(k)).collect::<HashMap<_, _>>());
         storage_options
     }
 
@@ -8053,6 +8050,14 @@ mod writer_properties_tests {
         assert!(!sorted);
         assert_eq!(drain(passthrough).len(), 2);
     }
+}
+
+// Keys whose values must never be logged. Matched case-insensitively: the storage
+// option key is `AWS_SECRET_ACCESS_KEY` (upper-case), which a case-sensitive
+// `contains("secret")` check missed, printing the AWS secret at debug level.
+pub(crate) fn is_sensitive_option_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    k.contains("secret") || k.contains("password") || k.contains("token")
 }
 
 #[cfg(test)]
