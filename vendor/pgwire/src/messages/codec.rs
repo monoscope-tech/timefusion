@@ -83,6 +83,15 @@ where
     F: Fn(&mut BytesMut, usize) -> PgWireResult<T>,
 {
     if let Some(msg_len) = get_length(buf, offset) {
+        // The length field counts its own 4 bytes, so any real message is >= 4. A smaller
+        // declared length makes the body decoders underflow `msg_len - 4` (a usize wrap) and
+        // panic the connection task on `split_to`. Reject it as invalid input instead.
+        if msg_len < 4 {
+            return Err(PgWireError::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("message length {msg_len} is below the 4-byte minimum"),
+            )));
+        }
         if msg_len > max_size {
             return Err(PgWireError::MessageTooLarge(max_size, msg_len));
         }
