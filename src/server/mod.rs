@@ -2624,22 +2624,25 @@ mod streaming_tests {
 #[cfg(test)]
 mod timeout_classification_tests {
     use super::{QueryKind, classify_query, statement_timeout_applies};
+    use test_case::test_case;
 
-    #[test]
-    fn keyword_in_string_literal_does_not_misclassify_a_read() {
-        // Regression: classification matched keywords in the raw text, so a read whose
-        // literal contained ` delete ` was tagged DML and escaped the read-only statement
-        // timeout (DML/DDL are intentionally exempt). It must classify as a read.
-        let q = "WITH a AS (SELECT 1) SELECT * FROM otel_logs_and_spans WHERE message <> ' delete ' AND project_id = 'p'";
-        assert_eq!(classify_query(q).0, QueryKind::Select);
-        assert!(statement_timeout_applies(q));
-    }
-
-    #[test]
-    fn real_writes_still_classify_as_dml_ddl_and_stay_exempt() {
-        assert_eq!(classify_query("INSERT INTO t SELECT 1").0, QueryKind::Dml);
-        assert_eq!(classify_query("DELETE FROM t WHERE project_id = 'p'").0, QueryKind::Dml);
-        assert_eq!(classify_query("CREATE TABLE t (a int)").0, QueryKind::Ddl);
-        assert!(!statement_timeout_applies("INSERT INTO t SELECT 1"));
+    // Reads whose string literals or comments contain a write keyword must classify as reads
+    // (and so keep the statement timeout); real writes and data-modifying CTEs stay DML/DDL
+    // (and stay exempt). Regression: classification used to match keywords in the raw text,
+    // so ` delete ` inside a literal pushed a read into the DML bucket and skipped the timeout.
+    #[test_case("WITH a AS (SELECT 1) SELECT * FROM otel_logs_and_spans WHERE message <> ' delete ' AND project_id = 'p'", QueryKind::Select ; "single-quoted literal keyword")]
+    #[test_case("SELECT $x$ delete me $x$ AS c FROM t", QueryKind::Select ; "dollar-quoted literal keyword")]
+    #[test_case("SELECT 1 -- delete\nFROM t", QueryKind::Select ; "line comment keyword")]
+    #[test_case("SELECT 1 /* update */ FROM t", QueryKind::Select ; "block comment keyword")]
+    #[test_case("SELECT E'delete' AS c FROM t", QueryKind::Select ; "escape-string literal keyword")]
+    #[test_case("EXPLAIN SELECT 1 FROM t", QueryKind::Select ; "explain select stays a read")]
+    #[test_case("INSERT INTO t SELECT 1", QueryKind::Dml ; "insert select is a write")]
+    #[test_case("DELETE FROM t WHERE project_id = 'p'", QueryKind::Dml ; "delete is a write")]
+    #[test_case("WITH x AS (SELECT 1) INSERT INTO t SELECT 1", QueryKind::Dml ; "data-modifying CTE is a write")]
+    #[test_case("CREATE TABLE t (a int)", QueryKind::Ddl ; "create is ddl")]
+    fn classifies_on_normalized_sql(query: &str, expected: QueryKind) {
+        assert_eq!(classify_query(query).0, expected);
+        // A read keeps the timeout; a write is exempt.
+        assert_eq!(statement_timeout_applies(query), expected == QueryKind::Select);
     }
 }
