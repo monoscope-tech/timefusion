@@ -3191,10 +3191,7 @@ impl Database {
 
     fn build_storage_options(&self) -> HashMap<String, String> {
         let storage_options = self.config.aws.build_storage_options(self.default_s3_endpoint.as_deref());
-        debug!(
-            "Storage options configured: {:?}",
-            storage_options.iter().filter(|(k, _)| !is_sensitive_option_key(k)).collect::<HashMap<_, _>>()
-        );
+        debug!("Storage options configured: {:?}", storage_options.iter().filter(|(k, _)| !is_sensitive_option_key(k)).collect::<HashMap<_, _>>());
         storage_options
     }
 
