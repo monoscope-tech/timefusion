@@ -12434,3 +12434,18 @@ async fn the_impact_review_routes_to_its_tier() -> Result<()> {
     assert_eq!(row, ["api", "prod", "8", "4"], "{text}");
     Ok(())
 }
+
+#[test]
+fn sensitive_option_key_redaction_is_case_insensitive() {
+    // Regression: the storage-option key is `AWS_SECRET_ACCESS_KEY` (upper-case),
+    // and a case-sensitive `contains("secret")` filter let the AWS secret print at
+    // debug level. These are the real keys build_storage_options emits.
+    assert!(is_sensitive_option_key("AWS_SECRET_ACCESS_KEY"));
+    assert!(is_sensitive_option_key("aws_secret_access_key"));
+    assert!(is_sensitive_option_key("PGWIRE_PASSWORD"));
+    assert!(is_sensitive_option_key("AWS_SESSION_TOKEN"));
+    // Non-secret identifiers still print.
+    assert!(!is_sensitive_option_key("AWS_ENDPOINT_URL"));
+    assert!(!is_sensitive_option_key("AWS_ALLOW_HTTP"));
+    assert!(!is_sensitive_option_key("AWS_REGION"));
+}
