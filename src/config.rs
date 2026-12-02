@@ -1371,6 +1371,14 @@ pub struct CoreConfig {
     pub pgwire_user: String,
     #[serde(default)]
     pub pgwire_password: Option<String>,
+    /// PEM certificate + PKCS#8 key enabling in-process TLS on the pgwire listener. Both unset ⇒
+    /// no TLS (unchanged — the listener stays plaintext behind the trusted network). Set both to
+    /// terminate TLS in TimeFusion itself. A set-but-invalid pair aborts startup rather than
+    /// silently serving cleartext (see `validate_pgwire_tls` in main).
+    #[serde(default)]
+    pub pgwire_tls_cert_path: Option<String>,
+    #[serde(default)]
+    pub pgwire_tls_key_path: Option<String>,
     /// Interactive statement cap, in seconds.
     #[serde_inline_default(90)]
     pub timefusion_pgwire_max_statement_secs: u64,

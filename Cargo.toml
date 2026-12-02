@@ -54,6 +54,8 @@ bytes = { version = "1.4", features = ["serde"] }
 datafusion-postgres = "0.18"
 datafusion-functions-json = "0.55.4"
 anyhow = "1.0.100"
+rustls = "0.23"
+rustls-pemfile = "2.2"
 twox-hash = "2.1"
 fastrand = "2"
 fnv = "1"
