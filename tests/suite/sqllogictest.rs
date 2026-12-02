@@ -379,6 +379,7 @@ mod sqllogictest_tests {
         partition_pruning_test,
         pg_catalog,
         percentile_functions,
+        product_analytics,
         variant_column,
         variant_functions,
     );
