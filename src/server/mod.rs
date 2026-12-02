@@ -1176,7 +1176,10 @@ const QUERY_KINDS: [(&str, &str, QueryKind, &str); 7] = [
 /// order let `select` win on `INSERT ... SELECT` — handing a write the read-only statement timeout.
 /// In the fallback pass a write outranks a read for the same reason.
 fn classify_query(query: &str) -> (QueryKind, &'static str) {
-    let q = query.trim().to_lowercase();
+    // Classify on the normalized text (string literals and comments stripped), so a keyword
+    // inside a literal cannot drive the decision — e.g. `WITH a AS (...) SELECT ... WHERE x
+    // <> ' delete '` is a read, not DML, and must not escape the read-only statement timeout.
+    let q = normalized_query(query);
     let embedded = || QUERY_KINDS.iter().filter(|(_, _, kind, _)| *kind != QueryKind::Select).chain(QUERY_KINDS.iter());
     QUERY_KINDS
         .iter()
@@ -2615,5 +2618,28 @@ mod streaming_tests {
         .await??;
         drop(tasks);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod timeout_classification_tests {
+    use super::{QueryKind, classify_query, statement_timeout_applies};
+
+    #[test]
+    fn keyword_in_string_literal_does_not_misclassify_a_read() {
+        // Regression: classification matched keywords in the raw text, so a read whose
+        // literal contained ` delete ` was tagged DML and escaped the read-only statement
+        // timeout (DML/DDL are intentionally exempt). It must classify as a read.
+        let q = "WITH a AS (SELECT 1) SELECT * FROM otel_logs_and_spans WHERE message <> ' delete ' AND project_id = 'p'";
+        assert_eq!(classify_query(q).0, QueryKind::Select);
+        assert!(statement_timeout_applies(q));
+    }
+
+    #[test]
+    fn real_writes_still_classify_as_dml_ddl_and_stay_exempt() {
+        assert_eq!(classify_query("INSERT INTO t SELECT 1").0, QueryKind::Dml);
+        assert_eq!(classify_query("DELETE FROM t WHERE project_id = 'p'").0, QueryKind::Dml);
+        assert_eq!(classify_query("CREATE TABLE t (a int)").0, QueryKind::Ddl);
+        assert!(!statement_timeout_applies("INSERT INTO t SELECT 1"));
     }
 }
