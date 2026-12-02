@@ -42,6 +42,20 @@ FROM (VALUES
 p1 1
 p2 0
 
+# The same shapes with only the literals changed must not reuse a cached plan's
+# window or depth.
+query II
+SELECT cardinality(window_funnel(60000, false, ts, v, c1, c2)), cardinality(path_edges(ts, v, true, 3))
+FROM (VALUES (TIMESTAMP '2026-01-01 00:00:00', 'a', true, false), (TIMESTAMP '2026-01-01 00:00:30', 'b', false, true)) t(ts, v, c1, c2);
+----
+2 2
+
+query II
+SELECT cardinality(window_funnel(1000, false, ts, v, c1, c2)), cardinality(path_edges(ts, v, true, 1))
+FROM (VALUES (TIMESTAMP '2026-01-01 00:00:00', 'a', true, false), (TIMESTAMP '2026-01-01 00:00:30', 'b', false, true)) t(ts, v, c1, c2);
+----
+1 1
+
 # --- path_edges: edge counts by depth --------------------------------------
 # p1: A,A,B,C,D -> A>B, B>C, C>D. p2: A,B -> A>B, B>$exit. p3: A,C,D,E -> A>C, C>D, D>E.
 query ITTI

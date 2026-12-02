@@ -1739,8 +1739,7 @@ impl SeqAccumulator {
         for row in rows {
             self.rows.push(row?);
         }
-        // Amortized: re-cap only once the overflow is as large as the cap.
-        if self.rows.len() > 2 * SEQ_ROW_CAP {
+        if self.rows.len() > SEQ_ROW_CAP {
             self.sort_trim();
         }
         Ok(())
