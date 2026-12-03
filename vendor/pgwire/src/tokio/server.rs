@@ -28,7 +28,7 @@ use crate::messages::response::{GssEncResponse, ReadyForQuery, SslResponse, Tran
 use crate::messages::startup::SecretKey;
 use crate::messages::{
     DecodeContext, PgWireBackendMessage, PgWireFrontendMessage, ProtocolVersion,
-    SslNegotiationMetaMessage,
+    SMALL_PACKET_SIZE_LIMIT, SslNegotiationMetaMessage,
 };
 
 /// startup timeout
@@ -61,7 +61,16 @@ impl<S> Decoder for PgWireMessageServerCodec<S> {
                 self.decode_context.awaiting_frontend_startup = true;
             }
 
-            _ => {
+            state => {
+                // Before authentication completes only password-family messages are valid, and
+                // those are small. Without this cap an unauthenticated peer could declare a
+                // Query/CopyData frame of up to ~1 GiB and make the codec buffer all of it.
+                if matches!(state, PgWireConnectionState::AuthenticationInProgress)
+                    && let Some(len) = src.get(1..5).map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+                    && len > SMALL_PACKET_SIZE_LIMIT
+                {
+                    return Err(PgWireError::MessageTooLarge(SMALL_PACKET_SIZE_LIMIT, len));
+                }
                 self.decode_context.awaiting_frontend_startup = false;
                 self.decode_context.awaiting_frontend_ssl = false;
             }

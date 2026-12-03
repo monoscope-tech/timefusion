@@ -2687,3 +2687,31 @@ mod timeout_classification_tests {
         assert!(statement_timeout_applies(query));
     }
 }
+
+#[cfg(test)]
+mod preauth_frame_tests {
+    use bytes::{BufMut, BytesMut};
+    use datafusion_postgres::pgwire::api::{ClientInfo, DefaultClient, PgWireConnectionState};
+    use datafusion_postgres::pgwire::messages::PgWireFrontendMessage;
+    use datafusion_postgres::pgwire::tokio::server::PgWireMessageServerCodec;
+    use tokio_util::codec::Decoder;
+
+    fn frame(tag: u8, declared_len: i32, body: &[u8]) -> BytesMut {
+        let mut buf = BytesMut::new();
+        buf.put_u8(tag);
+        buf.put_i32(declared_len);
+        buf.put_slice(body);
+        buf
+    }
+
+    // Regression: while authentication was in progress the codec dispatched every frame type at its
+    // normal limit, so an unauthenticated peer could declare a ~1 GiB Query and have it buffered.
+    #[test]
+    fn preauth_oversized_frame_is_rejected_before_buffering() {
+        let mut client = DefaultClient::<()>::new("127.0.0.1:5432".parse().unwrap(), false);
+        client.set_state(PgWireConnectionState::AuthenticationInProgress);
+        let mut codec = PgWireMessageServerCodec::new(client);
+        assert!(codec.decode(&mut frame(b'Q', 100 << 20, b"SELECT")).is_err());
+        assert!(matches!(codec.decode(&mut frame(b'p', 4 + 7, b"secret\0")), Ok(Some(PgWireFrontendMessage::PasswordMessageFamily(_)))));
+    }
+}
