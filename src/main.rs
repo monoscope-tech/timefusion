@@ -106,6 +106,30 @@ fn probe_ip(bind: IpAddr) -> IpAddr {
     }
 }
 
+/// Build the pgwire TLS acceptor exactly as datafusion-postgres will, so a misconfigured pair
+/// (missing, empty, non-PEM, or a mismatched cert/key) ABORTS startup. The server itself only
+/// `warn!`s and falls back to cleartext on a load failure — a silent downgrade that would run
+/// production unencrypted while looking configured.
+fn validate_pgwire_tls(cert_path: &str, key_path: &str) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::{fs::File, io::BufReader};
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let certs = rustls_pemfile::certs(&mut BufReader::new(File::open(cert_path).with_context(|| format!("open PGWIRE_TLS_CERT_PATH {cert_path}"))?))
+        .collect::<Result<Vec<_>, _>>()
+        .with_context(|| format!("parse certificates in {cert_path}"))?;
+    anyhow::ensure!(!certs.is_empty(), "no PEM certificates in {cert_path}");
+    let key = rustls_pemfile::pkcs8_private_keys(&mut BufReader::new(File::open(key_path).with_context(|| format!("open PGWIRE_TLS_KEY_PATH {key_path}"))?))
+        .next()
+        .transpose()
+        .with_context(|| format!("parse PKCS#8 key in {key_path}"))?
+        .with_context(|| format!("no PKCS#8 private key in {key_path}"))?;
+    rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, rustls::pki_types::PrivateKeyDer::from(key))
+        .context("pgwire TLS cert/key rejected by rustls (mismatched pair or unsupported algorithm)")?;
+    Ok(())
+}
+
 /// `bind_listener` parses `"{host}:{port}"`, so IPv6 needs brackets.
 fn listener_host(ip: IpAddr) -> String {
     match ip {
@@ -458,7 +482,16 @@ async fn async_main(cfg: &'static AppConfig) -> anyhow::Result<()> {
     // recovery). Clients connecting in that window get SQLSTATE 57P03
     // ("starting up") from the early-bind responder instead of ECONNREFUSED,
     // which standard drivers retry on cleanly.
-    let pg_opts = ServerOptions::new().with_host(listener_host(cfg.core.pgwire_host)).with_port(cfg.core.pgwire_port);
+    let mut pg_opts = ServerOptions::new().with_host(listener_host(cfg.core.pgwire_host)).with_port(cfg.core.pgwire_port);
+    match (cfg.core.pgwire_tls_cert_path.as_deref(), cfg.core.pgwire_tls_key_path.as_deref()) {
+        (Some(cert), Some(key)) => {
+            validate_pgwire_tls(cert, key)?;
+            pg_opts = pg_opts.with_tls_cert_path(Some(cert.to_string())).with_tls_key_path(Some(key.to_string()));
+            info!("pgwire TLS enabled (cert {cert})");
+        }
+        (None, None) => {}
+        _ => anyhow::bail!("PGWIRE_TLS_CERT_PATH and PGWIRE_TLS_KEY_PATH must be set together or not at all"),
+    }
     let pg_listener = datafusion_postgres::bind_listener(pg_opts.host(), *pg_opts.port(), *pg_opts.backlog()).await?;
     let early_shutdown = tokio_util::sync::CancellationToken::new();
     let early_task = tokio::spawn({
@@ -1075,6 +1108,90 @@ async fn reconcile_tantivy(db: &Database, table: &str) {
         Ok((0, 0, 0)) => {}
         Ok((built, removed, blobs)) => println!("tantivy reconcile: built={built} manifest_entries_removed={removed} blobs_deleted={blobs}"),
         Err(e) => eprintln!("tantivy reconcile FAILED (indexes stale until the next reconcile or server backfill): {e}"),
+    }
+}
+
+#[cfg(test)]
+mod pgwire_tls_tests {
+    use super::validate_pgwire_tls;
+    use std::io::Write;
+
+    const CERT: &str = concat!(
+        "-----BEGIN CERTIFICATE-----\n",
+        "MIIC9DCCAdygAwIBAgIUYaaM5wjXv7oXiBT9CR3Zr/WFZ7UwDQYJKoZIhvcNAQEL\n",
+        "BQAwGjEYMBYGA1UEAwwPdGltZWZ1c2lvbi10ZXN0MB4XDTI2MTIwMjE4NDgxMVoX\n",
+        "DTM2MTEyOTE4NDgxMVowGjEYMBYGA1UEAwwPdGltZWZ1c2lvbi10ZXN0MIIBIjAN\n",
+        "BgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA75UIqGh81TL1jhwB/ueDojQX32Eh\n",
+        "InhkpYEWbIsb4IM9fehm2g0DfhXxasQmgGwELgpl/bkqdxYSCAWxXgp9wlOzMKX4\n",
+        "Y6zegMutxMvRNvky+IS1nQU8++dv5dHpnq9BixoBRXb2AaoqqEyOIw9Gh/C0hjZ4\n",
+        "mtgmHmeOvHs7z9VTZ4jzwWB7Sr73T2yDTVkLbCRwIWoGqWi+PjGM0dKC/9Z6j0on\n",
+        "6Bpe5pBOFm/zhJt1ER8e5fRRJIFMtresHM/vOwNk3cC26uIZ+mOZTK7C42FQ5e8z\n",
+        "V3V80V2TuvWVyLWIPsa88hy7PPlH9NXYJi+/l/lP0a7mnHTvfaSbeng7sQIDAQAB\n",
+        "ozIwMDAdBgNVHQ4EFgQU88HW3s2nEwt+CzviANNs52z3aYQwDwYDVR0TAQH/BAUw\n",
+        "AwEB/zANBgkqhkiG9w0BAQsFAAOCAQEAcFgCcNlHvvLt0KKN11hsPqqnNTYToz9r\n",
+        "oVoMh69QJDh6ot1feLtraF1MTTPQR6PKBRvKGE1en5RbwQCY7HCVWrunLpSS0eBd\n",
+        "ETdYYl+/p3O5ioTOvdiTQNFFPUUuV8XtCf9lyCsRDu0E3+AOcWAMaQ7FATQOmYrh\n",
+        "g0KjIDrG6gZbqyfRRYDXHyDc6nxsOq5e5YCwHT6/OMFAPREN6WsHjVqm7qefd+lt\n",
+        "XjcwbZrewBfoRw0AD6nxjUxIRYZWhbmE2C3zprc3CRwPyZlPAmNp9XjVlDBdxGH4\n",
+        "qtiovq7rKfJcZA/ZHPp0vB+lE4/JK5Xz98jl1JdnVGEhnYlYyQJk4w==\n",
+        "-----END CERTIFICATE-----\n",
+    );
+    const KEY: &str = concat!(
+        "-----BEGIN PRIVATE KEY-----\n",
+        "MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQDvlQioaHzVMvWO\n",
+        "HAH+54OiNBffYSEieGSlgRZsixvggz196GbaDQN+FfFqxCaAbAQuCmX9uSp3FhII\n",
+        "BbFeCn3CU7MwpfhjrN6Ay63Ey9E2+TL4hLWdBTz752/l0emer0GLGgFFdvYBqiqo\n",
+        "TI4jD0aH8LSGNnia2CYeZ468ezvP1VNniPPBYHtKvvdPbINNWQtsJHAhagapaL4+\n",
+        "MYzR0oL/1nqPSifoGl7mkE4Wb/OEm3URHx7l9FEkgUy2t6wcz+87A2TdwLbq4hn6\n",
+        "Y5lMrsLjYVDl7zNXdXzRXZO69ZXItYg+xrzyHLs8+Uf01dgmL7+X+U/RruacdO99\n",
+        "pJt6eDuxAgMBAAECggEAG6XcQOsF9OiTk9nBlTQMacyPMLUZyMuR+dOCzfXjuq4K\n",
+        "i5wlOmakD4niuUp3kvxkIxgKGxSiROnkHM7jYBHf32wfUq7kkkQhzUU0AXDv7OMn\n",
+        "MazG9J7lIcDcle36gtiAvNe8a9LFov2LPK7Q/FTH8+ogOxjQJDZrd7jFrRSfm2Uu\n",
+        "t4Sfojf+39Owr2n+UfR7pUi3DwxsGm2VhaBXtKU9hP7fbpr651J0x6W1bitJvfZh\n",
+        "OHKTS07U+hz+g7uJsKSumkZ9+XweqTJdcOnobUT1nQ9AgGpLnqt+NXklBiJzJ/c1\n",
+        "iYFnX6MkrhixKWxhNF9LIW8gUcEgh0Nx9Y/uYG9zfQKBgQD7FQ8Lm3eOQQvyMckv\n",
+        "0nbqgSzbRbFiUq3MhS34RQJxQqR3M7jluBUmQjymKaymC8dyb84si4g5BCgU3AR7\n",
+        "wTYWXfhaq6nCU9FC+9IHowp61gGrVukax01TyKKhfcv6W814RLysA366wemO43dD\n",
+        "5l3VcqcuTLdRHU2fRXrSyN5nkwKBgQD0RlAZIgefsuzZwG3AixHeg5R+bKV6cFSn\n",
+        "fBciPgxH9Qhum+aBx5WEHyX1CXn0cM1EpDvvaYxpD6lz8g3SfQf7w2HjTc8OIqh+\n",
+        "4EMPxy3HsjkKM/oUD/eF/A8LT8Nw5aIuWVOFxwe8RFCi9eZK1tZdnSvj0RQTRDCD\n",
+        "Q3BLIqmSKwKBgFW6zgVPkxXOXe7XUvNyMEpHyvIfrL5+rnsbqiOQJJJZh+Bvl51Q\n",
+        "KmCC00SFDD8x3GrVhBcvmVamda0RprI+uWIPueHzpSYGCniNlRwobkac1bsUFMmg\n",
+        "7WVDJ0xusHwOZmy/Q5CULOxFk6LHRgy4Fqfv2udzKFCY6c0NIy/fiBjjAoGAbwzw\n",
+        "KRzhXmbXan8i5h/TNdeX0InQCQO8WI//bF/M8YGiHbbeai2z+Wa3uNhgCxKlHwmS\n",
+        "/dp8LN8j6EQoqIKS+I/wloevE/wJofSOSEQCugB6EftjO2+u1cirhjby4QZkXrHZ\n",
+        "WL4M9DgSeKNV2LwmpFRpuZ45hDDB5UrpaB8P/BUCgYAO8twqrbMhLK9jCbUXMSfw\n",
+        "t6UQzsNdWdkYE3hvUuE5pJ8DOpbYO7BfDeZIQ9B+kjnnZ78hEnYZgkPwnQnGZZKQ\n",
+        "zDiDn2MUaMhrbH0PfIS+GUH2Ldh+TzmuLEG5FSrEHaQH0rHD+Yt/hWVhAzEY4fYH\n",
+        "qK4GlAIgNipu29T/PtIfsA==\n",
+        "-----END PRIVATE KEY-----\n",
+    );
+
+    fn tmp(contents: &str) -> tempfile::NamedTempFile {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(contents.as_bytes()).unwrap();
+        f
+    }
+    fn path(f: &tempfile::NamedTempFile) -> String {
+        f.path().to_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn valid_pair_is_accepted() {
+        let (c, k) = (tmp(CERT), tmp(KEY));
+        assert!(validate_pgwire_tls(&path(&c), &path(&k)).is_ok());
+    }
+
+    // The whole point of the PR: a misconfigured pair must ABORT, never silently serve cleartext.
+    #[test]
+    fn misconfigured_pairs_abort() {
+        let (c, k) = (tmp(CERT), tmp(KEY));
+        // Missing cert file.
+        assert!(validate_pgwire_tls("/no/such/cert.pem", &path(&k)).is_err());
+        // A file that is not PEM at all.
+        assert!(validate_pgwire_tls(&path(&tmp("not a certificate")), &path(&k)).is_err());
+        // Cert supplied where the key should be: parses as PEM but is not a private key.
+        assert!(validate_pgwire_tls(&path(&c), &path(&tmp(CERT))).is_err());
     }
 }
 
