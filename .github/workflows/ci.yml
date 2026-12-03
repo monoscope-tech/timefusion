@@ -12,7 +12,6 @@ on:
 
 permissions:
   contents: write # to publish attestation refs under refs/ci-attest/*
-  packages: read # pull the GHCR MinIO/mc images; jobs that run PR code must not hold a push credential
 
 # A newer push makes an in-flight run for the same branch obsolete. Keep pull
 # requests isolated from one another while avoiding wasted runner minutes
@@ -172,7 +171,7 @@ jobs:
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          password: ${{ secrets.GH_TOKEN }}
       - name: Start MinIO
         run: |
           # Pinned to a known-good release so a breaking upstream tag doesn't silently break CI.
@@ -288,7 +287,7 @@ jobs:
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          password: ${{ secrets.GH_TOKEN }}
       # Capped at 2 concurrent: each e2e test starts its own MinIO container, and
       # more than a couple at a time swamps a 4-vCPU runner (the 2026-07-20
       # cold_start timeout). The WAL is per-test-config now, so the old
