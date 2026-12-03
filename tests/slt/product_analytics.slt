@@ -1,0 +1,138 @@
+# Product analytics UDAFs: window_funnel and path_edges, in the exact shapes
+# monoscope sends over PGWire.
+
+# --- window_funnel: step stats over each person's longest chain -------------
+# p1 reaches all 3 steps; p2's step 3 falls outside the 1-day window; p3 never
+# starts (c2 only, so an empty chain); p4 stops at step 1.
+query IRRR
+WITH chains AS (
+  SELECT person, window_funnel(86400000, false, ts, named_struct('trace_id', trace_id, 'duration', duration, 'err', err, 'ts', ts), c1, c2, c3) AS chain
+  FROM (VALUES
+    ('p1', TIMESTAMP '2026-01-01 00:00:00', 't1', 100, false, true, false, false),
+    ('p1', TIMESTAMP '2026-01-01 00:10:00', 't2', 200, true, false, true, false),
+    ('p1', TIMESTAMP '2026-01-01 00:20:00', 't3', 300, false, false, false, true),
+    ('p2', TIMESTAMP '2026-01-01 00:00:00', 't4', 100, false, true, false, false),
+    ('p2', TIMESTAMP '2026-01-01 00:05:00', 't5', 200, false, false, true, false),
+    ('p2', TIMESTAMP '2026-01-03 00:00:00', 't6', 300, false, false, false, true),
+    ('p3', TIMESTAMP '2026-01-01 00:00:00', 't7', 100, false, false, true, false),
+    ('p4', TIMESTAMP '2026-01-01 00:00:00', 't8', 100, true, true, false, false)
+  ) t(person, ts, trace_id, duration, err, c1, c2, c3) GROUP BY person)
+SELECT s.step, count(*) AS persons,
+       approx_percentile_cont(get_field(array_element(chain, s.step), 'duration'), 0.95) AS p95,
+       avg(CASE WHEN get_field(array_element(chain, s.step), 'err') THEN 1.0 ELSE 0.0 END) AS err_rate
+FROM chains CROSS JOIN unnest(range(1, 4)) AS s(step)
+WHERE cardinality(chain) >= s.step
+GROUP BY s.step ORDER BY s.step;
+----
+1 3 100 0.3333333333333333
+2 2 200 0.5
+3 1 300 0
+
+# Strict mode: p1's out-of-order c3 ends its chain at step 1; the empty chain is
+# an empty list, not NULL.
+query TI
+SELECT person, cardinality(window_funnel(86400000, true, ts, trace_id, c1, c2, c3))
+FROM (VALUES
+  ('p1', TIMESTAMP '2026-01-01 00:00:00', 't1', true, false, false),
+  ('p1', TIMESTAMP '2026-01-01 00:01:00', 't2', false, false, true),
+  ('p1', TIMESTAMP '2026-01-01 00:02:00', 't3', false, true, false),
+  ('p2', TIMESTAMP '2026-01-01 00:00:00', 't4', false, true, false)
+) t(person, ts, trace_id, c1, c2, c3) GROUP BY person ORDER BY person;
+----
+p1 1
+p2 0
+
+# The same shapes with only the literals changed must not reuse a cached plan's
+# window or depth.
+query II
+SELECT cardinality(window_funnel(60000, false, ts, v, c1, c2)), cardinality(path_edges(ts, v, true, 3))
+FROM (VALUES (TIMESTAMP '2026-01-01 00:00:00', 'a', true, false), (TIMESTAMP '2026-01-01 00:00:30', 'b', false, true)) t(ts, v, c1, c2);
+----
+2 2
+
+query II
+SELECT cardinality(window_funnel(1000, false, ts, v, c1, c2)), cardinality(path_edges(ts, v, true, 1))
+FROM (VALUES (TIMESTAMP '2026-01-01 00:00:00', 'a', true, false), (TIMESTAMP '2026-01-01 00:00:30', 'b', false, true)) t(ts, v, c1, c2);
+----
+1 1
+
+# --- path_edges: edge counts by depth --------------------------------------
+# p1: A,A,B,C,D -> A>B, B>C, C>D. p2: A,B -> A>B, B>$exit. p3: A,C,D,E -> A>C, C>D, D>E.
+query ITTI
+WITH p AS (SELECT person, path_edges(ts, node, true, 3) AS edges FROM (VALUES
+  ('p1', TIMESTAMP '2026-01-01 00:00:00', 'A'),
+  ('p1', TIMESTAMP '2026-01-01 00:00:01', 'A'),
+  ('p1', TIMESTAMP '2026-01-01 00:00:02', 'B'),
+  ('p1', TIMESTAMP '2026-01-01 00:00:03', 'C'),
+  ('p1', TIMESTAMP '2026-01-01 00:00:04', 'D'),
+  ('p2', TIMESTAMP '2026-01-01 00:00:00', 'A'),
+  ('p2', TIMESTAMP '2026-01-01 00:00:01', 'B'),
+  ('p3', TIMESTAMP '2026-01-01 00:00:00', 'A'),
+  ('p3', TIMESTAMP '2026-01-01 00:00:01', 'C'),
+  ('p3', TIMESTAMP '2026-01-01 00:00:02', 'D'),
+  ('p3', TIMESTAMP '2026-01-01 00:00:03', 'E')
+) t(person, ts, node) GROUP BY person)
+SELECT get_field(e, 'depth') AS depth, get_field(e, 'src') AS src, get_field(e, 'dst') AS dst, count(*) AS persons
+FROM (SELECT unnest(edges) AS e FROM p) x GROUP BY 1, 2, 3 ORDER BY 1, 4 DESC, 2, 3;
+----
+1 A B 2
+1 A C 1
+2 B $exit 1
+2 B C 1
+2 C D 1
+3 C D 1
+3 D E 1
+
+# A start filter: the path starts at the first anchor; no anchor, no edges.
+query TI
+SELECT person, cardinality(path_edges(ts, node, node = 'B', 2))
+FROM (VALUES
+  ('p1', TIMESTAMP '2026-01-01 00:00:00', 'A'),
+  ('p1', TIMESTAMP '2026-01-01 00:00:01', 'B'),
+  ('p1', TIMESTAMP '2026-01-01 00:00:02', 'C'),
+  ('p2', TIMESTAMP '2026-01-01 00:00:00', 'A')
+) t(person, ts, node) GROUP BY person ORDER BY person;
+----
+p1 2
+p2 0
+
+# --- Against the real table: a signup funnel per user over span names ------
+statement ok
+INSERT INTO otel_logs_and_spans (
+    project_id, timestamp, id, hashes, date, name, kind,
+    resource___service___name, status_code, level, duration,
+    context___trace_id, attributes___user___id, summary
+) VALUES
+    ('pa_funnel', TIMESTAMP '2026-02-01T10:00:00Z', 'pa1', ARRAY['h']::VARCHAR[], DATE '2026-02-01', 'view', 'server', 'web', 'OK', 'INFO', 1000, 'tr1', 'u1', ARRAY['s']),
+    ('pa_funnel', TIMESTAMP '2026-02-01T10:01:00Z', 'pa2', ARRAY['h']::VARCHAR[], DATE '2026-02-01', 'signup', 'server', 'web', 'ERROR', 'ERROR', 2000, 'tr2', 'u1', ARRAY['s']),
+    ('pa_funnel', TIMESTAMP '2026-02-01T10:02:00Z', 'pa3', ARRAY['h']::VARCHAR[], DATE '2026-02-01', 'pay', 'server', 'web', 'OK', 'INFO', 3000, 'tr3', 'u1', ARRAY['s']),
+    ('pa_funnel', TIMESTAMP '2026-02-01T11:00:00Z', 'pa4', ARRAY['h']::VARCHAR[], DATE '2026-02-01', 'view', 'server', 'web', 'OK', 'INFO', 1500, 'tr4', 'u2', ARRAY['s']),
+    ('pa_funnel', TIMESTAMP '2026-02-01T11:05:00Z', 'pa5', ARRAY['h']::VARCHAR[], DATE '2026-02-01', 'signup', 'server', 'web', 'OK', 'INFO', 2500, 'tr5', 'u2', ARRAY['s']),
+    ('pa_funnel', TIMESTAMP '2026-02-01T12:00:00Z', 'pa6', ARRAY['h']::VARCHAR[], DATE '2026-02-01', 'view', 'server', 'web', 'OK', 'INFO', 1200, 'tr6', 'u3', ARRAY['s'])
+
+query IIRR
+WITH chains AS (
+  SELECT attributes___user___id AS person,
+         window_funnel(86400000, false, timestamp, named_struct('trace_id', context___trace_id, 'duration', duration, 'err', status_code = 'ERROR', 'ts', timestamp), name = 'view', name = 'signup', name = 'pay') AS chain
+  FROM otel_logs_and_spans
+  WHERE project_id = 'pa_funnel' AND timestamp >= TIMESTAMP '2026-02-01T00:00:00Z' AND timestamp < TIMESTAMP '2026-02-02T00:00:00Z'
+  GROUP BY attributes___user___id)
+SELECT s.step, count(*) AS persons,
+       approx_percentile_cont(get_field(array_element(chain, s.step), 'duration'), 0.95) AS p95,
+       avg(CASE WHEN get_field(array_element(chain, s.step), 'err') THEN 1.0 ELSE 0.0 END) AS err_rate
+FROM chains CROSS JOIN unnest(range(1, 4)) AS s(step)
+WHERE cardinality(chain) >= s.step
+GROUP BY s.step ORDER BY s.step;
+----
+1 3 1500 0
+2 2 2500 0.5
+3 1 3000 0
+
+query TTI
+WITH p AS (SELECT attributes___user___id AS person, path_edges(timestamp, name, true, 2) AS edges
+           FROM otel_logs_and_spans WHERE project_id = 'pa_funnel' GROUP BY attributes___user___id)
+SELECT get_field(e, 'src') AS src, get_field(e, 'dst') AS dst, count(*) AS persons
+FROM (SELECT unnest(edges) AS e FROM p) x WHERE get_field(e, 'depth') = 1 GROUP BY 1, 2 ORDER BY 3 DESC, 1, 2;
+----
+view signup 2
+view $exit 1

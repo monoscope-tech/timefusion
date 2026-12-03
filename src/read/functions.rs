@@ -683,6 +683,8 @@ pub fn register_custom_functions(ctx: &mut datafusion::execution::context::Sessi
     ctx.register_udaf(AggregateUDF::from(HllAggUDF::default()));
     ctx.register_udaf(binary_state_udaf("hll_merge", DataType::Binary, Arc::new(|_| Ok(SketchAccumulator::<crate::read::Hll>::merging()))));
     ctx.register_udf(create_hll_count_udf());
+    ctx.register_udaf(AggregateUDF::from(WindowFunnelUDF::default()));
+    ctx.register_udaf(AggregateUDF::from(PathEdgesUDF::default()));
     ctx.register_udf(hash_bucket_udf());
 
     // text_match(col, 'query'): tantivy-accelerated full-text search, with a naive
@@ -1686,6 +1688,333 @@ pub fn hash_bucket_udf() -> ScalarUDF {
             Ok(ColumnarValue::Array(Arc::new(buckets)))
         }) as ScalarFunctionImplementation,
     )
+}
+
+// ============================================================================
+// Product analytics: `window_funnel` / `path_edges`
+// ============================================================================
+
+/// Rows kept per group. The earliest by ts win: min-k is associative, so capped
+/// partials merge to the same rows as one capped pass.
+const SEQ_ROW_CAP: usize = 10_000;
+
+#[derive(Debug, Clone, Copy)]
+enum SeqKind {
+    Funnel { window_us: i64, strict: bool, steps: usize },
+    Path { depth: usize },
+}
+
+/// One group's `(ts_us, condition bits, payload)` rows. path_edges' only bit is
+/// the anchor and its payload is the node.
+#[derive(Debug)]
+struct SeqAccumulator {
+    kind: SeqKind,
+    payload_type: DataType,
+    rows: Vec<(i64, u32, ScalarValue)>,
+}
+
+/// `ts`, `mask`, `payload` lists: rows are the partial state, so merges stay exact.
+fn seq_state_fields(payload: &DataType) -> Vec<FieldRef> {
+    [("ts", DataType::Int64), ("mask", DataType::UInt32), ("payload", payload.clone())]
+        .into_iter()
+        .map(|(name, dt)| Arc::new(Field::new(name, DataType::new_list(dt, true), true)))
+        .collect()
+}
+
+/// The constant at argument `i`; window/strict/depth must be literals.
+fn literal_arg(args: &datafusion::logical_expr::function::AccumulatorArgs, i: usize) -> datafusion::error::Result<ScalarValue> {
+    args.exprs[i]
+        .downcast_ref::<datafusion::physical_expr::expressions::Literal>()
+        .map(|l| l.value().clone())
+        .ok_or_else(|| DataFusionError::Plan(format!("{}: argument {} must be a literal", args.name, i + 1)))
+}
+
+impl SeqAccumulator {
+    fn sort_trim(&mut self) {
+        self.rows.sort_by_key(|r| r.0);
+        self.rows.truncate(SEQ_ROW_CAP);
+    }
+
+    fn push(&mut self, rows: impl IntoIterator<Item = datafusion::error::Result<(i64, u32, ScalarValue)>>) -> datafusion::error::Result<()> {
+        for row in rows {
+            self.rows.push(row?);
+        }
+        if self.rows.len() > SEQ_ROW_CAP {
+            self.sort_trim();
+        }
+        Ok(())
+    }
+}
+
+impl Accumulator for SeqAccumulator {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> datafusion::error::Result<()> {
+        let (ts, payload, conds) = match self.kind {
+            SeqKind::Funnel { .. } => (&values[2], values[3].clone(), &values[4..]),
+            SeqKind::Path { .. } => (&values[0], datafusion::arrow::compute::cast(&values[1], &DataType::Utf8)?, &values[2..3]),
+        };
+        let DataType::Timestamp(_, tz) = ts.data_type() else {
+            return datafusion::common::exec_err!("{:?} expects a timestamp, got {}", self.kind, ts.data_type());
+        };
+        let ts = datafusion::arrow::compute::cast(ts, &DataType::Timestamp(TimeUnit::Microsecond, tz.clone()))?;
+        let ts: &TimestampMicrosecondArray = downcast(&ts, "timestamp cast")?;
+        let conds: Vec<&BooleanArray> = conds.iter().map(|c| downcast(c, "conditions must be BOOLEAN")).collect::<datafusion::error::Result<_>>()?;
+        let mask = |i| conds.iter().enumerate().fold(0u32, |m, (k, c)| m | (u32::from(c.is_valid(i) && c.value(i)) << k));
+        // Funnel rows matching no step are never needed; path rows need a node.
+        let keep = |i, m| if matches!(self.kind, SeqKind::Funnel { .. }) { m != 0 } else { payload.is_valid(i) };
+        let rows: Vec<_> = (0..ts.len())
+            .filter(|&i| ts.is_valid(i))
+            .map(|i| (i, mask(i)))
+            .filter(|&(i, m)| keep(i, m))
+            .map(|(i, m)| Ok((ts.value(i), m, ScalarValue::try_from_array(&payload, i)?.compacted())))
+            .collect();
+        self.push(rows)
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> datafusion::error::Result<()> {
+        use datafusion::arrow::{array::AsArray, datatypes::*};
+        let [ts, masks, payloads] = states else { return datafusion::common::internal_err!("{:?} state has three columns", self.kind) };
+        let (ts, masks, payloads) = (ts.as_list::<i32>(), masks.as_list::<i32>(), payloads.as_list::<i32>());
+        let rows: Vec<_> = (0..ts.len())
+            .filter(|&r| ts.is_valid(r))
+            .flat_map(|r| {
+                let (t, m, p) = (ts.value(r), masks.value(r), payloads.value(r));
+                (0..t.len()).map(move |i| {
+                    Ok((t.as_primitive::<Int64Type>().value(i), m.as_primitive::<UInt32Type>().value(i), ScalarValue::try_from_array(&p, i)?.compacted()))
+                })
+            })
+            .collect();
+        self.push(rows)
+    }
+
+    fn state(&mut self) -> datafusion::error::Result<Vec<ScalarValue>> {
+        self.sort_trim();
+        let list = |values: Vec<ScalarValue>, dt: &DataType| ScalarValue::List(ScalarValue::new_list_nullable(&values, dt));
+        Ok(vec![
+            list(self.rows.iter().map(|r| ScalarValue::Int64(Some(r.0))).collect(), &DataType::Int64),
+            list(self.rows.iter().map(|r| ScalarValue::UInt32(Some(r.1))).collect(), &DataType::UInt32),
+            list(self.rows.iter().map(|r| r.2.clone()).collect(), &self.payload_type),
+        ])
+    }
+
+    fn evaluate(&mut self) -> datafusion::error::Result<ScalarValue> {
+        self.sort_trim();
+        Ok(match self.kind {
+            SeqKind::Funnel { window_us, strict, steps } => {
+                let chain = funnel_chain(&self.rows.iter().map(|r| (r.0, r.1)).collect::<Vec<_>>(), window_us, strict, steps);
+                ScalarValue::List(ScalarValue::new_list_nullable(&chain.into_iter().map(|i| self.rows[i].2.clone()).collect::<Vec<_>>(), &self.payload_type))
+            }
+            SeqKind::Path { depth } => {
+                let nodes: Vec<(bool, &str)> = self.rows.iter().map(|r| (r.1 != 0, r.2.try_as_str().flatten().unwrap_or_default())).collect();
+                let edges = path_edges(&nodes, depth);
+                let columns: Vec<ArrayRef> = vec![
+                    Arc::new(Int64Array::from_iter_values(edges.iter().map(|e| e.0))),
+                    Arc::new(StringArray::from_iter_values(edges.iter().map(|e| e.1))),
+                    Arc::new(StringArray::from_iter_values(edges.iter().map(|e| e.2))),
+                ];
+                let edges = datafusion::arrow::array::StructArray::new(EDGE_FIELDS.clone(), columns, None);
+                datafusion::common::utils::SingleRowListArrayBuilder::new(Arc::new(edges)).build_list_scalar()
+            }
+        })
+    }
+
+    fn size(&self) -> usize {
+        std::mem::size_of_val(self)
+            + self.rows.capacity() * std::mem::size_of::<(i64, u32, ScalarValue)>()
+            + self.rows.iter().map(|r| r.2.size()).sum::<usize>()
+    }
+}
+
+/// Indices of the longest step chain through ts-sorted `(ts, mask)` rows; the
+/// earliest start wins ties. Strict mode abandons a chain at a row matching a
+/// step other than the current or the next one.
+fn funnel_chain(rows: &[(i64, u32)], window: i64, strict: bool, steps: usize) -> Vec<usize> {
+    let mut best = vec![];
+    for start in (0..rows.len()).filter(|&i| rows[i].1 & 1 != 0) {
+        let mut chain = vec![start];
+        for (j, &(ts, mask)) in rows.iter().enumerate().skip(start + 1) {
+            let next = chain.len();
+            if next == steps || ts - rows[start].0 > window {
+                break;
+            }
+            if mask >> next & 1 != 0 {
+                chain.push(j);
+            } else if strict && mask & !(0b11 << (next - 1)) != 0 {
+                break;
+            }
+        }
+        if chain.len() > best.len() {
+            best = chain;
+            if best.len() == steps {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// `(depth, src, dst)` edges of the path from the first anchor: consecutive
+/// duplicates collapse, at most `depth` edges, and a path ending early exits to `$exit`.
+fn path_edges<'a>(rows: &[(bool, &'a str)], depth: usize) -> Vec<(i64, &'a str, &'a str)> {
+    use itertools::Itertools;
+    let Some(start) = rows.iter().position(|r| r.0) else { return vec![] };
+    let nodes: Vec<&str> = rows[start..].iter().map(|r| r.1).dedup().take(depth + 1).collect();
+    let exit = (nodes.len() <= depth).then(|| (nodes[nodes.len() - 1], "$exit"));
+    nodes.into_iter().tuple_windows().chain(exit).zip(1..).map(|((src, dst), i)| (i, src, dst)).collect()
+}
+
+static EDGE_FIELDS: LazyLock<datafusion::arrow::datatypes::Fields> = LazyLock::new(|| {
+    ["depth", "src", "dst"].into_iter().zip([DataType::Int64, DataType::Utf8, DataType::Utf8]).map(|(n, dt)| Field::new(n, dt, false)).collect()
+});
+
+udf_struct!(
+    /// `window_funnel(window_ms, strict, ts, payload, c1, ..., cN) -> LIST<payload>`:
+    /// the payloads of the group's longest ordered step chain within `window_ms`.
+    WindowFunnelUDF,
+    Signature::variadic_any(Volatility::Immutable)
+);
+
+impl datafusion::logical_expr::AggregateUDFImpl for WindowFunnelUDF {
+    udf_boilerplate!("window_funnel");
+
+    fn return_type(&self, arg_types: &[DataType]) -> datafusion::error::Result<DataType> {
+        if !(5..=36).contains(&arg_types.len()) {
+            return datafusion::common::plan_err!("window_funnel(window_ms, strict, ts, payload, c1, ..., cN) takes 1 to 32 conditions");
+        }
+        Ok(DataType::new_list(arg_types[3].clone(), true))
+    }
+
+    fn state_fields(&self, args: datafusion::logical_expr::function::StateFieldsArgs) -> datafusion::error::Result<Vec<FieldRef>> {
+        Ok(seq_state_fields(args.input_fields[3].data_type()))
+    }
+
+    fn accumulator(&self, args: datafusion::logical_expr::function::AccumulatorArgs) -> datafusion::error::Result<Box<dyn Accumulator>> {
+        let (ScalarValue::Int64(Some(window_ms)), ScalarValue::Boolean(Some(strict))) =
+            (literal_arg(&args, 0)?.cast_to(&DataType::Int64)?, literal_arg(&args, 1)?)
+        else {
+            return datafusion::common::plan_err!("window_funnel: window_ms must be a BIGINT and strict a BOOLEAN literal");
+        };
+        let kind = SeqKind::Funnel { window_us: window_ms.saturating_mul(1000), strict, steps: args.exprs.len() - 4 };
+        Ok(Box::new(SeqAccumulator { kind, payload_type: args.expr_fields[3].data_type().clone(), rows: vec![] }))
+    }
+}
+
+udf_struct!(
+    /// `path_edges(ts, node, anchor, depth) -> LIST<STRUCT<depth, src, dst>>`:
+    /// the edges of the group's node path from its first anchor row.
+    PathEdgesUDF,
+    Signature::any(4, Volatility::Immutable)
+);
+
+impl datafusion::logical_expr::AggregateUDFImpl for PathEdgesUDF {
+    udf_boilerplate!("path_edges", DataType::new_list(DataType::Struct(EDGE_FIELDS.clone()), true));
+
+    fn state_fields(&self, _args: datafusion::logical_expr::function::StateFieldsArgs) -> datafusion::error::Result<Vec<FieldRef>> {
+        Ok(seq_state_fields(&DataType::Utf8))
+    }
+
+    fn accumulator(&self, args: datafusion::logical_expr::function::AccumulatorArgs) -> datafusion::error::Result<Box<dyn Accumulator>> {
+        let depth = i64::try_from(literal_arg(&args, 3)?.cast_to(&DataType::Int64)?)
+            .ok()
+            .filter(|d| (1..=20).contains(d))
+            .ok_or_else(|| DataFusionError::Plan("path_edges: depth must be a literal in 1..=20".to_string()))?;
+        Ok(Box::new(SeqAccumulator { kind: SeqKind::Path { depth: depth as usize }, payload_type: DataType::Utf8, rows: vec![] }))
+    }
+}
+
+#[cfg(test)]
+mod product_analytics_tests {
+    use super::*;
+
+    #[test]
+    fn funnel_chain_picks_the_longest_ordered_chain() {
+        type Case = (&'static [(i64, u32)], i64, bool, &'static [usize]);
+        let cases: [Case; 9] = [
+            (&[(0, 1), (1, 2), (2, 4)], 10, false, &[0, 1, 2]),
+            // window is inclusive at ts - start == window
+            (&[(0, 1), (5, 2), (10, 4)], 10, false, &[0, 1, 2]),
+            (&[(0, 1), (5, 2), (11, 4)], 10, false, &[0, 1]),
+            // out-of-order c3 is skipped, or in strict mode ends the attempt
+            (&[(0, 1), (1, 4), (2, 2), (3, 4)], 10, false, &[0, 2, 3]),
+            (&[(0, 1), (1, 4), (2, 2), (3, 4)], 10, true, &[0]),
+            // strict tolerates repeating the current step
+            (&[(0, 1), (1, 1), (2, 2)], 10, true, &[0, 2]),
+            (&[(0, 2), (1, 4)], 10, false, &[]),
+            // a later start can win, but ties keep the earliest; equal ts keep input order
+            (&[(0, 1), (100, 1), (101, 2)], 10, false, &[1, 2]),
+            (&[(0, 1), (0, 2), (5, 1), (6, 2)], 10, false, &[0, 1]),
+        ];
+        for (rows, window, strict, want) in cases {
+            assert_eq!(funnel_chain(rows, window, strict, 3), want, "{rows:?} window={window} strict={strict}");
+        }
+    }
+
+    #[test]
+    fn path_edges_collapse_cap_and_exit() {
+        let p = |nodes: &[&'static str]| nodes.iter().map(|n| (true, *n)).collect::<Vec<_>>();
+        assert_eq!(path_edges(&p(&["A", "A", "B", "C", "D", "E"]), 3), [(1, "A", "B"), (2, "B", "C"), (3, "C", "D")]);
+        assert_eq!(path_edges(&p(&["A", "B"]), 3), [(1, "A", "B"), (2, "B", "$exit")]);
+        assert_eq!(path_edges(&p(&["A"]), 1), [(1, "A", "$exit")]);
+        assert_eq!(path_edges(&[(false, "X"), (true, "A"), (false, "A"), (false, "B")], 2), [(1, "A", "B"), (2, "B", "$exit")]);
+        assert!(path_edges(&[(false, "A")], 2).is_empty());
+    }
+
+    fn path_acc() -> SeqAccumulator {
+        SeqAccumulator { kind: SeqKind::Path { depth: 3 }, payload_type: DataType::Utf8, rows: vec![] }
+    }
+
+    fn path_batch(rows: &[(i64, Option<&str>)]) -> Vec<ArrayRef> {
+        vec![
+            Arc::new(TimestampMicrosecondArray::from_iter_values(rows.iter().map(|r| r.0))),
+            Arc::new(StringArray::from_iter(rows.iter().map(|r| r.1))),
+            Arc::new(BooleanArray::from(vec![true; rows.len()])),
+            Arc::new(Int64Array::from(vec![3; rows.len()])),
+        ]
+    }
+
+    fn merged(partials: Vec<SeqAccumulator>) -> SeqAccumulator {
+        let mut acc = path_acc();
+        for mut p in partials {
+            let state: Vec<ArrayRef> = p.state().unwrap().iter().map(|s| s.to_array().unwrap()).collect();
+            acc.merge_batch(&state).unwrap();
+        }
+        acc
+    }
+
+    /// Interleaved partials (plus an empty one) merge to the single-pass answer,
+    /// and the cap keeps the same earliest rows either way.
+    #[test]
+    fn path_edges_partials_merge_like_one_pass() {
+        let all = [(1, Some("A")), (2, Some("B")), (3, None), (4, Some("B")), (5, Some("C"))];
+        let mut whole = path_acc();
+        whole.update_batch(&path_batch(&all)).unwrap();
+        let (mut odd, mut even) = (path_acc(), path_acc());
+        odd.update_batch(&path_batch(&[all[0], all[2], all[4]])).unwrap();
+        even.update_batch(&path_batch(&[all[3], all[1]])).unwrap();
+        assert_eq!(merged(vec![even, path_acc(), odd]).evaluate().unwrap(), whole.evaluate().unwrap());
+
+        let many: Vec<(i64, Option<&str>)> = (0..25_000).rev().map(|t| (t, Some("N"))).collect();
+        let (mut a, mut b) = (path_acc(), path_acc());
+        a.update_batch(&path_batch(&many[..12_000])).unwrap();
+        b.update_batch(&path_batch(&many[12_000..])).unwrap();
+        let mut m = merged(vec![a, b]);
+        m.sort_trim();
+        assert_eq!(m.rows.iter().map(|r| r.0).collect::<Vec<_>>(), (0..SEQ_ROW_CAP as i64).collect::<Vec<_>>());
+    }
+
+    /// A group split across partitions (UNION ALL) runs Partial → Final through
+    /// `state`/`merge_batch` with a struct payload.
+    #[tokio::test]
+    async fn window_funnel_multi_partition_struct_payload() {
+        let mut ctx = datafusion::prelude::SessionContext::new_with_config(datafusion::prelude::SessionConfig::new().with_target_partitions(4));
+        register_custom_functions(&mut ctx).unwrap();
+        let sql = "SELECT person, window_funnel(1000, false, ts, named_struct('id', id), c1, c2) AS chain FROM ( \
+            SELECT * FROM (VALUES ('p', TIMESTAMP '2026-01-01 00:00:00', 'a', true, false)) t(person, ts, id, c1, c2) UNION ALL \
+            SELECT * FROM (VALUES ('p', TIMESTAMP '2026-01-01 00:00:00.5', 'b', false, true), ('q', TIMESTAMP '2026-01-01 00:00:00', 'c', false, true)) t(person, ts, id, c1, c2) \
+            ) GROUP BY person ORDER BY person";
+        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        let out = datafusion::arrow::util::pretty::pretty_format_batches(&batches).unwrap().to_string();
+        assert!(out.contains("| p      | [{id: a}, {id: b}] |") && out.contains("| q      | []                 |"), "{out}");
+    }
 }
 
 #[cfg(test)]
