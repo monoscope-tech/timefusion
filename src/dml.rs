@@ -434,6 +434,18 @@ fn extract_dml_info(input: &LogicalPlan, table_name: &str, op: &DmlOperation) ->
     if project_id.is_empty() {
         return Err(DataFusionError::Plan(format!("{op} requires a project_id filter in WHERE clause")));
     }
+    // Ensure the committed predicate is tenant-scoped on every path. The optimizer marks
+    // `project_id = <lit>` as an Exact pushdown and lifts it into TableScan.filters; when some
+    // other conjunct already populated `predicate`, the `or_else` above kept the scan filters
+    // out, so the Delta leg ran with only the other conjunct and rewrote every project's rows.
+    // Re-add it, unless an identical `project_id = <lit>` conjunct is already present.
+    let already_scoped = predicate.as_ref().and_then(extract_project_id_from_expr).as_deref() == Some(project_id.as_str());
+    let tenant_eq = Expr::Column(Column::from_name("project_id")).eq(lit(project_id.clone()));
+    predicate = Some(match predicate {
+        Some(existing) if already_scoped => existing,
+        Some(existing) => existing.and(tenant_eq),
+        None => tenant_eq,
+    });
     // Columns are IMMUTABLE by default and the read path pushes filters on them
     // below the merge-on-read dedup on that basis, so assigning an undeclared
     // column must be refused at plan time. The tiebreak and tombstone are exempt:
@@ -3179,5 +3191,41 @@ mod tests {
         let counts: Vec<usize> = chunks.iter().map(|chunk| chunk.batch.num_rows()).collect();
         assert_tiles(&counts, MOR_KEY_PUSHDOWN_ROWS, rows);
         assert_eq!(counts[2], 17, "the tail chunk carries the remainder");
+    }
+}
+
+#[cfg(test)]
+mod extract_dml_info_tests {
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::logical_expr::logical_plan::builder::table_scan_with_filters;
+    use datafusion::prelude::{col, lit};
+
+    use super::{DmlOperation, extract_dml_info};
+    use crate::read::optimizers::extract_project_id_from_expr;
+    use datafusion::logical_expr::utils::split_conjunction;
+
+    // Regression: the optimizer marks `project_id = <lit>` as an Exact pushdown and lifts it
+    // into TableScan.filters; a second conjunct (`name <> 'x'`) lands in a Filter above. The
+    // scan-filter predicate was only used when no Filter had set one, so the committed Delta
+    // predicate was just `name <> 'x'` and rewrote every project's matching rows. The tenant
+    // equality must be present in the returned predicate regardless of plan shape.
+    #[test]
+    fn delete_keeps_project_id_when_another_conjunct_is_in_a_filter() {
+        let schema = Schema::new(vec![Field::new("project_id", DataType::Utf8, false), Field::new("name", DataType::Utf8, true)]);
+        let plan = table_scan_with_filters(Some("mor_dormant"), &schema, None, vec![col("project_id").eq(lit("a"))])
+            .and_then(|b| b.filter(col("name").not_eq(lit("x"))))
+            .and_then(|b| b.build())
+            .expect("build plan");
+
+        let info = extract_dml_info(&plan, "mor_dormant", &DmlOperation::Delete).expect("extract");
+        assert_eq!(info.project_id, "a");
+        let predicate = info.predicate.expect("predicate present");
+        // Structural: the committed predicate binds project "a" as a top-level conjunct...
+        assert_eq!(extract_project_id_from_expr(&predicate).as_deref(), Some("a"), "predicate must be scoped to project a: {predicate}");
+        // ...alongside the original `name <> 'x'` conjunct (not replaced by it).
+        assert!(
+            split_conjunction(&predicate).iter().any(|c| c == &&col("mor_dormant.name").not_eq(lit("x"))),
+            "predicate must keep the original conjunct: {predicate}"
+        );
     }
 }
