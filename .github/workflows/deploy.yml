@@ -122,6 +122,22 @@ jobs:
           python3 scripts/production-image.py smoke "$image"
           echo "IMAGE_URL=$image" >> "$GITHUB_ENV"
 
+      # Monoscope's review guests install TimeFusion with mise from GitHub releases. This is the binary
+      # just smoke-tested, with the libraries the image ships beside it; a failure here never blocks a deploy.
+      - name: Publish the binary for proof guests
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+        run: |
+          tag="build-$(echo "$GITHUB_SHA" | cut -c1-7)" asset="timefusion-x86_64-unknown-linux-gnu.tar.gz"
+          id=$(docker create "$IMAGE_URL")
+          mkdir -p release/timefusion/bin release/timefusion/lib
+          docker cp "$id:/usr/local/bin/timefusion" release/timefusion/bin/
+          docker cp "$id:/usr/local/lib/." release/timefusion/lib/
+          docker rm "$id"
+          tar -C release -czf "$asset" timefusion
+          gh release create "$tag" "$asset" --target "$GITHUB_SHA" --title "$tag" --notes "Production build $GITHUB_SHA" --latest
+
       # Install the same CLI used by caprover/deploy-from-github@v1.1.2 before
       # starting the handoff clock. Pin it: the upstream action installs an
       # unpinned latest package inside its container, which makes deploy
