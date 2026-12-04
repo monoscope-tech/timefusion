@@ -1,18 +1,57 @@
 #!/usr/bin/env python3
 """Exercise image attribution against a real temporary Git repository."""
 import importlib.util
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
+
+
+def load():
+    spec = importlib.util.spec_from_file_location('production_image', Path(__file__).with_name('production-image.py'))
+    image = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(image)
+    return image
+
+
+class CandidateSignatureTest(unittest.TestCase):
+    # The input tag and its labels are whatever the last pusher wrote; only the publisher's
+    # signature for these build inputs may promote the digest behind it.
+    def test_resolve_promotes_only_a_candidate_signed_for_these_inputs(self):
+        image = load()
+        candidate = image.REGISTRY + '@sha256:' + 'c' * 64
+        image.snapshot = lambda: ('tree', 'f' * 64)
+        image.digest = lambda ref: candidate
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ):
+            root = Path(directory)
+            signatures = root / 'signatures'
+            cosign = root / 'cosign'
+            cosign.write_text(f"""#!/bin/sh
+[ "$1" = verify ] && [ -f "$3" ] || exit 2
+grep -qxF "$6 $5" {signatures}
+""")
+            cosign.chmod(0o755)
+            os.environ['PATH'] = f'{directory}:{os.environ["PATH"]}'
+            image.PUBKEY = root / 'cosign.pub'
+            with self.assertRaises(SystemExit) as missing:
+                image.resolve()
+            self.assertEqual(missing.exception.code, 2)
+            image.PUBKEY.write_text('public key')
+            for signed in ('', f'{candidate} {image.ANNOTATION}{"e" * 64}\n'):
+                signatures.write_text(signed)
+                with self.subTest(signed=signed), self.assertRaises(SystemExit) as refused:
+                    image.resolve()
+                self.assertEqual(refused.exception.code, 1)
+            signatures.write_text(f'{candidate} {image.ANNOTATION}{"f" * 64}\n')
+            self.assertEqual(image.resolve(), candidate)
 
 
 class ImageSnapshotTest(unittest.TestCase):
     def test_promoted_index_identifies_runtime_image(self):
-        spec = importlib.util.spec_from_file_location('production_image', Path(__file__).with_name('production-image.py'))
-        image = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(image)
+        image = load()
         runtime = {'digest': 'sha256:' + 'a' * 64, 'platform': {'os': 'linux', 'architecture': 'amd64'}}
         attestation = {'digest': 'sha256:' + 'b' * 64, 'platform': {'os': 'unknown', 'architecture': 'unknown'}}
         index = {'digest': 'sha256:' + 'c' * 64, 'manifests': [attestation, runtime]}

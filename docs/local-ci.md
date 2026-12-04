@@ -224,6 +224,28 @@ looks for this candidate. If found, it skips compilation and promotes the
 image. Otherwise it builds in GitHub as before. Both paths resolve a digest
 and smoke-test it before the existing handoff and readiness checks.
 
+### Candidate signing
+
+A tag is a pointer anyone with package write access can move, and its labels say whatever the
+pusher wrote. So publishing signs the pushed digest with cosign, naming the input fingerprint
+(`io.timefusion.source-fingerprint`). `production-image.py resolve`, which both the master workflow
+and `make deploy` use, returns a candidate only when `cosign verify` passes against the committed
+public key `ci/cosign.pub` for the current inputs. An unsigned candidate, or one signed for other
+inputs, is never promoted: GitHub builds the image itself instead, and CI deploys the digest it
+verified or built, not a re-read tag. A missing `cosign` or `ci/cosign.pub` fails the deploy.
+
+One-time setup, with cosign v3 on the publishing machine:
+
+```bash
+mkdir -p ~/.config/timefusion && cd ~/.config/timefusion
+cosign generate-key-pair                   # cosign.key stays here (chmod 600), never in the repo
+cp cosign.pub <repo>/ci/cosign.pub         # commit the public key only
+```
+
+Publishing reads the private key from `~/.config/timefusion/cosign.key`, or from `COSIGN_KEY` (a path
+or `env://COSIGN_PRIVATE_KEY`), and its password from `COSIGN_PASSWORD`. GitHub needs no new secret
+because it only verifies. Signatures also go to the public Sigstore transparency log (cosign's default).
+
 The compiler runs on the builder CPU. On an ARM64 laptop it produces Linux
 x86-64 code with target C libraries; amd64 container execution is required
 for the final smoke test. ARM64 Docker hosts automatically use a native QEMU

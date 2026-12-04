@@ -57,6 +57,9 @@ jobs:
       - name: Set up Docker builder
         uses: docker/setup-buildx-action@v3
 
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
       - name: Login to Container Registry
         uses: docker/login-action@v3
         with:
@@ -72,17 +75,23 @@ jobs:
           # container) can track the newest master build without pinning a SHA.
           # This workflow only runs on master push, so :latest == latest master.
           echo "IMAGE_LATEST=${REPO}:latest" >> $GITHUB_ENV
+          echo "IMAGE_REPO=${REPO}" >> $GITHUB_ENV
 
+      # Only a candidate the publisher's cosign key signed for these inputs is promoted (exit 1 means
+      # none, so build here); a missing cosign or ci/cosign.pub (exit 2) fails the deploy.
       - name: Find locally signed-off image
         id: candidate
         run: |
-          if image="$(python3 scripts/production-image.py resolve)"; then
-            echo "image=$image" >> "$GITHUB_OUTPUT"
-          else
-            echo "No matching published candidate; building the production image here"
-          fi
+          status=0
+          image="$(python3 scripts/production-image.py resolve)" || status=$?
+          case "$status" in
+            0) echo "image=$image" >> "$GITHUB_OUTPUT" ;;
+            1) echo "No signed candidate for these inputs; building the production image here" ;;
+            *) exit "$status" ;;
+          esac
 
       - name: Build and Push Docker Image
+        id: build
         if: steps.candidate.outputs.image == ''
         uses: docker/build-push-action@v5
         with:
@@ -102,11 +111,13 @@ jobs:
         run: |
           docker buildx imagetools create --tag "$IMAGE_URL" --tag "$IMAGE_LATEST" "$CANDIDATE_IMAGE"
 
-      # Pin the digest before smoke and deployment. Moving a tag afterward must
-      # never make CapRover deploy bytes different from the tested image.
+      # Pin the digest before smoke and deployment: the verified candidate or this
+      # job's own build, never a re-read of a tag someone else could have moved.
       - name: Smoke test production image
+        env:
+          SOURCE_IMAGE: ${{ steps.candidate.outputs.image || format('{0}@{1}', env.IMAGE_REPO, steps.build.outputs.digest) }}
         run: |
-          image="$(python3 scripts/production-image.py digest "$IMAGE_URL")"
+          image="$(python3 scripts/production-image.py digest "$SOURCE_IMAGE")"
           docker pull "$image"
           python3 scripts/production-image.py smoke "$image"
           echo "IMAGE_URL=$image" >> "$GITHUB_ENV"
