@@ -80,6 +80,7 @@ def verified(image, fingerprint):
 
 def resolve():
     """The candidate digest for this tree's inputs; exit 1 when none is signed for them."""
+    need_cosign()
     fingerprint = snapshot()[1]
     image = digest(REGISTRY + ':input-' + fingerprint)
     if not verified(image, fingerprint):
