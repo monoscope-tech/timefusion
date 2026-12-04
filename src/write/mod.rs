@@ -6061,24 +6061,60 @@ pub fn stamp_version(table: &str, batches: Vec<RecordBatch>) -> Vec<RecordBatch>
         .into_iter()
         .map(|batch| {
             let arr = Arc::new(TimestampMicrosecondArray::from(vec![next_stamp(table); batch.num_rows()]).with_timezone_opt(tz.clone())) as ArrayRef;
-            let old_schema = batch.schema();
-            let (mut fields, mut columns) = (old_schema.fields().to_vec(), batch.columns().to_vec());
-            match old_schema.index_of(field.name()) {
-                Ok(i) => (fields[i], columns[i]) = (field.clone(), arr),
-                Err(_) => {
-                    fields.push(field.clone());
-                    columns.push(arr);
-                }
-            }
-            let schema = Arc::new(Schema::new_with_metadata(fields, old_schema.metadata().clone()));
-            // Infallible by construction; fall back to the un-stamped batch
-            // rather than fail a write.
-            RecordBatch::try_new(schema, columns).unwrap_or_else(|e| {
-                warn!(target: "insert_coerce", "version stamp skipped for table {table}: {e}");
-                batch
-            })
+            with_column(table, batch, &field, Ok(arr))
         })
         .collect()
+}
+
+/// The receive-time column usage is metered on: a sender controls `timestamp`, so
+/// billing by it lets back-dated rows fall outside every metering window.
+const INGESTED_AT: &str = "ingested_at";
+
+/// Fill `ingested_at` with the receive time on every row the writer left NULL.
+///
+/// Fill, never overwrite: a merge-on-read UPDATE re-appends the row through the
+/// same funnel, and the new version must keep the row's original receive time or
+/// the row is metered again in a later window.
+pub fn stamp_ingested_at(table: &str, batches: Vec<RecordBatch>) -> Vec<RecordBatch> {
+    use datafusion::arrow::compute::{cast, is_not_null, kernels::zip::zip};
+    let Some((DataType::Timestamp(TimeUnit::Microsecond, tz), nullable)) = crate::schema::get_schema(table).and_then(|s| s.field_def(INGESTED_AT)) else {
+        return batches;
+    };
+    let field: FieldRef = Arc::new(Field::new(INGESTED_AT, DataType::Timestamp(TimeUnit::Microsecond, tz.clone()), nullable));
+    let now = crate::support::now_micros();
+    batches
+        .into_iter()
+        .map(|batch| {
+            let fill = TimestampMicrosecondArray::from(vec![now; batch.num_rows()]).with_timezone_opt(tz.clone());
+            let arr = match batch.column_by_name(INGESTED_AT) {
+                Some(c) if c.null_count() == 0 => return batch,
+                Some(c) => cast(c, field.data_type()).and_then(|c| zip(&is_not_null(&c)?, &c, &fill)),
+                None => Ok(Arc::new(fill) as ArrayRef),
+            };
+            with_column(table, batch, &field, arr)
+        })
+        .collect()
+}
+
+/// `batch` with `field` set to `arr`, replacing a same-named column or appending one.
+/// Falls back to the untouched batch rather than fail a write.
+fn with_column(table: &str, batch: RecordBatch, field: &FieldRef, arr: Result<ArrayRef, datafusion::arrow::error::ArrowError>) -> RecordBatch {
+    let old_schema = batch.schema();
+    let (mut fields, mut columns) = (old_schema.fields().to_vec(), batch.columns().to_vec());
+    arr.and_then(|arr| {
+        match old_schema.index_of(field.name()) {
+            Ok(i) => (fields[i], columns[i]) = (field.clone(), arr),
+            Err(_) => {
+                fields.push(field.clone());
+                columns.push(arr);
+            }
+        }
+        RecordBatch::try_new(Arc::new(Schema::new_with_metadata(fields, old_schema.metadata().clone())), columns)
+    })
+    .unwrap_or_else(|e| {
+        warn!(target: "insert_coerce", "{} stamp skipped for table {table}: {e}", field.name());
+        batch
+    })
 }
 
 /// Forget a table's issued-stamp state, so a test can simulate a fresh boot.

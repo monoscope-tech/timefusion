@@ -728,12 +728,16 @@ impl Database {
             self.invalidate_rollup_batches(&project_id, &table_name, &batches)?;
         }
 
-        // Stamp the schema's TF-owned version column: this is the single funnel every
+        // Stamp the schema's TF-owned version column and receive time: this is the single funnel every
         // *inbound* write passes through, and it runs before the WAL append so the
         // durable record carries the value. A `watermark` marks the one non-inbound
         // caller — a flush of already-stamped buffered rows — which must keep the
         // original value, or a crash-retried flush would disagree with the WAL.
-        let batches = if watermark.is_none() && !stamped { crate::write::stamp_version(&table_name, batches) } else { batches };
+        let batches = if watermark.is_none() && !stamped {
+            crate::write::stamp_version(&table_name, crate::write::stamp_ingested_at(&table_name, batches))
+        } else {
+            batches
+        };
 
         // Buffered layer (WAL → MemBuffer): nothing is written synchronously, so an
         // empty URI list is correct.

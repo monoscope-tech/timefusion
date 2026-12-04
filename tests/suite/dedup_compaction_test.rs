@@ -1203,6 +1203,46 @@ async fn a_legacy_null_stamped_row_loses_to_a_stamped_version() -> Result<()> {
     Ok(())
 }
 
+/// Usage is metered on `ingested_at`, so a back-dated row must carry its RECEIVE
+/// time, an UPDATE's re-appended version must keep it (or the row is metered
+/// twice), and a row stored before the column existed must still read, as NULL.
+#[serial]
+#[tokio::test(flavor = "multi_thread")]
+async fn ingested_at_is_receive_time_kept_by_update_and_null_on_legacy_rows() -> Result<()> {
+    const TABLE: &str = "otel_logs_and_spans";
+    let cfg = TestConfigBuilder::new("ingested_at").with_buffer_mode(BufferMode::Enabled).build();
+    create_at_old_column_set(&cfg, TABLE, &["ingested_at"]).await?;
+    let project_id = new_project_id();
+    let back_dated = hours_ago(24 * 5);
+    let full = json_to_batch(vec![test_span_ts("legacy", "n", &project_id, back_dated)])?;
+    let old_cols: Vec<usize> = (0..full.num_columns()).filter(|&i| full.schema().field(i).name() != "ingested_at").collect();
+    merge_write_out_of_band(&cfg, TABLE, vec![full.project(&old_cols)?]).await?;
+
+    let db = Arc::new(Database::with_config(Arc::clone(&cfg)).await?);
+    db.migrate_add_columns(TABLE, &[("ingested_at".to_string(), "timestamp".to_string())], false).await?;
+    let received = chrono::Utc::now().timestamp_micros();
+    commit_span(&db, &project_id, "fresh", "n", back_dated).await?;
+
+    let ctx = ctx_for(&db)?;
+    let read = || async {
+        let sql = format!("SELECT id, ingested_at FROM {TABLE} WHERE project_id = '{project_id}' ORDER BY id");
+        let batches = ctx.sql(&sql).await?.collect().await?;
+        anyhow::Ok(rows_of(&batches, |b, i| {
+            let col = b.column(1).as_primitive::<TimestampMicrosecondType>();
+            (str_at(b, 0, i), col.is_valid(i).then(|| col.value(i)))
+        }))
+    };
+    let rows = read().await?;
+    assert_eq!(rows[0].0, "fresh");
+    let stamped = rows[0].1.expect("an insert without ingested_at must get one");
+    assert!(stamped >= received, "ingested_at must be the receive time, not the back-dated event time: {stamped} < {received}");
+    assert_eq!(rows[1], ("legacy".to_string(), None), "a row stored before the column existed must read back with NULL");
+
+    ctx.sql(&format!("UPDATE {TABLE} SET hashes = make_array('tag') WHERE project_id = '{project_id}' AND id = 'fresh'")).await?.collect().await?;
+    assert_eq!(read().await?[0], ("fresh".to_string(), Some(stamped)), "UPDATE must keep the original receive time");
+    Ok(())
+}
+
 /// `migrate_add_columns` widens STORAGE first, so a later YAML change declaring
 /// the same columns is a no-op for the stored schema. Widening the YAML alone is
 /// not safe. The fixture creates the table at the OLD column set, because a
