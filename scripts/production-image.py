@@ -6,7 +6,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -14,6 +16,10 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = 'ghcr.io/monoscope-tech/timefusion'
+# Tags are mutable and labels are whatever the pusher wrote, so a published candidate is promoted
+# only if the publisher's cosign key signed its digest for these exact build inputs.
+PUBKEY = ROOT / 'ci/cosign.pub'
+ANNOTATION = 'io.timefusion.source-fingerprint='
 INPUTS = ('Dockerfile', '.dockerignore', 'Cargo.toml', 'Cargo.lock', 'src', 'schemas', 'vendor', 'scripts/production-image.py', 'ci/smoke.Dockerfile')
 
 
@@ -58,6 +64,29 @@ def runtime_digest(manifest):
     if not re.fullmatch(r'sha256:[0-9a-f]{64}', value):
         raise RuntimeError('Registry returned an invalid image digest')
     return value
+
+
+def need_cosign():
+    if not shutil.which('cosign') or not PUBKEY.exists():
+        print(f'cosign and {PUBKEY} are required to sign and verify images (docs/local-ci.md)', file=sys.stderr)
+        raise SystemExit(2)
+
+
+def verified(image, fingerprint):
+    need_cosign()
+    return subprocess.run(['cosign', 'verify', '--key', str(PUBKEY), '-a', ANNOTATION + fingerprint, image],
+                          stdout=subprocess.DEVNULL).returncode == 0
+
+
+def resolve():
+    """The candidate digest for this tree's inputs; exit 1 when none is signed for them."""
+    need_cosign()
+    fingerprint = snapshot()[1]
+    image = digest(REGISTRY + ':input-' + fingerprint)
+    if not verified(image, fingerprint):
+        print(f'{image} is not signed by the publisher for inputs {fingerprint}', file=sys.stderr)
+        raise SystemExit(1)
+    return image
 
 
 def smoke(image, recipe=ROOT / 'ci/smoke.Dockerfile'):
@@ -169,19 +198,23 @@ def prebuild():
 
 
 def publish():
+    need_cosign()
     tree, fingerprint = snapshot()
     if not signed_off() or snapshot()[1] != fingerprint:
         raise RuntimeError('Matching local signoff is required; run make ci-signoff with stable inputs')
     image = REGISTRY + ':input-' + fingerprint
     found = available(image)
-    if isinstance(found, str):
+    if isinstance(found, str) and verified(found, fingerprint):
         print('Reusing previously published image: ' + found)
         return
-    if not found:
+    if found is not True:  # absent, or published without the publisher's signature
         build(tree, fingerprint)
     run('docker', 'push', image)
     pushed = json.loads(output('docker', 'image', 'inspect', image, '--format', '{{json .RepoDigests}}'))
-    print(next(value for value in pushed if value.startswith(REGISTRY + '@')))
+    pushed = next(value for value in pushed if value.startswith(REGISTRY + '@'))
+    key = os.environ.get('COSIGN_KEY', str(Path.home() / '.config/timefusion/cosign.key'))
+    run('cosign', 'sign', '--yes', '--key', key, '-a', ANNOTATION + fingerprint, pushed)
+    print(pushed)
 
 
 def main():
@@ -192,7 +225,7 @@ def main():
     if args.command == 'fingerprint':
         print(snapshot()[1])
     elif args.command == 'resolve':
-        print(digest(REGISTRY + ':input-' + snapshot()[1]))
+        print(resolve())
     elif args.command == 'prebuild':
         prebuild()
     elif args.command == 'publish':
