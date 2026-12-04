@@ -393,8 +393,41 @@ fn client_statement_timeout(client: &(impl ClientInfo + ?Sized)) -> Option<std::
 /// Writes are exempt from the statement timeout: the deadline is enforced by
 /// DROPPING the in-flight future, and the DML path commits inside it, so
 /// cancelling would report failure for a write that is already partly durable.
+/// A write found only by the embedded-keyword fallback (`WITH ...`, `EXPLAIN ...`) is confirmed from the
+/// parsed statement, so keyword text inside identifiers or literals cannot exempt a read. A leading write
+/// keyword is trusted without parsing, keeping large ingest statements off the parser.
 fn statement_timeout_applies(query: &str) -> bool {
-    !matches!(classify_query(query).0, QueryKind::Dml | QueryKind::Ddl)
+    use datafusion::sql::sqlparser::{
+        ast::{Query, SetExpr, Statement},
+        dialect::PostgreSqlDialect,
+        parser::Parser,
+    };
+    fn writes(q: &Query) -> bool {
+        q.with.iter().flat_map(|w| &w.cte_tables).any(|cte| writes(&cte.query)) || body_writes(&q.body)
+    }
+    fn body_writes(body: &SetExpr) -> bool {
+        match body {
+            SetExpr::Select(_) | SetExpr::Values(_) | SetExpr::Table(_) => false,
+            SetExpr::Query(q) => writes(q),
+            SetExpr::SetOperation { left, right, .. } => body_writes(left) || body_writes(right),
+            SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_) => true,
+        }
+    }
+    fn read(statement: &Statement) -> Option<bool> {
+        match statement {
+            Statement::Query(q) => Some(!writes(q)),
+            Statement::Explain { statement, .. } => read(statement),
+            _ => None,
+        }
+    }
+    if !matches!(classify_query(query).0, QueryKind::Dml | QueryKind::Ddl) {
+        return true;
+    }
+    let q = normalized_query(query);
+    if QUERY_KINDS.iter().any(|(kw, ..)| q.starts_with(kw)) {
+        return false;
+    }
+    matches!(Parser::parse_sql(&PostgreSqlDialect {}, query).ok().as_deref(), Some([statement]) if read(statement) == Some(true))
 }
 
 async fn run_with_statement_timeout<T>(
@@ -2644,5 +2677,41 @@ mod timeout_classification_tests {
         assert_eq!(classify_query(query).0, expected);
         // A read keeps the timeout; a write is exempt.
         assert_eq!(statement_timeout_applies(query), expected == QueryKind::Select);
+    }
+
+    // The exemption is decided from the parsed statement: keyword text the lexical normalizer
+    // cannot see through (quoted identifiers, backslash-escaped quotes) must not exempt a read.
+    #[test_case("WITH a AS (SELECT 1) SELECT 1 AS \" delete \" FROM a" ; "double-quoted identifier keyword")]
+    #[test_case("WITH a AS (SELECT 1) SELECT * FROM a WHERE x <> E'\\' delete '" ; "backslash-escaped quote in escape string")]
+    fn statement_timeout_applies_to_a_read_hiding_a_write_keyword(query: &str) {
+        assert!(statement_timeout_applies(query));
+    }
+}
+
+#[cfg(test)]
+mod preauth_frame_tests {
+    use bytes::{BufMut, BytesMut};
+    use datafusion_postgres::pgwire::api::{ClientInfo, DefaultClient, PgWireConnectionState};
+    use datafusion_postgres::pgwire::messages::PgWireFrontendMessage;
+    use datafusion_postgres::pgwire::tokio::server::PgWireMessageServerCodec;
+    use tokio_util::codec::Decoder;
+
+    fn frame(tag: u8, declared_len: i32, body: &[u8]) -> BytesMut {
+        let mut buf = BytesMut::new();
+        buf.put_u8(tag);
+        buf.put_i32(declared_len);
+        buf.put_slice(body);
+        buf
+    }
+
+    // Regression: while authentication was in progress the codec dispatched every frame type at its
+    // normal limit, so an unauthenticated peer could declare a ~1 GiB Query and have it buffered.
+    #[test]
+    fn preauth_oversized_frame_is_rejected_before_buffering() {
+        let mut client = DefaultClient::<()>::new("127.0.0.1:5432".parse().unwrap(), false);
+        client.set_state(PgWireConnectionState::AuthenticationInProgress);
+        let mut codec = PgWireMessageServerCodec::new(client);
+        assert!(codec.decode(&mut frame(b'Q', 100 << 20, b"SELECT")).is_err());
+        assert!(matches!(codec.decode(&mut frame(b'p', 4 + 7, b"secret\0")), Ok(Some(PgWireFrontendMessage::PasswordMessageFamily(_)))));
     }
 }

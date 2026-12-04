@@ -46,4 +46,4 @@ services:
       PGWIRE_USER: postgres
       PGWIRE_PASSWORD: postgres
     ports:
-      - "5432:5432" # PostgreSQL wire protocol
+      - "127.0.0.1:5432:5432" # PostgreSQL wire protocol; loopback only — cleartext unless PGWIRE_TLS_* is set

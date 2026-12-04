@@ -14,6 +14,12 @@ Production proxy state:
 - published port: TCP 5432, host mode
 - backend: `srv-captain--timefusion:5432`
 
+PGWire authenticates one shared password sent in cleartext, and the proxy
+forwards plain TCP. Keep the host firewall dropping public 5432 so only the
+application hosts and the Access tunnel reach it, or set
+`PGWIRE_TLS_CERT_PATH` + `PGWIRE_TLS_KEY_PATH` so TimeFusion terminates TLS.
+Rotate `PGWIRE_PASSWORD` if 5432 was ever reachable from outside.
+
 The CapRover app does not publish a host-mode port. It exposes PGWire to the
 overlay network on TCP 5432. Apply `caprover-service-override.yml` as its
 Service Update Override. Forward deployments are start-first. Rollbacks are
