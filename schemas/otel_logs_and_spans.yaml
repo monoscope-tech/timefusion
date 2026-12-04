@@ -479,6 +479,14 @@ fields:
   - name: attributes___gen_ai___response___finish_reasons
     data_type: Utf8
     nullable: true
+  # Server receive time, filled by TF on insert (`stamp_ingested_at`) and kept by
+  # UPDATE. Usage is metered on it: `timestamp` is sender-controlled, so a
+  # back-dated row would fall outside every metering window. NULL on rows written
+  # before it existed. Appended LAST; storage must be widened first with
+  # `migrate-columns --add ingested_at:timestamp`.
+  - name: ingested_at
+    data_type: 'Timestamp(Microsecond, Some("UTC"))'
+    nullable: true
 
 # Continuous-aggregate rollups derived from this table. The rollup's own table
 # (`otel_logs_and_spans_rollup_dashboard_1m_v4`) is SYNTHESIZED from this spec plus the field
