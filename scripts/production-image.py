@@ -213,6 +213,7 @@ def publish():
     pushed = json.loads(output('docker', 'image', 'inspect', image, '--format', '{{json .RepoDigests}}'))
     pushed = next(value for value in pushed if value.startswith(REGISTRY + '@'))
     key = os.environ.get('COSIGN_KEY', str(Path.home() / '.config/timefusion/cosign.key'))
+    os.environ.setdefault('COSIGN_PASSWORD', '')  # the publisher key has no password and cosign cannot prompt without a TTY
     run('cosign', 'sign', '--yes', '--key', key, '-a', ANNOTATION + fingerprint, pushed)
     print(pushed)
 
