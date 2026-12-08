@@ -51,8 +51,8 @@ fn parse_cgroup_v1_memory_limit(content: &str) -> Option<usize> {
     (v < (1_usize << 62)).then_some(v)
 }
 
-fn parse_meminfo_total_bytes(content: &str) -> Option<usize> {
-    content.lines().find(|l| l.starts_with("MemTotal:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|kb| kb.parse::<usize>().ok()).map(|kb| kb * 1024)
+pub(crate) fn meminfo_bytes(content: &str, key: &str) -> Option<usize> {
+    content.lines().find(|l| l.starts_with(key)).and_then(|l| l.split_whitespace().nth(1)).and_then(|kb| kb.parse::<usize>().ok()).map(|kb| kb * 1024)
 }
 
 /// Whole cores a CFS quota/period pair allows, rounded up. `None` for unlimited.
@@ -77,7 +77,7 @@ fn detect_memory_limit_bytes() -> usize {
         // Shared host: budget HALF the machine — sizing from full host RAM
         // inside a container risks a memcg OOM-loop.
         .or_else(|| {
-            read_parsed("/proc/meminfo", parse_meminfo_total_bytes)
+            read_parsed("/proc/meminfo", |c| meminfo_bytes(c, "MemTotal:"))
                 .map(|v| v / 2)
                 .inspect(|v| warn!("budget tree: no cgroup memory limit; deriving from HALF of host RAM ({} GiB)", v / GIB))
         })
@@ -118,7 +118,7 @@ fn detect_memory_limit_clamped() -> usize {
     // A v1 "no limit" sentinel or an over-committed cgroup can report more than
     // physical RAM; clamp so the tree never budgets memory the host lacks.
     let detected = detect_memory_limit_bytes();
-    read_parsed("/proc/meminfo", parse_meminfo_total_bytes).map_or(detected, |host| detected.min(host))
+    read_parsed("/proc/meminfo", |c| meminfo_bytes(c, "MemTotal:")).map_or(detected, |host| detected.min(host))
 }
 
 pub(crate) fn detect_cores() -> usize {
@@ -3229,9 +3229,10 @@ mod tests {
         assert_eq!(parse_cgroup_v1_memory_limit("134217728"), Some(134217728));
         assert_eq!(parse_cgroup_v1_memory_limit("garbage"), None);
 
-        assert_eq!(parse_meminfo_total_bytes("MemTotal:       16384000 kB\nMemFree: 100 kB\n"), Some(16384000 * 1024));
-        assert_eq!(parse_meminfo_total_bytes("garbage\nmore garbage"), None);
-        assert_eq!(parse_meminfo_total_bytes(""), None);
+        assert_eq!(meminfo_bytes("MemTotal:       16384000 kB\nMemFree: 100 kB\n", "MemTotal:"), Some(16384000 * 1024));
+        assert_eq!(meminfo_bytes("MemTotal:       16384000 kB\nMemAvailable: 100 kB\n", "MemAvailable:"), Some(100 * 1024));
+        assert_eq!(meminfo_bytes("garbage\nmore garbage", "MemTotal:"), None);
+        assert_eq!(meminfo_bytes("", "MemTotal:"), None);
 
         assert_eq!(parse_cgroup_cpu_max("400000 100000\n"), Some(4));
         assert_eq!(parse_cgroup_cpu_max("max 100000\n"), None);

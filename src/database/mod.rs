@@ -6323,14 +6323,20 @@ fn reclaimable_file_bytes(stat: &str) -> Option<usize> {
     Some(field("file ")?.saturating_sub(field("file_dirty ").unwrap_or(0) + field("file_writeback ").unwrap_or(0)))
 }
 
-/// Host free memory: `MemAvailable` from /proc/meminfo, which inside a container
-/// is the HOST's — the figure the kernel's global OOM killer races against.
+/// Host `(MemAvailable, MemTotal)` from /proc/meminfo, which inside a container
+/// is the HOST's — the figures the kernel's global OOM killer races against.
 /// `None` on parse failure (the host brake then never engages).
-fn host_mem_available_bytes() -> Option<u64> {
+fn host_meminfo_bytes() -> Option<(u64, u64)> {
     let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = raw.lines().find(|l| l.starts_with("MemAvailable:"))?;
-    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kb * 1024)
+    let get = |key| crate::config::meminfo_bytes(&raw, key).map(|b| b as u64);
+    Some((get("MemAvailable:")?, get("MemTotal:")?))
+}
+
+/// Host free memory below which light optimize stops: 12 GiB, capped at a tenth of
+/// the host. A flat 12 GiB brakes permanently on any host under ~16 GiB, where
+/// hot-tail packing then never runs.
+pub(crate) fn host_mem_brake_floor(total_bytes: u64) -> u64 {
+    (12u64 << 30).min(total_bytes / 10)
 }
 
 /// How many times one repair tick may re-select after clearing false suspects.
