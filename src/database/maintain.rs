@@ -10215,9 +10215,8 @@ impl Database {
         }
         // HOST pressure, not just our cgroup: /proc/meminfo is the host's inside a container,
         // and the kernel's global OOM killer can fire long before the memcg limit.
-        const HOST_MEM_BRAKE_FLOOR_BYTES: u64 = 12 * 1024 * 1024 * 1024;
-        if host_mem_available_bytes().is_some_and(|avail| avail < HOST_MEM_BRAKE_FLOOR_BYTES) {
-            info!(event = "light_optimize_host_memory_brake");
+        if let Some((avail, floor)) = host_meminfo_bytes().map(|(avail, total)| (avail, host_mem_brake_floor(total))).filter(|(avail, floor)| avail < floor) {
+            info!(avail, floor, event = "light_optimize_host_memory_brake");
             crate::observability::maintenance_stats().light_optimize_memory_brakes.fetch_add(1, Relaxed);
             return Some(Brake::Stop("host_memory_low"));
         }

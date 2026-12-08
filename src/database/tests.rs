@@ -66,6 +66,12 @@ fn insert_nulls_obey_required_columns(name: &str, nullable: bool, null: bool, ti
     convert_variant_columns(batch, &Arc::new(Schema::new(fields))).is_ok()
 }
 
+#[test_case(188 << 30 => 12 << 30; "prod host keeps the flat 12 GiB floor")]
+#[test_case(16 << 30 => (16 << 30) / 10; "16 GiB host brakes only below a tenth")]
+fn host_mem_brake_floor_scales_with_small_hosts(total: u64) -> u64 {
+    super::host_mem_brake_floor(total)
+}
+
 #[test_case(0 => RollupOutputEvidence::Unknown; "absent files are not empty proof")]
 #[test_case(1 => RollupOutputEvidence::Files(std::num::NonZeroU32::MIN); "file backed")]
 #[test_case(u32::MAX as u64 => RollupOutputEvidence::Files(std::num::NonZeroU32::MAX); "largest exact count")]
