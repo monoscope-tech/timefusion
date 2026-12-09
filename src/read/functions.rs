@@ -1339,6 +1339,7 @@ pub(crate) fn parse_interval_to_micros(interval_str: &str) -> datafusion::error:
 
     let value = num_str.parse::<i64>().map_err(|_| DataFusionError::Execution("Invalid interval value".to_string()))?;
     let micros_per_unit = match unit_str.to_lowercase().as_str() {
+        "millisecond" | "milliseconds" | "ms" => 1_000,
         "second" | "seconds" | "sec" | "secs" | "s" => 1_000_000,
         "minute" | "minutes" | "min" | "mins" | "m" => 60_000_000,
         "hour" | "hours" | "hr" | "hrs" | "h" => 3_600_000_000,
@@ -1347,7 +1348,7 @@ pub(crate) fn parse_interval_to_micros(interval_str: &str) -> datafusion::error:
         // DataFusion 55 renders `INTERVAL '1 month'` as text (`1 mons`); same refusal as the typed path.
         "mon" | "mons" | "month" | "months" | "year" | "years" => return interval_to_micros(1, 0, 0),
         unit => {
-            return Err(DataFusionError::Execution(format!("Unsupported time unit: {unit}. Supported units: second(s), minute(s), hour(s), day(s), week(s)")));
+            return Err(DataFusionError::Execution(format!("Unsupported time unit: {unit}. Supported units: millisecond(s), second(s), minute(s), hour(s), day(s), week(s)")));
         }
     };
     value
