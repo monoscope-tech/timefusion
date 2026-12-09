@@ -1348,7 +1348,9 @@ pub(crate) fn parse_interval_to_micros(interval_str: &str) -> datafusion::error:
         // DataFusion 55 renders `INTERVAL '1 month'` as text (`1 mons`); same refusal as the typed path.
         "mon" | "mons" | "month" | "months" | "year" | "years" => return interval_to_micros(1, 0, 0),
         unit => {
-            return Err(DataFusionError::Execution(format!("Unsupported time unit: {unit}. Supported units: millisecond(s), second(s), minute(s), hour(s), day(s), week(s)")));
+            return Err(DataFusionError::Execution(format!(
+                "Unsupported time unit: {unit}. Supported units: millisecond(s), second(s), minute(s), hour(s), day(s), week(s)"
+            )));
         }
     };
     value
