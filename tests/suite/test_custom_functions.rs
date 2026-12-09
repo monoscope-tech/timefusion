@@ -100,6 +100,24 @@ mod tests {
         eval(&format!("to_char(time_bucket({width}, TIMESTAMPTZ '2026-08-31 14:37:45+00'), 'YYYY-MM-DD HH24:MI:SS')")).await
     }
 
+    #[tokio::test]
+    async fn time_bucket_accepts_millisecond_width() -> Result<()> {
+        let mut ctx = SessionContext::new();
+        register_custom_functions(&mut ctx)?;
+        let result = async {
+            let batches = ctx
+                .sql("SELECT time_bucket('1 milliseconds', TIMESTAMPTZ '2026-08-31 14:37:45.123456+00') = TIMESTAMPTZ '2026-08-31 14:37:45.123000+00'")
+                .await?
+                .collect()
+                .await?;
+            Ok::<_, datafusion::error::DataFusionError>(get_str(batches[0].column(0).as_ref(), 0))
+        }
+        .await;
+        assert!(result.is_ok(), "Unsupported time unit: milliseconds: {}", result.as_ref().err().unwrap());
+        assert_eq!(result.unwrap(), "true");
+        Ok(())
+    }
+
     /// A month is 28-31 days: refuse it instead of bucketing by a wrong width.
     #[tokio::test]
     async fn time_bucket_refuses_month_widths() -> Result<()> {

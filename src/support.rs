@@ -531,12 +531,13 @@ pub mod test_helpers {
         })
     }
 
-    /// Read a string cell from any String/LargeString/StringView array; panics on other types.
+    /// Read a text-like cell from String/LargeString/StringView or Boolean arrays; panics on other types.
     pub fn array_get_str(arr: &dyn datafusion::arrow::array::Array, idx: usize) -> String {
         match arr.data_type() {
             DataType::Utf8View => arr.as_string_view().value(idx),
             DataType::Utf8 => arr.as_string::<i32>().value(idx),
             DataType::LargeUtf8 => arr.as_string::<i64>().value(idx),
+            DataType::Boolean => return arr.as_boolean().value(idx).to_string(),
             dt => panic!("expected string array but got {dt:?}"),
         }
         .to_string()
