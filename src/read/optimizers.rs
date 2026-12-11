@@ -391,7 +391,8 @@ impl AnalyzerRule for VariantSelectRewriter {
             return Ok(plan);
         }
         let patched = restore_variant_scan_types(plan)?.data;
-        wrap_root_projection(patched)
+        let coerced = coerce_variant_value_positions(patched)?;
+        wrap_root_projection(coerced)
     }
 }
 
@@ -481,11 +482,11 @@ fn patch_table_scan(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     Ok(Transformed::yes(LogicalPlan::TableScan(TableScan { projected_schema: new_df, ..scan })))
 }
 
-/// Lowers a Variant operand in a scalar-text position (comparison, regex,
-/// `LIKE`/`SIMILAR TO`, `CAST(… AS text)`, `IN (str, …)`) to canonical JSON text
-/// via `variant_to_json`: DataFusion cannot coerce `Struct op Utf8`, and the
-/// result matches Postgres `jsonb::text`. `->`/`->>` are lowered elsewhere
-/// (`VariantAwareExprPlanner`) and are not touched here.
+/// Lowers a Variant operand in a scalar position (numeric/text casts, comparison,
+/// regex, `LIKE`/`SIMILAR TO`, `IN (str, …)`) to canonical JSON text via
+/// `variant_to_json`: DataFusion cannot coerce a Variant Struct to these scalar
+/// types. `->`/`->>` are lowered elsewhere (`VariantAwareExprPlanner`) and are
+/// not touched here.
 fn coerce_variant_value_positions(plan: LogicalPlan) -> Result<LogicalPlan> {
     // Merge every input schema (joins have several) so column refs resolve to
     // their now Variant-restored types.
@@ -493,9 +494,6 @@ fn coerce_variant_value_positions(plan: LogicalPlan) -> Result<LogicalPlan> {
         acc.merge(input.schema().as_ref());
         acc
     });
-    if !schema.fields().iter().any(|f| is_variant_type(f.data_type())) {
-        return Ok(plan);
-    }
     let names = NamePreserver::new(&plan);
     plan.map_expressions(|expr| {
         let name = names.save(&expr);
@@ -514,9 +512,10 @@ fn coerce_expr(e: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
         l
     };
     match e {
-        // The outer cast is kept so the result describes over the wire as real
-        // text (pg OID 25), not variant_to_json's jsonb output (OID 3802).
-        Expr::Cast(Cast { expr, field }) if is_text_type(field.data_type()) && is_variant_expr(&expr, schema) => {
+        // Keep the outer cast so the requested scalar type is preserved. The
+        // inner conversion makes numeric casts operate on JSON text instead of
+        // asking Arrow to cast the Variant Struct directly.
+        Expr::Cast(Cast { expr, field }) if (is_text_type(field.data_type()) || field.data_type().is_numeric()) && is_variant_expr(&expr, schema) => {
             Ok(Transformed::yes(Expr::Cast(Cast { expr: Box::new(wrap(*expr)), field })))
         }
         // Mixed Variant/text COALESCE has text semantics, while all-Variant

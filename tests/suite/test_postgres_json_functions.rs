@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod test_json_functions {
     use anyhow::Result;
+    use datafusion::arrow::array::Float32Array;
     use datafusion::prelude::SessionContext;
     use test_case::test_case;
     use timefusion::{database::Database, support::test_helpers::array_get_str as get_str};
@@ -28,6 +29,22 @@ mod test_json_functions {
         "CREATE TABLE test_table (id VARCHAR, name VARCHAR, duration BIGINT, summary VARCHAR)",
         r#"INSERT INTO test_table VALUES ('001', 'test_span', 1500, '{"status": "ok"}')"#,
     ];
+
+    /// Numeric JSONB values must be castable through the PG-facing Variant path.
+    /// DataFusion otherwise inserts a direct Struct-to-Float32 cast, which cannot execute.
+    #[tokio::test]
+    async fn variant_numeric_cast_to_float4() -> Result<()> {
+        let ctx = session().await?;
+        let result = match ctx.sql("SELECT CAST(json_to_variant('42.5') AS REAL)").await {
+            Ok(df) => df.collect().await,
+            Err(error) => Err(error),
+        };
+        assert!(result.is_ok(), "Variant numeric cast failed: {:?}", result.err());
+        let batches = result.expect("checked above");
+        let value = batches[0].column(0).as_any().downcast_ref::<Float32Array>().expect("REAL result").value(0);
+        assert_eq!(value, 42.5, "numeric Variant must retain its value through REAL");
+        Ok(())
+    }
 
     // to_jsonb is registered as an alias of to_json.
     #[test_case(&[], "json_build_array('a', 'b', 'c')" => r#"["a","b","c"]"# ; "json_build_array")]
