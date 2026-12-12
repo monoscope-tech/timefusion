@@ -298,8 +298,8 @@ fields:
     # Session/user enrichment arrives AFTER the span (the backfill sweep fills
     # sibling spans of a trace), so these five columns are legitimately updated
     # post-ingest. Mutable ⇒ filters on them stay above the merge-on-read dedup.
-    # The session id is only ever FILLED (NULL/'' → value), so `enrich_only`
-    # lets its `=`/`IN` lookups prune files again.
+    # They are only ever FILLED (the backfill COALESCEs NULL → value), so
+    # `enrich_only` lets their `=`/`IN`/`IS NOT NULL` filters prune at the scan again.
     mutable: true
     enrich_only: true
   - name: attributes___session___previous___id
@@ -335,18 +335,22 @@ fields:
     nullable: true
     bloom_filter: true
     mutable: true
+    enrich_only: true
   - name: attributes___user___email
     data_type: Utf8
     nullable: true
     mutable: true
+    enrich_only: true
   - name: attributes___user___full_name
     data_type: Utf8
     nullable: true
     mutable: true
+    enrich_only: true
   - name: attributes___user___name
     data_type: Utf8
     nullable: true
     mutable: true
+    enrich_only: true
   - name: attributes___user___hash
     data_type: Utf8
     nullable: true

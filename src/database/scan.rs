@@ -1641,13 +1641,14 @@ impl ProjectRoutingTable {
     /// Is `f` sound below the merge-on-read dedup, i.e. can it match an older
     /// version only when it matches the winner too? True when it reads no column
     /// of `mutable`, or reads `enrich_only` ones solely through non-empty `=`/`IN`
-    /// combined by AND/OR — both monotone in a value that only moves from empty
-    /// to set.
+    /// or `IS NOT NULL` combined by AND/OR — all monotone in a value that only
+    /// moves from empty to set.
     pub(crate) fn version_safe(table_name: &str, mutable: Option<&HashSet<String>>, f: &Expr) -> bool {
         fn safe(f: &Expr, m: &HashSet<String>, schema: Option<&crate::schema::TableSchema>) -> bool {
             match f {
                 _ if !f.column_refs().iter().any(|c| m.contains(&c.name)) => true,
                 Expr::BinaryExpr(BinaryExpr { left, op: Operator::And | Operator::Or, right }) => safe(left, m, schema) && safe(right, m, schema),
+                Expr::IsNotNull(c) => matches!(&**c, Expr::Column(c) if schema.and_then(|s| s.field(&c.name)).is_some_and(|f| f.enrich_only)),
                 _ => schema.is_some_and(|s| crate::read::bloom_prune::is_enrich_needle(f, s)),
             }
         }
@@ -2352,8 +2353,11 @@ mod decide_prefilter_tests {
         assert!(!routed_touches_mutable(Some(&mutable), None), "nothing routed");
     }
 
-    /// Which predicates may run below the dedup on otel, whose session id is `enrich_only`.
+    /// Which predicates may run below the dedup on otel, whose session and user columns are `enrich_only`.
     #[test_case("context___trace_id = 'x'" => true ; "immutable column")]
+    #[test_case("attributes___user___id IS NOT NULL" => true ; "IS NOT NULL over an enrich_only column: an older version is empty or equal")]
+    #[test_case("attributes___user___id = 'a'" => true ; "user id is enrich_only too")]
+    #[test_case("hashes IS NOT NULL" => false ; "IS NOT NULL over a plain mutable column")]
     #[test_case("attributes___session___id IN ('a', 'b')" => true ; "non-empty IN over an enrich_only column")]
     #[test_case("attributes___session___id = 'a' OR context___trace_id = 'x'" => true ; "OR with an immutable leg")]
     #[test_case("attributes___session___id = ''" => false ; "empty value: an older version can hold it while the winner does not")]
@@ -2361,7 +2365,7 @@ mod decide_prefilter_tests {
     #[test_case("attributes___session___id <> 'a'" => false ; "negation is not monotone")]
     #[test_case("NOT (attributes___session___id = 'a')" => false ; "NOT over a needle")]
     #[test_case("attributes___session___id = 'a' AND hashes IS NULL" => false ; "AND with a plain-mutable leg")]
-    #[test_case("attributes___user___id = 'a'" => false ; "plain mutable column")]
+    #[test_case("hashes = 'a'" => false ; "plain mutable column")]
     fn otel_version_safe(sql: &str) -> bool {
         let schema = crate::schema::get_schema("otel_logs_and_spans").unwrap().schema_ref();
         let expr = datafusion::prelude::SessionContext::new().parse_sql_expr(sql, &schema.as_ref().clone().try_into().unwrap()).unwrap();
