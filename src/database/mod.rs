@@ -5443,6 +5443,8 @@ fn stats_columns_for(schema: &crate::schema::TableSchema) -> String {
         .chain(schema.sorting_columns.iter().map(|c| c.name.as_str()))
         .chain(schema.dedup_keys.iter().map(String::as_str))
         .chain(schema.dedup_tiebreak.as_deref())
+        // Usage is metered on receive time; without stats every metering window read every file.
+        .chain(schema.field_def(crate::write::INGESTED_AT).map(|_| crate::write::INGESTED_AT))
         .filter(|c| !schema.partitions.iter().any(|p| p == c))
         .unique()
         .join(",")

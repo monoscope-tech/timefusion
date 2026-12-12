@@ -7520,6 +7520,7 @@ fn stats_columns_are_the_prune_keys_only() {
     for key in &schema.dedup_keys {
         assert!(cols.contains(&key.as_str()), "dedup key {key} must keep stats");
     }
+    assert!(cols.contains(&"ingested_at"), "usage metering prunes on receive time");
     for partition in &schema.partitions {
         assert!(!cols.contains(&partition.as_str()), "partition column {partition} is in the path, not the stats");
     }
