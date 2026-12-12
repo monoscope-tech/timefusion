@@ -6068,7 +6068,7 @@ pub fn stamp_version(table: &str, batches: Vec<RecordBatch>) -> Vec<RecordBatch>
 
 /// The receive-time column usage is metered on: a sender controls `timestamp`, so
 /// billing by it lets back-dated rows fall outside every metering window.
-const INGESTED_AT: &str = "ingested_at";
+pub(crate) const INGESTED_AT: &str = "ingested_at";
 
 /// Fill `ingested_at` with the receive time on every row the writer left NULL.
 ///
