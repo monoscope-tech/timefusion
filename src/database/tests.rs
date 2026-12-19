@@ -5351,6 +5351,18 @@ async fn gated_scan_exec_accounts_decoded_bytes() {
     assert_eq!(metrics.decode.decode_peak_batch_bytes.load(Relaxed), want);
     assert_eq!(metrics.decode.decode_polls_inflight.load(Relaxed), 0, "in-flight gauge must return to zero");
     assert_eq!(metrics.decode.decode_polls_inflight_peak.load(Relaxed), 1, "one partition polled serially = peak 1");
+
+    // Cancel with the outer permit held while the inner scan waits for a permit.
+    let blocked = Arc::new(GatedScanExec::new(gated, Arc::new(tokio::sync::Semaphore::new(0)), None, false, 4));
+    let permits = Arc::new(tokio::sync::Semaphore::new(4));
+    let scan = GatedScanExec::new(blocked, permits.clone(), Some(metrics.clone()), false, 4);
+    let mut stream = scan.execute(0, Arc::new(TaskContext::default())).unwrap();
+    assert!(futures::poll!(futures::StreamExt::next(&mut stream)).is_pending());
+    assert_eq!(metrics.decode.decode_polls_inflight.load(Relaxed), 1);
+    drop(stream);
+    assert_eq!(permits.available_permits(), 4);
+    assert_eq!(metrics.decode.decode_polls_inflight.load(Relaxed), 0);
+    assert_eq!(crate::observability::counter_value(scan_metric_names::DECODE_BYTES_TOTAL), want * 2);
 }
 
 /// The decode pressure valve. ABSOLUTE backstop tiers: full concurrency until 88% of the

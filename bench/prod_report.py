@@ -80,21 +80,30 @@ def fetch_host() -> dict:
     )
     tasks, stats = run(["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", HOST, script], 45).split("===")
     rows = [line.split("|") for line in tasks.strip().splitlines()]
-    digest = rows[0][0].rsplit(":", 1)[-1][:12] if rows else "?"
+    current = next((r for r in rows if r[1].startswith("Running ")), None)
+    image = current[0] if current else "?"
     mem, cpu = (stats.strip().splitlines() or ["?|?"])[0].split("|")
-    return {"digest": digest, "commit": deployed_commit(), "state": rows[0][1] if rows else "?",
-            "recent_tasks": [" ".join(r[1:]).strip() for r in rows[1:]], "mem": mem.strip(), "cpu": cpu.strip()}
+    return {"digest": image.rsplit(":", 1)[-1][:12], "commit": deployed_commit(image), "state": current[1] if current else "unknown",
+            "recent_tasks": [" ".join(r[1:]).strip() for r in rows if r is not current], "mem": mem.strip(), "cpu": cpu.strip()}
 
 
-def deployed_commit() -> str:
-    """The image carries only a digest, so name the commit the last successful deploy run built."""
-    try:
-        return run(["gh", "run", "list", "-R", "monoscope-tech/timefusion", "-L", "40", "--json",  # --status is served stale
-                    "workflowName,conclusion,headSha,updatedAt", "-q",
-                    '[.[] | select(.workflowName == "Build and Deploy" and .conclusion == "success")][0] '
-                    '| .headSha[:8] + " (deployed " + .updatedAt + ")"'], 30).strip() or "?"
-    except Exception:  # noqa: BLE001
+def deployed_commit(image: str) -> str:
+    """A rollout can miss its handoff target after switching images. Match the running digest."""
+    if "@sha256:" not in image:
         return "?"
+    try:
+        runs = run(["gh", "run", "list", "-R", "monoscope-tech/timefusion", "-w", "deploy.yml", "-b", "master",
+                    "-L", "4", "--json", "headSha", "-q", ".[].headSha"], 20)
+        for sha in runs.splitlines():
+            try:
+                tag = "ghcr.io/monoscope-tech/timefusion:" + sha[:7]
+                if run([sys.executable, str(REPO / "scripts/production-image.py"), "digest", tag], 10).strip() == image:
+                    return sha[:8]
+            except subprocess.SubprocessError:
+                continue
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "?"
 
 
 def s3_client():

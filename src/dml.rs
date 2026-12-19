@@ -27,7 +27,11 @@ use datafusion::{
         context::{QueryPlanner, SessionState},
     },
     logical_expr::{Analyze, BinaryExpr, Explain, Expr, Join, LogicalPlan, Operator, WriteOp, binary_expr, utils::split_conjunction},
-    physical_plan::{DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, PlanProperties, stream::RecordBatchStreamAdapter},
+    physical_plan::{
+        DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
+        execution_plan::{Boundedness, EmissionType},
+        stream::RecordBatchStreamAdapter,
+    },
     physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner},
     prelude::lit,
 };
@@ -47,11 +51,8 @@ use crate::{
 /// Reject larger `UPDATE ... FROM` sources before materializing them.
 const MAX_UPDATE_SOURCE_ROWS: usize = 1_000_000;
 const SLOW_DML_PHASE_US: u64 = 1_000_000;
-/// Maximum source rows in one merge-on-read scan. Each chunk becomes bounded
-/// IN-lists on the complete join key, so a large enrichment UPDATE never falls
-/// back to decoding and deduplicating its whole target time window.
-// Must stay small enough that DataFusion's expression optimizer can recurse
-// over the resulting IN-lists on a Tokio worker stack (4,096 overflows it).
+// Keep composite joins at 256 rows. A single-key join fits twice as many rows
+// in the same 512 literals.
 const MOR_KEY_PUSHDOWN_ROWS: usize = 256;
 
 fn log_slow_phase(phase: &'static str, table_name: &str, project_id: &str, started: Instant, rows: Option<u64>) {
@@ -68,18 +69,23 @@ pub(crate) fn delta_session_from(session: &SessionState) -> Arc<dyn Session> {
     // defaults. `schema_force_view_types=false` is mandatory: otherwise the
     // reader yields BinaryView for Variant columns while delta_kernel's schema
     // declares Binary, and the operation is rejected on the type mismatch.
-    let cfg: datafusion::prelude::SessionConfig = deltalake::delta_datafusion::DeltaSessionConfig::default().into();
+    let mut cfg: datafusion::prelude::SessionConfig = deltalake::delta_datafusion::DeltaSessionConfig::default().into();
+    // Inherit Parquet pushdown, partition and spill limits without losing Delta's join safeguards.
+    cfg.options_mut().execution.clone_from(&session.config().options().execution);
+    cfg.options_mut().optimizer.enable_round_robin_repartition = false;
     let cfg = cfg.set_bool("datafusion.execution.parquet.schema_force_view_types", false);
     // DML plans read the same nullability-widened files as the query sessions.
     let mut cfg = cfg.set_bool("datafusion.execution.skip_physical_aggregate_schema_check", true);
     // A MERGE-UPDATE re-reads and rewrites whole wide otel rows — the most
     // decode-expensive read in the system; keep it on the narrow decode batch.
     crate::database::set_or_warn(cfg.options_mut(), "datafusion.execution.batch_size", crate::database::WIDE_ROW_DECODE_BATCH_SIZE);
+    // Keep ordered dedup and query admission on the actual target scan.
     Arc::new(
         SessionStateBuilder::new()
             .with_config(cfg)
             .with_runtime_env(session.runtime_env().clone())
             .with_default_features()
+            .with_physical_optimizer_rules(session.physical_optimizers().to_vec())
             .with_query_planner(deltalake::delta_datafusion::planner::DeltaPlanner::new())
             .build(),
     )
@@ -311,7 +317,8 @@ impl QueryPlanner for DmlQueryPlanner {
                 let op_type = if matches!(dml.op, WriteOp::Update) { DmlOperation::Update } else { DmlOperation::Delete };
                 span.record("operation", AsRef::<str>::as_ref(&op_type));
 
-                let input_exec = self.planner.create_physical_plan(&dml.input, session_state).await?;
+                // DmlExec plans its own target scan. Planning the logical input too would
+                // sort and retain a second MemBuffer snapshot until the update finishes.
                 let info = extract_dml_info(&dml.input, &dml.table_name.to_string(), &op_type)?;
 
                 span.record("table.name", info.table_name.as_str());
@@ -334,12 +341,11 @@ impl QueryPlanner for DmlQueryPlanner {
                     // before the buffered layer is attached to the Database.
                     buffered_layer: self.database.buffered_layer().cloned(),
                     properties: Arc::new(PlanProperties::new(
-                        datafusion::physical_expr::EquivalenceProperties::new(input_exec.schema()),
+                        datafusion::physical_expr::EquivalenceProperties::new(dml.output_schema.inner().clone()),
                         datafusion::physical_plan::Partitioning::UnknownPartitioning(1),
-                        input_exec.properties().emission_type,
-                        input_exec.properties().boundedness,
+                        EmissionType::Final,
+                        Boundedness::Bounded,
                     )),
-                    input: input_exec,
                     database: self.database.clone(),
                     session,
                 }))
@@ -636,8 +642,6 @@ pub struct DmlExec {
     #[debug(skip)]
     source: Option<UpdateSource>,
     #[debug(skip)]
-    input: Arc<dyn ExecutionPlan>,
-    #[debug(skip)]
     database: Arc<Database>,
     #[debug(skip)]
     buffered_layer: Option<Arc<BufferedWriteLayer>>,
@@ -687,25 +691,19 @@ impl ExecutionPlan for DmlExec {
         &self.properties
     }
 
-    fn input_distribution_requirements(&self) -> datafusion::physical_plan::distribution_requirements::InputDistributionRequirements {
-        datafusion::physical_plan::distribution_requirements::InputDistributionRequirements::new(vec![Distribution::SinglePartition])
-    }
-
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![&self.input]
+        vec![]
     }
 
     fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(Self { input: children[0].clone(), ..(*self).clone() }))
+        datafusion::common::assert_or_internal_err!(children.is_empty(), "DmlExec has no children");
+        Ok(self)
     }
 
     #[instrument(name = "dml.execute", skip_all, fields(operation = self.op_type.as_ref(), table.name = %self.table_name, project_id = %self.project_id, has_predicate = self.predicate.is_some(), rows.affected = Empty))]
     fn execute(&self, _partition: usize, _context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
         let span = tracing::Span::current();
-        // DataFusion's standard DML output schema: one UInt64 "count" column.
-        // The pgwire CommandComplete tag reads exactly this shape — any other
-        // name/type silently reports "UPDATE 0" to clients.
-        let schema = Arc::new(Schema::new(vec![Field::new("count", DataType::UInt64, false)]));
+        let schema = self.schema();
         let schema_clone = schema.clone();
 
         let this = self.clone();
@@ -966,17 +964,13 @@ async fn perform_version_append(
             // The equi-join matches only AFTER the whole window is decoded, so push
             // the source key values down as IN-lists to engage the parquet bloom
             // filters. Sound because join-key target columns are never mutable.
-            let builder = if src.batch.num_rows() <= MOR_KEY_PUSHDOWN_ROWS {
-                src.join_keys.iter().try_fold(builder, |builder, (t, s)| {
-                    let arr = src.batch.column(src.schema.index_of(s)?);
-                    let vals = (0..arr.len())
-                        .map(|i| ScalarValue::try_from_array(arr, i))
-                        .process_results(|vals| vals.sorted_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)).dedup().map(lit).collect())?;
-                    builder.filter(Expr::Column(Column::from_name(t)).in_list(vals, false))
-                })?
-            } else {
-                builder
-            };
+            let builder = src.join_keys.iter().try_fold(builder, |builder, (t, s)| {
+                let arr = src.batch.column(src.schema.index_of(s)?);
+                let vals = (0..arr.len())
+                    .map(|i| ScalarValue::try_from_array(arr, i))
+                    .process_results(|vals| vals.sorted_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)).dedup().map(lit).collect())?;
+                builder.filter(Expr::Column(Column::from_name(t)).in_list(vals, false))
+            })?;
             let mem = MemTable::try_new(src.schema.clone(), vec![vec![src.batch.clone()]])?;
             let src_plan = LogicalPlanBuilder::scan(MOR_SOURCE, provider_as_source(Arc::new(mem)), None)?.build()?;
             let on: Vec<Expr> = src.join_keys.iter().map(|(t, s)| stored(t).eq(Expr::Column(Column::new(Some(MOR_SOURCE.to_string()), s)))).collect();
@@ -1221,17 +1215,18 @@ async fn perform_update_with_buffer(
 
 fn bounded_mor_source_chunks(source: UpdateSource) -> Vec<UpdateSource> {
     let rows = source.batch.num_rows();
-    if rows <= MOR_KEY_PUSHDOWN_ROWS {
+    let cap = if source.join_keys.len() == 1 { MOR_KEY_PUSHDOWN_ROWS * 2 } else { MOR_KEY_PUSHDOWN_ROWS };
+    if rows <= cap {
         return vec![source];
     }
     info!(
         event = "dml.mor_source_chunked",
         source_rows = rows,
-        chunk_rows = MOR_KEY_PUSHDOWN_ROWS,
-        chunks = rows.div_ceil(MOR_KEY_PUSHDOWN_ROWS),
+        chunk_rows = cap,
+        chunks = rows.div_ceil(cap),
         "bounded merge-on-read source to preserve complete-key pushdown"
     );
-    chunk_rows(&source.batch, MOR_KEY_PUSHDOWN_ROWS).map(|batch| source.with_batch(batch)).collect()
+    chunk_rows(&source.batch, cap).map(|batch| source.with_batch(batch)).collect()
 }
 
 async fn perform_delete_with_buffer(
@@ -3171,12 +3166,20 @@ mod tests {
     /// buffers cost `batch_size × row width` with none of it pool-accounted.
     #[test]
     fn the_dml_session_decodes_wide_rows_at_the_shared_batch_size() {
-        let base = datafusion::execution::session_state::SessionStateBuilder::new().with_default_features().build();
+        let base = datafusion::execution::session_state::SessionStateBuilder::new()
+            .with_config(datafusion::prelude::SessionConfig::new().with_target_partitions(3).set_bool("datafusion.execution.parquet.pushdown_filters", true))
+            .with_default_features()
+            .with_physical_optimizer_rule(Arc::new(crate::read::admission::HeavyQueryAdmission))
+            .build();
         let want: usize = crate::database::WIDE_ROW_DECODE_BATCH_SIZE.parse().expect("the shared constant is a number");
         // Assert the session actually moves off the inherited default, so this
         // cannot pass by coincidence if DataFusion's default ever equals ours.
         assert!(base.config().options().execution.batch_size.get() > want, "DataFusion's default is the wider batch this fix exists to override");
         let session = super::delta_session_from(&base);
+        assert_eq!(session.config().target_partitions(), 3);
+        assert!(session.config().options().execution.parquet.pushdown_filters);
+        assert!(!session.config().options().optimizer.enable_round_robin_repartition);
+        assert!(session.physical_optimizers().iter().any(|rule| rule.name() == "HeavyQueryAdmission"));
         assert_eq!(session.config().options().execution.batch_size.get(), want, "a DML rewrite must not decode at a wider batch than a query does");
     }
 
@@ -3185,12 +3188,13 @@ mod tests {
         let rows = MOR_KEY_PUSHDOWN_ROWS * 2 + 17;
         let batch = RecordBatch::try_from_iter(vec![("span_id", Arc::new(StringArray::from_iter_values((0..rows).map(|i| format!("span-{i}")))) as _)])
             .expect("source batch");
-        let schema = batch.schema();
-        let chunks = bounded_mor_source_chunks(UpdateSource { batch, schema, join_keys: vec![("context___span_id".into(), "span_id".into())] });
-
-        let counts: Vec<usize> = chunks.iter().map(|chunk| chunk.batch.num_rows()).collect();
-        assert_tiles(&counts, MOR_KEY_PUSHDOWN_ROWS, rows);
-        assert_eq!(counts[2], 17, "the tail chunk carries the remainder");
+        let mut source = UpdateSource { schema: batch.schema(), batch, join_keys: vec![("context___span_id".into(), "span_id".into())] };
+        for cap in [MOR_KEY_PUSHDOWN_ROWS * 2, MOR_KEY_PUSHDOWN_ROWS] {
+            let counts = bounded_mor_source_chunks(source.clone()).iter().map(|chunk| chunk.batch.num_rows()).collect::<Vec<_>>();
+            assert_tiles(&counts, cap, rows);
+            assert_eq!(counts.last(), Some(&17));
+            source.join_keys.push(("context___trace_id".into(), "trace_id".into()));
+        }
     }
 }
 

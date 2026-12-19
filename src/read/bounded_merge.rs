@@ -847,8 +847,7 @@ pub(crate) async fn narrow_descending_fetch(
     }
     let Some(table) = datafusion::datasource::source_as_provider(&scan.source).ok() else { return Ok(None) };
     let Some(table) = downcast::<crate::database::ProjectRoutingTable>(&*table) else { return Ok(None) };
-    let Some((lo, _)) = crate::database::filters_time_range(&scan.filters) else { return Ok(None) };
-    let Some(bound) = table.newest_match_bound(&scan.filters, rows.saturating_mul(NARROW_ROW_MARGIN)).await.filter(|bound| *bound > lo) else {
+    let Some(bound) = table.newest_match_bound(&scan.filters, rows.saturating_mul(NARROW_ROW_MARGIN)).await else {
         return Ok(None);
     };
     let narrowed = state.optimize(&with_bound(logical, &column, bound, false)?)?;

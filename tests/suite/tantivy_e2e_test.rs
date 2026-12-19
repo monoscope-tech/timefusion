@@ -720,20 +720,30 @@ async fn cold_index_cache_scans_unfiltered_then_prefilters_once_warm() -> Result
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_narrow_window_skips_the_prefilter_and_a_wide_one_uses_it() -> Result<()> {
+    use timefusion::observability::{counter_value, init_local_metrics_for_test};
+    init_local_metrics_for_test();
     let pair = Pair::new("narrow", Land::Flushed, &flush_group("n1", "login failed", "n")).await?;
     pair.wait_manifest(1).await?;
     let stats = &pair.on.tantivy_search().expect("search service").stats;
     let searched = || stats.indexes_searched.load(std::sync::atomic::Ordering::Relaxed);
     let now = chrono::Utc::now();
-    let window = |mins: i64| {
+    let window = |mins: i64, level: &str| {
         let (lo, hi) = (now - chrono::Duration::minutes(mins), now + chrono::Duration::minutes(mins));
-        format!("level = 'ERROR' AND timestamp BETWEEN '{}' AND '{}'", lo.to_rfc3339(), hi.to_rfc3339())
+        format!("level = '{level}' AND timestamp BETWEEN '{}' AND '{}'", lo.to_rfc3339(), hi.to_rfc3339())
     };
     let before = searched();
-    pair.assert_ids(&window(5), &["n1"], "a narrow window answers from the scan").await?;
+    pair.assert_ids(&window(5, "ERROR"), &["n1"], "a narrow window answers from the scan").await?;
     assert_eq!(searched(), before, "a ±5 min window must not search the index");
-    pair.assert_ids(&window(7 * 24 * 60), &["n1"], "a wide window still prefilters").await?;
+    pair.assert_ids(&window(7 * 24 * 60, "ERROR"), &["n1"], "a wide window still prefilters").await?;
     assert!(searched() > before, "a 7-day window must search the index");
+
+    let narrowed = || counter_value("timefusion_narrowed_desc_fetch_planned_total");
+    for (mins, expected) in [(7 * 24 * 60, 1), (5, 0)] {
+        let before = narrowed();
+        let latest = format!("{} ORDER BY timestamp DESC LIMIT 1", window(mins, "INFO"));
+        pair.assert_ids(&latest, &["n9"], "latest-first pages respect the same index cutoff").await?;
+        assert_eq!(narrowed() - before, expected, "{mins} minute radius");
+    }
     Ok(())
 }
 
@@ -2263,9 +2273,11 @@ async fn a_body_text_search_routes_through_the_json_index() -> Result<()> {
         let at = base.schema().index_of("body")?;
         let mut columns = base.columns().to_vec();
         columns[at] = super::tantivy_index_test::build_variant(rows.iter().map(|(.., body)| *body).collect());
+        columns[base.schema().index_of("attributes")?] = columns[at].clone();
         Ok(RecordBatch::try_new(base.schema(), columns)?)
     };
-    let mut flushed = vec![(1, "hit-upper", r#"{"msg":"upstream TIMEOUT"}"#), (2, "hit-nested", r#"{"err":{"kind":"timeout"}}"#)];
+    let mut flushed =
+        vec![(1, "hit-upper", r#"{"msg":"upstream TIMEOUT","err":{"kind":"TIMEOUT","code":504}}"#), (2, "hit-nested", r#"{"err":{"kind":"timeout"}}"#)];
     flushed.extend((0..40).map(|i| (3 + i, "", r#"{"msg":"ok"}"#)));
     let ids: Vec<String> = (0..40).map(|i| format!("ok{i}")).collect();
     flushed.iter_mut().skip(2).zip(&ids).for_each(|(row, id)| row.1 = id);
@@ -2280,11 +2292,17 @@ async fn a_body_text_search_routes_through_the_json_index() -> Result<()> {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     for db in [&on, &off] {
-        db.insert_records_batch(&p, TABLE, vec![batch(&[(0, "hit-buffered", r#"{"msg":"read timeout"}"#)])?], false, None).await?;
+        db.insert_records_batch(&p, TABLE, vec![batch(&[(0, "hit-buffered", r#"{"msg":"read timeout","err":{"kind":"timeout"}}"#)])?], false, None).await?;
     }
     for (predicate, expected, routed) in [
         ("body::text ~* 'timeout'", &["hit-buffered", "hit-upper", "hit-nested"][..], true),
         ("body::text ILIKE '%timeout%'", &["hit-buffered", "hit-upper", "hit-nested"], true),
+        ("attributes->'err'->>'kind' = 'timeout'", &["hit-buffered", "hit-nested"], true),
+        ("'TIMEOUT' = attributes->'err'->>'kind'", &["hit-upper"], true),
+        ("attributes->'err'->>'code' = '504'", &["hit-upper"], false),
+        ("attributes->>'msg' = 'upstream TIMEOUT'", &["hit-upper"], false),
+        ("attributes->>'msg' = 'timeout'", &[], true),
+        ("attributes->>'msg' = 'timeout' OR id = 'ok1'", &["ok1"], false),
         // monoscope free text: one OR over body, status_message and name.
         ("(body::text ~* 'timeout' OR status_message ~* 'timeout' OR name ~* 'timeout')", &["hit-buffered", "hit-upper", "hit-nested"], true),
         (
@@ -2298,7 +2316,7 @@ async fn a_body_text_search_routes_through_the_json_index() -> Result<()> {
         // An arm the index cannot answer makes the whole OR opaque: no prefilter, same rows.
         ("(body::text ~* 'timeout' OR duration < 0)", &["hit-buffered", "hit-upper", "hit-nested"], false),
         // JSON punctuation is not a routable term character, so no rendering difference can drop a row.
-        (r#"body::text ILIKE '%"kind":"timeout"%'"#, &["hit-nested"], false),
+        (r#"body::text ILIKE '%"kind":"timeout"%'"#, &["hit-buffered", "hit-upper", "hit-nested"], false),
     ] {
         let sql = format!(
             "SELECT id FROM {TABLE} WHERE project_id='{p}' AND timestamp BETWEEN to_timestamp_micros({}) AND to_timestamp_micros({now}) AND {predicate} ORDER BY timestamp DESC",
@@ -2309,6 +2327,21 @@ async fn a_body_text_search_routes_through_the_json_index() -> Result<()> {
         assert_eq!(counter_value(PREFILTER_USED), before + u64::from(routed), "{predicate}: routed must be {routed}");
         assert_eq!(ids, expected, "{predicate}");
         assert_eq!(ids, ordered_ids(&ctx_off, &sql).await?);
+    }
+
+    // Bind after optimization, as the pgwire plan cache does.
+    let sql = format!("SELECT id FROM {TABLE} WHERE project_id='{p}' AND timestamp <= to_timestamp_micros({now}) AND attributes->$1->>$2 = $3");
+    let state = ctx.state();
+    let template = ctx.sql(&sql).await?.into_optimized_plan()?;
+    for (field, term, routed) in [("kind", "TIMEOUT", true), ("code", "504", false)] {
+        let params = ["err", field, term].map(|s| datafusion::common::ScalarValue::from(s).into());
+        let bound = template.clone().replace_params_with_values(&datafusion::common::ParamValues::List(params.into()))?;
+        let before = counter_value(PREFILTER_USED);
+        let plan = state.query_planner().create_physical_plan(&bound, &state).await?;
+        let rows = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+        assert_eq!(counter_value(PREFILTER_USED), before + u64::from(routed));
+        assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        assert_eq!(timefusion::support::test_helpers::array_get_str(rows[0].column(0).as_ref(), 0), "hit-upper");
     }
     Ok(())
 }

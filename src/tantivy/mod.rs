@@ -800,7 +800,7 @@ fn raw_id_options() -> TextOptions {
 
 /// Canonicalize a YAML tokenizer name. Absent *and* unknown names fall through
 /// to ngram3 rather than panicking.
-fn canonical_tokenizer(cfg: &TantivyFieldConfig) -> &'static str {
+pub(crate) fn canonical_tokenizer(cfg: &TantivyFieldConfig) -> &'static str {
     match cfg.tokenizer.as_deref().unwrap_or(NGRAM3_TOKENIZER) {
         RAW_TOKENIZER => RAW_TOKENIZER,
         DEFAULT_TOKENIZER => DEFAULT_TOKENIZER,

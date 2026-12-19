@@ -118,11 +118,10 @@ impl ProjectRoutingTable {
     /// The timestamp of the `n`-th newest match the search index holds for `filters`, the
     /// lower bound a newest-first page is narrowed to. `None` without an indexable predicate.
     pub(crate) async fn newest_match_bound(&self, filters: &[Expr], n: usize) -> Option<i64> {
-        let optimized = self.apply_time_series_optimizations(filters);
-        let tree = crate::tantivy::udf::collect_text_match_tree(&optimized)?;
-        let project = self.project_of(&optimized);
+        let window = filters_time_range(filters).filter(prefilter_window)?;
+        let tree = crate::tantivy::udf::collect_text_match_tree(filters)?;
         let svc = self.database.tantivy_search()?;
-        svc.nth_newest_timestamp(&self.table_name, &project, &tree, n, filters_time_range(&optimized)).await.ok().flatten()
+        svc.nth_newest_timestamp(&self.table_name, &self.project_of(filters), &tree, n, Some(window)).await.ok().flatten().filter(|bound| *bound > window.0)
     }
 
     /// `(min, max, rows)` of `column` for each live Delta file of the filtered project that
@@ -1009,7 +1008,7 @@ impl ProjectRoutingTable {
         // the indexed leg can remove the winning version of a matching raw row.
         // `decide_prefilter` therefore refuses mutable predicates entirely.
         let mutable = Self::version_mutable_columns(&self.table_name);
-        // A Variant predicate (only `text_match` reaches here) feeds the index alone: no leg,
+        // A Variant predicate feeds the index alone: no leg,
         // readmitted or not, can evaluate it.
         let routed_filters = filters;
         let unstripped_filters: Vec<Expr> = filters.iter().filter(|f| !self.references_variant(f)).cloned().collect();
@@ -1025,7 +1024,12 @@ impl ProjectRoutingTable {
         // drop valid rows); the MemBuffer side prefilters under its own bucket lock. The tree
         // comes from the unstripped filters: mutable predicates must be detected, and a Variant
         // column's `text_match` never reaches the legs.
-        let text_match_tree = crate::tantivy::udf::collect_text_match_tree(&self.apply_time_series_optimizations(routed_filters));
+        let text_match_tree = crate::tantivy::udf::collect_text_match_tree(&self.apply_time_series_optimizations(routed_filters)).or_else(|| {
+            if !self.database.config.tantivy.route_equality() || mutable.is_none() {
+                return None;
+            }
+            routed_filters.iter().find_map(|f| crate::read::optimizers::variant_needle(&self.table_name, f))
+        });
         // Query [lo,hi] timestamp window, shared by the tantivy prefilter and the skip-delta
         // watermark check below.
         let query_time_range = filters_time_range(&optimized_filters);
@@ -1077,7 +1081,7 @@ impl ProjectRoutingTable {
                 debug!("Tantivy prefilter skipped for {}/{}: {}", project_id, self.table_name, reason);
                 Default::default()
             };
-            if query_time_range.is_some_and(|(lo, hi)| hi.saturating_sub(lo) < PREFILTER_MIN_WINDOW_MICROS) {
+            if query_time_range.as_ref().is_some_and(|window| !prefilter_window(window)) {
                 skip("narrow_window")
             } else {
                 // ONE pass over the in-window index set: the predicate tree compiles to a single
@@ -1130,7 +1134,7 @@ impl ProjectRoutingTable {
         // `DedupExec`, and the predicate above it still picks the visible rows.
         if tantivy_id_filter.is_none()
             && let Some(mutable) = mutable.as_ref()
-            && let Some(window) = query_time_range.filter(|(lo, hi)| hi.saturating_sub(*lo) >= PREFILTER_MIN_WINDOW_MICROS)
+            && let Some(window) = query_time_range.filter(prefilter_window)
             && let Some(membership) = unstripped_filters
                 .iter()
                 .filter_map(crate::tantivy::planner::membership)
@@ -2037,11 +2041,9 @@ impl ExecutionPlan for GatedScanExec {
                 // is guaranteed.
                 let want = scan_pressure_permits(pool_size).max(decode_units(last_bytes)).min(pool_size);
                 let _permit = sem.acquire_many_owned(want).await.ok()?;
-                if let Some(m) = &metrics {
-                    m.decode_begin();
-                    if want > DECODE_UNITS_PER_READER {
-                        metrics::counter!(scan_metric_names::DECODE_PRESSURE_THROTTLED).increment(1);
-                    }
+                let _inflight = metrics.as_deref().map(ScanMetrics::decode_begin);
+                if metrics.is_some() && want > DECODE_UNITS_PER_READER {
+                    metrics::counter!(scan_metric_names::DECODE_PRESSURE_THROTTLED).increment(1);
                 }
                 // The object-store fetches for this batch happen inside the poll, so the
                 // bypass scope covers exactly them.
@@ -2051,7 +2053,7 @@ impl ExecutionPlan for GatedScanExec {
                 };
                 let produced = next.as_ref().and_then(|r| r.as_ref().ok()).map_or(0, |b: &RecordBatch| b.get_array_memory_size() as u64);
                 if let Some(m) = &metrics {
-                    m.decode_end(produced);
+                    m.record_decoded_bytes(produced);
                 }
                 next.map(|item| (item, (inner, produced)))
             }
@@ -2212,7 +2214,9 @@ mod stale_coverage_metric_tests {
 /// Below this query window the prefilter costs more than it saves: timestamp stats already prune
 /// to a few row groups, while a term query loads the field's whole term dictionary per index
 /// (prod: 49-119 MB, 3.9-7.4 s for a ±5 min trace-id lookup that scans raw in 0.1-0.2 s).
-const PREFILTER_MIN_WINDOW_MICROS: i64 = 3_600_000_000;
+fn prefilter_window(&(lo, hi): &(i64, i64)) -> bool {
+    hi.saturating_sub(lo) >= 3_600_000_000
+}
 
 /// Past this many candidate timestamps a mutable predicate is common enough that the
 /// `timestamp IN (..)` restriction would not prune, so the scan keeps its full path.
@@ -2454,7 +2458,7 @@ impl TableProvider for ProjectRoutingTable {
     fn supports_filters_pushdown(&self, filter: &[&Expr]) -> DFResult<Vec<TableProviderFilterPushDown>> {
         // The delta-kernel scan cannot evaluate predicates on Variant columns, so mark those
         // filters `Unsupported` and let DataFusion apply them in a FilterExec above the scan —
-        // except filters carrying a routable text_match tree (a bare hint, or monoscope's free
+        // except Variant equalities and filters carrying a routable text_match tree (a bare hint, or monoscope's free
         // text OR over body/name/status_message), which scan() routes only to the index.
         let mutable = Self::version_mutable_columns(&self.table_name);
         Ok(filter
@@ -2464,7 +2468,10 @@ impl TableProvider for ProjectRoutingTable {
                     TableProviderFilterPushDown::Unsupported
                 } else if matches!(f, Expr::ScalarFunction(sf) if crate::tantivy::udf::is_search_predicate(sf.name())) {
                     TableProviderFilterPushDown::Inexact
-                } else if self.references_variant(f) && crate::tantivy::udf::collect_text_match_tree(std::slice::from_ref(*f)).is_none() {
+                } else if self.references_variant(f)
+                    && crate::read::optimizers::variant_equality(f).is_none()
+                    && crate::tantivy::udf::collect_text_match_tree(std::slice::from_ref(*f)).is_none()
+                {
                     TableProviderFilterPushDown::Unsupported
                 } else if mutable.as_ref().is_some_and(|m| f.column_refs().iter().any(|c| m.contains(&c.name))) {
                     // `Inexact`, not `Unsupported`: both keep a FilterExec above the scan, but
