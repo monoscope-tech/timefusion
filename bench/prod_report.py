@@ -370,6 +370,7 @@ SECTIONS: list[tuple[str, list[tuple[str, str, str]]]] = [
         ("p99 / p999", "pgwire.lat_p99_us_approx|pgwire.lat_p999_us_approx", "us"),
         ("scan p50 / p99 / p999", "scan.lat_p50_us_approx|scan.lat_p99_us_approx|scan.lat_p999_us_approx", "us"),
         ("queries", "pgwire.queries_total", "/h"),
+        ("failures before / during streaming", "pgwire.failed_statements_total|maintenance.pgwire_stream_failed", ""),
         ("heavy admitted / queued / timed out", "scan.heavy_query_admitted|scan.heavy_query_queued|scan.heavy_query_queue_timeout", ""),
         ("plan cache hit", "plan_cache.hit_pct", "%"),
         ("delta skipped (served from mem)", "scan.skipped_delta_pct", "%"),

@@ -1300,6 +1300,7 @@ fn record_statement_latency(
         };
     }
     if let Some(error) = failure {
+        metrics::counter!(crate::database::scan_metric_names::PGWIRE_FAILED_STATEMENT).increment(1);
         warn!(
             event = "pgwire.failed_statement",
             failure.class = stream_failure_class(error),
@@ -1629,6 +1630,12 @@ mod pgwire_handlers_tests {
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn late_stream_failures_keep_scrubbed_query_context() -> anyhow::Result<()> {
+        use crate::{
+            database::scan_metric_names::PGWIRE_FAILED_STATEMENT,
+            observability::{counter_value, init_local_metrics_for_test},
+        };
+        init_local_metrics_for_test();
+        let before = counter_value(PGWIRE_FAILED_STATEMENT);
         let log = tempfile::NamedTempFile::new()?;
         let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false).with_writer(std::sync::Mutex::new(log.reopen()?)).finish();
         {
@@ -1705,6 +1712,7 @@ mod pgwire_handlers_tests {
             "bounded failures must carry the effective deadline: {output}"
         );
         assert_eq!(failures.iter().filter(|line| line.contains("sort reservation detail")).count(), 2, "resource cause must stay on the event line: {output}");
+        assert_eq!(counter_value(PGWIRE_FAILED_STATEMENT), before + 1, "late stream failures have their own counter");
         let failed_statement = output.lines().find(|line| line.contains("pgwire.failed_statement")).expect("pre-stream failure event");
         assert!(
             failed_statement.contains("failure.class=\"statement_timeout\"")

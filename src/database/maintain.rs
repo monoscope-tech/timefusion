@@ -4210,7 +4210,7 @@ impl Database {
         let bounds =
             if key.operation == Operation::HotPacking { self.packing_bounds(&key.project_id, &key.source, key.slice.start_micros) } else { Some(Vec::new()) };
         let Some(bounds) = bounds else { return Ok(Vec::new()) };
-        let cells = slice_cells(self.admit_strips(&key.project_id, &key.source, &date, &bounds, candidates), &bounds);
+        let cells = slice_cells(self.admit_strips(&key.project_id, &key.source, &date, &bounds, candidates), target, &bounds);
         let policy = BinPolicy {
             target_size: target,
             // NO row cap. It was a SECOND bound in a different unit from the

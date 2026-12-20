@@ -6202,6 +6202,7 @@ fn files_without_event_stats_are_never_binned() {
 #[test_case(&[("l0-a", 20 * MB, false, None), ("sorted", 10 * MB, true, None), ("l0-b", 20 * MB, false, None)] => "l0-a,l0-b" ; "sorted runs are excluded while any L0 file is present")]
 #[test_case(&[("a", 8 * MB, false, None), ("b", 8 * MB, false, None), ("c", 8 * MB, false, None), ("d", 8 * MB, false, None)] => "a,b,c,d" ; "32 MB of small L0 files fits the unsorted-bin budget, so all share one unit")]
 #[test_case(&[("a", 100 * MB, true, None), ("b", 100 * MB, true, None), ("c", 100 * MB, true, None)] => "a,b" ; "three 100 MB sorted runs stop at one committable physical run")]
+#[test_case(&[("large", 300 * MB, false, None), ("a", 50 * MB, true, None), ("b", 50 * MB, true, None)] => "a,b" ; "an oversized unsorted file cannot stall a pair of runs")]
 #[test_case(&[("done", 100 * MB, true, None)] => "" ; "a lone sorted run is already converged")]
 #[test_case(&[("legacy", 40 * MB, false, None)] => "legacy" ; "an individually oversized L0 file remains progressable and is time-sliced by staging")]
 #[test_case(&[("converged-a", 520 * MB, false, None), ("converged-b", 512 * MB, false, None), ("small-a", 6 * MB, false, None), ("small-b", 6 * MB, false, None)] => "small-a,small-b" ; "a packing unit takes the small files and leaves the converged untagged ones alone")]
@@ -6552,7 +6553,10 @@ fn planner_and_packer_pair_only_within_a_slice_cell(ranges: &[Option<(i64, i64)>
         .collect_vec();
     let bounds = covered.map_or_else(Vec::new, |covered| super::slice_bounds(covered.into_iter().map(|minute| minute * MINUTE), 0));
     let queued = !super::hygiene_debt(adds.clone(), super::COORDINATOR_HOT_TARGET_BYTES, &bounds).is_empty();
-    let packed = super::select_cell_bin(&super::slice_cells(adds.clone(), &bounds), hygiene_policy(super::COORDINATOR_HOT_TARGET_BYTES));
+    let packed = super::select_cell_bin(
+        &super::slice_cells(adds.clone(), super::COORDINATOR_HOT_TARGET_BYTES, &bounds),
+        hygiene_policy(super::COORDINATOR_HOT_TARGET_BYTES),
+    );
     // `rows_below`'s own rule: a file is below a bound unless its max is known and reaches it.
     for bound in &bounds {
         let sides = packed.iter().filter_map(|path| adds.iter().find(|add| &add.path == path)).map(|add| !add.event_range.is_some_and(|(_, hi)| hi >= *bound));
@@ -6574,7 +6578,7 @@ fn a_strip_outranking_a_pair_is_no_invariant_violation(files: &[(i64, bool)]) ->
         let add = tail_file(&format!("f{i}"), 10 * MB, true, Some((at * MINUTE, (at + 1) * MINUTE)), dv, Some(10));
         super::TailAdd { masked: if dv { 5 } else { 0 }, strip: dv, ..add }
     });
-    let cells = super::slice_cells(adds, &super::slice_bounds([10 * MINUTE], 0));
+    let cells = super::slice_cells(adds, super::COORDINATOR_HOT_TARGET_BYTES, &super::slice_bounds([10 * MINUTE], 0));
     let policy = hygiene_policy(super::COORDINATOR_HOT_TARGET_BYTES);
     (super::select_cell_bin(&cells, policy).len(), super::refused_cells(&cells, policy))
 }
@@ -6588,7 +6592,7 @@ fn a_lone_strip_beside_a_small_file_is_no_invariant_violation() {
         tail_file("large", 300 * MB, true, None, false, Some(10)),
         stripped(tail_file("dv", 350 * MB, true, None, true, Some(10)), true),
     ];
-    let cells = super::slice_cells(cell, &[]);
+    let cells = super::slice_cells(cell, super::COORDINATOR_HOT_TARGET_BYTES, &[]);
     let policy = hygiene_policy(super::COORDINATOR_HOT_TARGET_BYTES);
     let selected = super::select_cell_bin(&cells, policy);
     assert_eq!(selected, ["dv"]);
@@ -6611,6 +6615,11 @@ fn stripped(add: super::TailAdd, strip: bool) -> super::TailAdd {
 /// packer's lone-file veto refused a single sorted DV file — 56 stranded files
 /// on prod's sealed week. Returns what the packer rewrites; the planner must
 /// queue exactly when that is non-empty.
+#[test_case(&[10, 300, 350], &[2], false => Vec::<String>::new() ; "an exhausted strip budget leaves no second candidate or refusal")]
+#[test_case(&[10, 350], &[1], false => Vec::<String>::new() ; "an oversized DV cannot force a pack outside the strip budget")]
+#[test_case(&[10, 20, 350], &[2], false => vec!["f0", "f1"] ; "a clean pair still packs with an oversized throttled DV beside it")]
+#[test_case(&[10, 20, 350], &[0, 1], false => Vec::<String>::new() ; "a converged clean neighbor does not turn a DV-only cell into a pack")]
+#[test_case(&[10, 20], &[0], false => vec!["f0", "f1"] ; "two small sealed files still pack normally")]
 #[test_case(&[300, 400], &[0], true => vec!["f0"] ; "a DV file beside an oversized clean file is stripped alone")]
 #[test_case(&[300, 400], &[0], false => Vec::<String>::new() ; "without the strip the lone-file veto strands it")]
 #[test_case(&[100], &[0], true => vec!["f0"] ; "a lone DV file is stripped")]
@@ -6622,7 +6631,9 @@ fn a_sealed_dv_file_is_rewritten_even_alone(sizes_mb: &[i64], dv: &[usize], stri
         sizes_mb.iter().enumerate().map(|(i, size)| stripped(tail_file(&format!("f{i}"), size * MB, true, None, dv.contains(&i), None), strip)).collect_vec();
     let target = super::COORDINATOR_SEALED_TARGET_BYTES;
     let queued = !super::hygiene_debt(adds.clone(), target, &[]).is_empty();
-    let packed = super::select_cell_bin(&super::slice_cells(adds, &[]), hygiene_policy(target));
+    let cells = super::slice_cells(adds, target, &[]);
+    let packed = super::select_cell_bin(&cells, hygiene_policy(target));
+    assert_eq!(super::refused_cells(&cells, hygiene_policy(target)), 0);
     assert_eq!(queued, !packed.is_empty(), "the planner queues exactly what the packer rewrites");
     packed.into_iter().sorted().collect()
 }
@@ -6647,7 +6658,10 @@ fn a_hygiene_unit_is_priced_by_its_bin_and_most_masked_first(dv: &[(i64, u64, u6
     });
     let cellmates = (0..clean).map(|i| tail_file(&format!("c{i:02}"), 20 * MB, true, Some((MINUTE, 2 * MINUTE)), false, Some(10)));
     let debt = super::hygiene_debt(straddlers.chain(cellmates), super::COORDINATOR_HOT_TARGET_BYTES, &bounds);
-    let packed = super::select_cell_bin(&super::slice_cells(debt.iter().flatten().cloned(), &bounds), hygiene_policy(super::COORDINATOR_HOT_TARGET_BYTES));
+    let packed = super::select_cell_bin(
+        &super::slice_cells(debt.iter().flatten().cloned(), super::COORDINATOR_HOT_TARGET_BYTES, &bounds),
+        hygiene_policy(super::COORDINATOR_HOT_TARGET_BYTES),
+    );
     let priced = super::hygiene_bin_decoded_bytes(&debt, super::COORDINATOR_HOT_TARGET_BYTES);
     (packed.into_iter().min().unwrap_or_default(), priced / crate::database::maintain::estimated_decoded_bytes(MB))
 }
@@ -7526,8 +7540,7 @@ fn rollup_target_fingerprints_ignore_order_but_detect_metadata_changes() -> Resu
 #[test]
 fn stats_columns_are_the_prune_keys_only() {
     let schema = schema_or_default("otel_logs_and_spans");
-    let stats_columns = super::stats_columns_for(schema);
-    let cols: Vec<&str> = stats_columns.split(',').collect();
+    let cols: Vec<&str> = super::stats_columns_for(schema).collect();
     assert!(cols.contains(&schema.time_column_name()), "the time column drives every query and the event-time binning");
     for key in &schema.dedup_keys {
         assert!(cols.contains(&key.as_str()), "dedup key {key} must keep stats");

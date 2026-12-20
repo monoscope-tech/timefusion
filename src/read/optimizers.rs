@@ -494,12 +494,16 @@ fn coerce_variant_value_positions(plan: LogicalPlan) -> Result<LogicalPlan> {
         acc.merge(input.schema().as_ref());
         acc
     });
+    map_preserving_names(plan, |expr| expr.transform_up(|e| coerce_expr(e, &schema))).map(|t| t.data)
+}
+
+// Parents refer to the whole expression by name, including an aggregate's FILTER.
+fn map_preserving_names(plan: LogicalPlan, rewrite: impl Fn(Expr) -> Result<Transformed<Expr>>) -> Result<Transformed<LogicalPlan>> {
     let names = NamePreserver::new(&plan);
     plan.map_expressions(|expr| {
         let name = names.save(&expr);
-        expr.transform_up(|e| coerce_expr(e, &schema)).map(|rewritten| rewritten.update_data(|expr| name.restore(expr)))
+        rewrite(expr).map(|t| t.update_data(|expr| name.restore(expr)))
     })
-    .map(|t| t.data)
 }
 
 /// Wraps any Variant operand in a scalar-text position with `variant_to_json`.
@@ -669,12 +673,10 @@ impl AnalyzerRule for VariantJsonAccessorPeephole {
 
     fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> Result<LogicalPlan> {
         plan.transform_up(|plan| {
-            plan.map_expressions(|expr| {
+            map_preserving_names(plan, |expr| {
                 expr.transform_down(|e| {
                     Ok(match variant_native_extraction(&e) {
-                        // Alias to the original schema name: renaming a projection
-                        // output would change the wire column name.
-                        Some(native) => Transformed::yes(native.alias(e.schema_name().to_string())),
+                        Some(native) => Transformed::yes(native),
                         None => Transformed::no(e),
                     })
                 })

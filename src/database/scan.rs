@@ -339,58 +339,45 @@ impl ProjectRoutingTable {
     /// Scan a Delta table and coerce output schema to match our expected types.
     /// Handles object store registration, projection translation, and type coercion (e.g., Utf8 -> Utf8View).
     ///
-    /// `exclude_files`: parquet URIs the tantivy prefilter proved hold no matching rows.
     /// The selection is computed against THIS `table`'s snapshot, so a concurrent
     /// compaction cannot shift rows out of it.
     #[allow(clippy::too_many_arguments)]
     async fn scan_delta_table(
         &self, table: &DeltaTable, state: &dyn Session, projection: Option<&Vec<usize>>, filters: &[Expr], limit: Option<usize>,
-        include_files: Option<&HashSet<String>>, exclude_files: Option<&HashSet<String>>, row_selections: Option<&HashMap<String, Vec<u64>>>,
+        include_files: Option<&HashSet<String>>, row_selections: Option<&HashMap<String, Vec<u64>>>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let project_id = self.project_of(filters);
         let cache_key = (project_id, self.table_name.clone());
 
         table.update_datafusion_session(state).map_err(|e| DataFusionError::External(Box::new(e)))?;
 
-        // File-pruned scans bypass the provider cache (the selection is
-        // query-specific). Bail to the unrestricted path unless EVERY
-        // surviving live file maps to a table-relative path — a restriction
-        // that silently missed an unmappable file would drop its rows.
+        // Preserve the exact leg even for files outside the Hive layout.
+        // Delta also accepts absolute URLs under the table root.
         let select_started = std::time::Instant::now();
-        let file_selection: Option<Vec<String>> = include_files.or_else(|| exclude_files.filter(|e| !e.is_empty())).and_then(|_selection| {
-            // Scoped so the (non-Send) file-view iterator drops before any await.
-            // `collect::<Option<_>>` bails the whole selection on one unmappable URI.
-            table
-                .get_file_uris()
-                .ok()?
-                .filter(|u| u.ends_with(".parquet") && include_files.map_or_else(|| !exclude_files.is_some_and(|e| e.contains(u)), |files| files.contains(u)))
-                .map(|u| crate::tantivy::search::parquet_rel_of_uri(&u).map(str::to_string))
-                .collect::<Option<Vec<String>>>()
-        });
-        // Row-selection pushdown: per-file matching ordinals keyed by rel path.
-        // Purely narrowing — files without an entry scan normally — so unlike
-        // `file_selection` an unmappable URI just drops that file's selection.
+        let file_selection =
+            include_files.map(|files| files.iter().map(|u| crate::tantivy::search::parquet_rel_of_uri(u).unwrap_or(u).to_string()).collect_vec());
+        // Unmapped row ordinals fall back to scanning the whole file.
         let ordinal_selections: HashMap<String, Vec<u64>> = row_selections
             .into_iter()
             .flatten()
             .filter_map(|(uri, ords)| Some((crate::tantivy::search::parquet_rel_of_uri(uri)?.to_string(), ords.clone())))
             .collect();
-        // The tantivy id list narrows rows, never files: the files are already chosen, and random
-        // ids span every file's min/max. Kept out of delta-kernel's skipping predicate, where log
-        // replay evaluates it as an N-way OR against every file's stats; parquet still gets it.
-        let is_id_list = |f: &&Expr| matches!(f, Expr::InList(l) if !l.negated && matches!(&*l.expr, Expr::Column(c) if c.name == "id"));
-        let has_id_list = filters.iter().any(|f| is_id_list(&f));
-        if file_selection.is_some() || !ordinal_selections.is_empty() || has_id_list {
+        // Kernel replay expands IN into an OR per file. Random ids span each file,
+        // and keys without file stats (e.g. trace ids) can only prune in Parquet.
+        let row_only_list = |f: &Expr| {
+            let Expr::InList(list) = f else { return false };
+            let Expr::Column(c) = list.expr.as_ref() else { return false };
+            !list.negated
+                && (c.name == "id"
+                    || crate::schema::get_schema(&self.table_name)
+                        .is_some_and(|s| !s.partitions.contains(&c.name) && !stats_columns_for(s).any(|k| k == c.name)))
+        };
+        let has_row_list = filters.iter().any(row_only_list);
+        if file_selection.is_some() || !ordinal_selections.is_empty() || has_row_list {
             use deltalake::delta_datafusion::{FileSelection, MissingSelectedFilePolicy};
             if let Some(sel) = &file_selection {
                 metrics::counter!(scan_metric_names::PRUNED_FILES).increment(sel.len() as u64);
-                debug!(
-                    "tantivy file pruning: {}/{} scanning {} files (excluded {})",
-                    cache_key.0,
-                    self.table_name,
-                    sel.len(),
-                    exclude_files.map_or(0, |e| e.len())
-                );
+                debug!("tantivy file pruning: {}/{} scanning {} files", cache_key.0, self.table_name, sel.len());
             }
             let session_state = state.as_any().downcast_ref::<datafusion::execution::context::SessionState>().cloned();
             // Same DV opt-in as the cached-provider path below: without it,
@@ -411,8 +398,8 @@ impl ProjectRoutingTable {
             metrics::counter!(scan_metric_names::PRUNED_SELECT_US).increment(select_started.elapsed().as_micros() as u64);
             let build_started = std::time::Instant::now();
             let mut scan = builder.build().await.map_err(|e| DataFusionError::External(Box::new(e)))?;
-            if has_id_list {
-                scan = scan.with_file_skipping_predicate(filters.iter().filter(|f| !is_id_list(f)).cloned());
+            if has_row_list {
+                scan = scan.with_file_skipping_predicate(filters.iter().filter(|f| !row_only_list(f)).cloned());
             }
             let provider: Arc<dyn TableProvider> = Arc::new(scan);
             metrics::counter!(scan_metric_names::PRUNED_BUILD_US).increment(build_started.elapsed().as_micros() as u64);
@@ -574,7 +561,7 @@ impl ProjectRoutingTable {
                 .sorted_unstable()
                 .dedup()
                 .collect();
-            let plan = self.scan_delta_table(&table, state, Some(&columns), filters, None, Some(&raw), None, None).await?;
+            let plan = self.scan_delta_table(&table, state, Some(&columns), filters, None, Some(&raw), None).await?;
             let schema = datafusion::common::DFSchema::try_from(plan.schema().as_ref().clone())?;
             let plan = Arc::new(FilterExec::try_new(state.create_physical_expr(predicate.clone(), &schema)?, plan)?);
             if !collect_candidate_timestamps(datafusion::physical_plan::execute_stream(plan, state.task_ctx())?, &mut found).await? {
@@ -597,126 +584,69 @@ impl ProjectRoutingTable {
         query_time_range: Option<(i64, i64)>, bloom_rejected: Option<&HashSet<String>>, date_restrict: Option<&HashSet<String>>,
         file_restrict: Option<&HashSet<String>>,
     ) -> DFResult<Vec<Arc<dyn ExecutionPlan>>> {
-        let narrow = |filters: &[Expr]| filters.iter().cloned().chain(id_filter.cloned()).collect::<Vec<_>>();
-        // Per-date dedup skip: restrict this call's file universe to one side of
-        // the certified/uncertified split, so two calls partition the in-window
-        // files exactly once. An unattributable URI fails the test and lands on
-        // the uncertified (still-deduped) side — the safe default.
-        let in_dates = |uri: &String| date_restrict.is_none_or(|dates| crate::storage::date_partition_of(uri).is_some_and(|d| dates.contains(&d.to_string())));
-        // Per-FILE dedup skip: the same restriction, one level finer.
-        let in_files = |uri: &String| file_restrict.is_none_or(|files| crate::tantivy::search::parquet_rel_of_uri(uri).is_some_and(|rel| files.contains(rel)));
-        let in_leg = |uri: &String| in_dates(uri) && in_files(uri);
-        // Bloom-rejected rels apply to EVERY branch, including the raw
-        // (uncovered) leg. `scan_delta_table` ignores `exclude_files` whenever an
-        // include set exists, so the split path filters the live universe instead.
-        let is_rejected = |uri: &String| bloom_rejected.is_some_and(|r| crate::tantivy::search::parquet_rel_of_uri(uri).is_some_and(|rel| r.contains(rel)));
-        // Full-URI exclude set for the single-provider paths (include=None,
-        // so exclude semantics apply), merged with any zero-hit excludes.
-        let merged_exclude = |table: &DeltaTable| -> Option<HashSet<String>> {
-            let rejected: HashSet<String> = bloom_rejected
-                .filter(|r| !r.is_empty())
-                .map(|_| table.get_file_uris().ok().map(|uris| uris.filter(|u| u.ends_with(".parquet") && is_rejected(u)).collect()).unwrap_or_default())
-                .unwrap_or_default();
-            match (rejected.is_empty(), zero_hit_files) {
-                (true, _) => None, // caller falls back to zero_hit_files alone
-                (false, Some(zero)) => Some(rejected.union(zero).cloned().collect()),
-                (false, None) => Some(rejected),
-            }
-        };
-        let (lo, hi) = query_time_range.unwrap_or((i64::MIN, i64::MAX));
-        let Some(covered) = covered_files else {
-            let narrowed = narrow(filters);
-            let merged = merged_exclude(table);
-            let exclude = merged.as_ref().or(zero_hit_files);
-            // Under a split an exclude is not enough — an include is what bounds
-            // this call to its side. Keyed on EITHER restriction: keying on
-            // `date_restrict` alone leaves a file-only split unbounded, and both
-            // legs then scan the whole table and double-count.
-            let include: Option<HashSet<String>> = (date_restrict.is_some() || file_restrict.is_some())
-                .then(|| {
-                    Ok::<_, DataFusionError>(
-                        table
-                            .get_file_uris()
-                            .map_err(|e| DataFusionError::External(Box::new(e)))?
-                            .filter(|u| u.ends_with(".parquet") && uri_date_in_window(u, lo, hi) && in_leg(u) && !is_rejected(u))
-                            .filter(|u| !exclude.is_some_and(|e| e.contains(u)))
-                            .collect::<HashSet<String>>(),
-                    )
-                })
-                .transpose()?;
-            if include.as_ref().is_some_and(HashSet::is_empty) {
-                return Ok(Vec::new()); // nothing on this side of the split
-            }
-            return Ok(vec![self.scan_delta_table(table, state, projection, &narrowed, limit, include.as_ref(), exclude, row_selections).await?]);
-        };
-
-        // The file-listing step is timed separately: materializing every URI is
-        // the one step whose cost scales with the table, not with the query.
-        let scan_started = std::time::Instant::now();
-        let mut bloom_pruned_any = false;
-        let uris_started = std::time::Instant::now();
-        let all_uris = table.get_file_uris().map_err(|e| DataFusionError::External(Box::new(e)))?.collect::<Vec<_>>();
-        metrics::counter!(scan_metric_names::TANTIVY_URIS_US).increment(uris_started.elapsed().as_micros() as u64);
-        metrics::counter!(scan_metric_names::TANTIVY_LIVE_FILES).increment(all_uris.len() as u64);
-        let live = all_uris
-            .into_iter()
-            .filter(|uri| uri.ends_with(".parquet") && uri_date_in_window(uri, lo, hi))
-            .filter(|uri| {
-                let rejected = is_rejected(uri);
-                bloom_pruned_any |= rejected;
-                !rejected
-            })
-            .filter(in_leg);
-        let (mut indexed, raw): (HashSet<String>, HashSet<String>) = live.partition(|uri| covered.contains(uri));
-        // One counter per failing conjunct; they are not exclusive, a scan can be
-        // defeated by several at once.
-        metrics::counter!(scan_metric_names::TANTIVY_SCAN_CALLS).increment(1);
-        metrics::counter!(scan_metric_names::TANTIVY_RAW_FILES).increment(raw.len() as u64);
-        [
-            (!raw.is_empty(), scan_metric_names::TANTIVY_SPLIT_RAW),
-            (bloom_pruned_any, scan_metric_names::TANTIVY_SPLIT_BLOOM),
-            (date_restrict.is_some() || file_restrict.is_some(), scan_metric_names::TANTIVY_SPLIT_DATE),
-        ]
-        .into_iter()
-        .filter(|(defeated, _)| *defeated)
-        .for_each(|(_, name)| metrics::counter!(name).increment(1));
-        // Complete coverage keeps the single-provider fast path; the split is only
-        // needed when the snapshot has raw debt. Never under a date or file split: the
-        // fast path reads every live file, so both sides would read everything.
-        if raw.is_empty() && !indexed.is_empty() && !bloom_pruned_any && date_restrict.is_none() && file_restrict.is_none() {
-            let narrowed = narrow(filters);
-            metrics::counter!(scan_metric_names::TANTIVY_FASTPATH).increment(1);
-            let plan = self.scan_delta_table(table, state, projection, &narrowed, limit, None, zero_hit_files, row_selections).await?;
-            metrics::counter!(scan_metric_names::TANTIVY_SCAN_US).increment(scan_started.elapsed().as_micros() as u64);
-            return Ok(vec![plan]);
+        let split = date_restrict.is_some() || file_restrict.is_some();
+        let excludes = [bloom_rejected, zero_hit_files].into_iter().flatten().any(|files| !files.is_empty());
+        let narrow = || filters.iter().cloned().chain(id_filter.cloned()).collect::<Vec<_>>();
+        if covered_files.is_none() && !split && !excludes {
+            return Ok(vec![self.scan_delta_table(table, state, projection, &narrow(), limit, None, row_selections).await?]);
         }
+
+        // Restrict both legs in a single pass. Only the actual partition value
+        // can prove a file belongs to another project on a shared table.
+        let started = std::time::Instant::now();
+        let (lo, hi) = query_time_range.unwrap_or((i64::MIN, i64::MAX));
+        let project = self.extract_project_id_from_filters(filters);
+        let store = table.log_store();
+        let mut bloom_pruned = false;
+        let mut live = 0;
+        let (mut indexed, raw): (HashSet<String>, HashSet<String>) = table
+            .snapshot()?
+            .log_data()
+            .into_iter()
+            .inspect(|_| live += 1)
+            .filter(|file| project.as_deref().is_none_or(|p| file.partition_values_map().get("project_id").and_then(Option::as_deref).is_none_or(|v| v == p)))
+            .map(|file| store.to_uri(&file.object_store_path()))
+            .filter(|uri| uri.ends_with(".parquet") && uri_date_in_window(uri, lo, hi))
+            .filter(|uri| date_restrict.is_none_or(|dates| crate::storage::date_partition_of(uri).is_some_and(|d| dates.contains(&d.to_string()))))
+            .filter(|uri| {
+                let rel = crate::tantivy::search::parquet_rel_of_uri(uri);
+                let rejected = bloom_rejected.is_some_and(|r| rel.is_some_and(|path| r.contains(path)));
+                bloom_pruned |= rejected;
+                !rejected && file_restrict.is_none_or(|files| rel.is_some_and(|path| files.contains(path)))
+            })
+            .partition(|uri| covered_files.is_none_or(|covered| covered.contains(uri)));
+        let full = raw.is_empty() && !split && !bloom_pruned && !indexed.is_empty();
+        if covered_files.is_some() {
+            metrics::counter!(scan_metric_names::TANTIVY_URIS_US).increment(started.elapsed().as_micros() as u64);
+            metrics::counter!(scan_metric_names::TANTIVY_LIVE_FILES).increment(live);
+            metrics::counter!(scan_metric_names::TANTIVY_SCAN_CALLS).increment(1);
+            metrics::counter!(scan_metric_names::TANTIVY_RAW_FILES).increment(raw.len() as u64);
+            [
+                (!raw.is_empty(), scan_metric_names::TANTIVY_SPLIT_RAW),
+                (bloom_pruned, scan_metric_names::TANTIVY_SPLIT_BLOOM),
+                (split, scan_metric_names::TANTIVY_SPLIT_DATE),
+                (full, scan_metric_names::TANTIVY_FASTPATH),
+            ]
+            .into_iter()
+            .filter(|(applies, _)| *applies)
+            .for_each(|(_, name)| metrics::counter!(name).increment(1));
+        }
+        let mut plans = Vec::with_capacity(2);
+        let omit_selection = full && zero_hit_files.is_none_or(HashSet::is_empty);
         if let Some(zero) = zero_hit_files {
             indexed.retain(|uri| !zero.contains(uri));
         }
-
-        let mut plans = Vec::with_capacity(2);
-        if !indexed.is_empty() {
-            let narrowed = narrow(filters);
-            plans.push(self.scan_delta_table(table, state, projection, &narrowed, limit, Some(&indexed), None, row_selections).await?);
+        // An empty split leg must not fall through to an unrestricted scan.
+        // Without a split, select zero files to keep the provider's schema.
+        if !indexed.is_empty() || (raw.is_empty() && !split) {
+            plans.push(self.scan_delta_table(table, state, projection, &narrow(), limit, (!omit_selection).then_some(&indexed), row_selections).await?);
         }
         if !raw.is_empty() {
-            plans.push(self.scan_delta_table(table, state, projection, filters, limit, Some(&raw), None, None).await?);
+            plans.push(self.scan_delta_table(table, state, projection, filters, limit, Some(&raw), None).await?);
         }
-        // Under a date or file split an empty side is a real empty side; the
-        // unrestricted fallback below would read the OTHER side's files.
-        if plans.is_empty() && (date_restrict.is_some() || file_restrict.is_some()) {
-            metrics::counter!(scan_metric_names::TANTIVY_SCAN_US).increment(scan_started.elapsed().as_micros() as u64);
-            return Ok(Vec::new());
+        if covered_files.is_some() {
+            metrics::counter!(scan_metric_names::TANTIVY_SCAN_US).increment(started.elapsed().as_micros() as u64);
         }
-        if plans.is_empty() {
-            // Every in-window file bloom-rejected: an EMPTY include selection
-            // yields a schema-correct zero-file scan, where falling through to the
-            // unrestricted path would undo the pruning. Without bloom pruning,
-            // `None` — the provider path is the conservative fallback.
-            let none: HashSet<String> = HashSet::new();
-            plans.push(self.scan_delta_table(table, state, projection, filters, limit, bloom_pruned_any.then_some(&none), None, None).await?);
-        }
-        metrics::counter!(scan_metric_names::TANTIVY_SCAN_US).increment(scan_started.elapsed().as_micros() as u64);
         Ok(plans)
     }
 
