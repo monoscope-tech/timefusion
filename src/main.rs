@@ -676,7 +676,6 @@ async fn async_main(cfg: &'static AppConfig) -> anyhow::Result<()> {
     db.setup_session_tables(&mut session_context)?;
     // Non-blocking: snapshot load + footer warm-up off the first query's path.
     db.preload_tables();
-    db.spawn_tantivy_backfill();
     db.spawn_tantivy_prefetch();
 
     // Hand the pre-bound listener back from the early-bind 57P03 responder: it
@@ -717,7 +716,7 @@ async fn async_main(cfg: &'static AppConfig) -> anyhow::Result<()> {
 
     // PGWire is serving and WAL replay has returned; only now may recovery
     // relief files be indexed.
-    db.spawn_deferred_tantivy_reindex(Arc::clone(&buffered_layer));
+    db.spawn_tantivy_backfill();
 
     // Catch SIGTERM (orchestrated restart) as well as SIGINT; without it the
     // grace period expires into a SIGKILL and in-flight writes are dropped.

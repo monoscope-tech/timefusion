@@ -26,14 +26,14 @@ use datafusion::{
         SendableRecordBatchStream, SessionStateBuilder, TaskContext,
         context::{QueryPlanner, SessionState},
     },
-    logical_expr::{Analyze, BinaryExpr, Explain, Expr, Join, LogicalPlan, Operator, WriteOp, binary_expr, utils::split_conjunction},
+    logical_expr::{Analyze, BinaryExpr, Explain, Expr, Join, LogicalPlan, LogicalPlanBuilder, Operator, WriteOp, binary_expr, utils::split_conjunction},
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
         execution_plan::{Boundedness, EmissionType},
         stream::RecordBatchStreamAdapter,
     },
     physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner},
-    prelude::lit,
+    prelude::{col, lit},
 };
 use futures::{StreamExt, TryStreamExt};
 use itertools::Itertools;
@@ -886,6 +886,55 @@ fn delta_leg_predicate(buffered_layer: Option<&Arc<BufferedWriteLayer>>, table_n
 /// it and may still carry that qualifier.
 const MOR_SOURCE: &str = "source";
 
+fn version_rows(
+    database: &Arc<Database>, table_name: &str, project_id: &str, table_schema: SchemaRef, predicate: Option<&Expr>, source: Option<&UpdateSource>,
+    kind: JoinType,
+) -> Result<(LogicalPlanBuilder, HashSet<String>)> {
+    use datafusion::datasource::{MemTable, provider_as_source};
+    // The routing provider IS the logical table: it unions MemBuffer, the hot
+    // tier and Delta and runs DedupExec, so the rows read are current versions.
+    let provider = Arc::new(crate::database::ProjectRoutingTable::new(project_id.to_string(), database.clone(), table_schema, None, table_name.to_string()));
+    // `project_id` is stripped from the DML predicate by `extract_dml_info`, so
+    // it must be put back as a row filter: routing alone is not tenant
+    // isolation, since every default project shares ONE unified Delta table.
+    let tenant = Expr::Column(Column::from_name("project_id")).eq(lit(project_id));
+    let source_cols: HashSet<String> = source.map(|s| s.schema.fields().iter().map(|f| f.name().clone()).collect()).unwrap_or_default();
+    // The predicate splits at the join: conjuncts referencing a source column
+    // can only be evaluated on the joined row, target-only conjuncts belong on
+    // the scan where they prune. Source-side conjuncts must be DEFERRED, never
+    // dropped — dropping them un-guards the UPDATE.
+    let (pre_join, post_join): (Vec<Expr>, Vec<Expr>) = predicate
+        .map(|p| split_conjunction(p).into_iter().cloned().partition(|c| !c.column_refs().iter().any(|col| source_cols.contains(&col.name))))
+        .unwrap_or_default();
+    let filter = pre_join.into_iter().fold(tenant, Expr::and);
+    let builder = LogicalPlanBuilder::scan(table_name, provider_as_source(provider), None)?.filter(filter)?;
+    let Some(src) = source else { return Ok((builder, source_cols)) };
+    let builder = if kind == JoinType::Inner {
+        // The equi-join matches only AFTER the whole window is decoded, so push
+        // the source key values down as IN-lists to engage the parquet bloom
+        // filters. Sound because join-key target columns are never mutable.
+        src.join_keys.iter().try_fold(builder, |builder, (t, s)| {
+            let arr = src.batch.column(src.schema.index_of(s)?);
+            let vals = (0..arr.len())
+                .map(|i| ScalarValue::try_from_array(arr, i))
+                .process_results(|vals| vals.sorted_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)).dedup().map(lit).collect())?;
+            builder.filter(Expr::Column(Column::from_name(t)).in_list(vals, false))
+        })?
+    } else {
+        builder
+    };
+    let mem = MemTable::try_new(src.schema.clone(), vec![vec![src.batch.clone()]])?;
+    let src_plan = LogicalPlanBuilder::scan(MOR_SOURCE, provider_as_source(Arc::new(mem)), None)?.build()?;
+    let on = src.join_keys.iter().map(|(t, s)| col(Column::new(Some(table_name), t)).eq(col(Column::new(Some(MOR_SOURCE), s))));
+
+    let guard = post_join.into_iter().reduce(Expr::and).map(|g| requalify_for_merge(g, &source_cols, MOR_SOURCE, table_name)).transpose()?;
+    let joined = match (kind, guard) {
+        (JoinType::Inner, Some(g)) => builder.join_on(src_plan, kind, on)?.filter(g)?,
+        (_, guard) => builder.join_on(src_plan, kind, on.chain(guard))?,
+    };
+    Ok((joined, source_cols))
+}
+
 /// Merge-on-read DML. On a `version_append` table an UPDATE/DELETE rewrites
 /// NOTHING: it reads its target rows through the routed (already
 /// version-collapsed) read path, evaluates the `SET` exprs, and appends the
@@ -900,14 +949,9 @@ const MOR_SOURCE: &str = "source";
 /// complete row version and a retry re-appends them idempotently.
 #[allow(clippy::too_many_arguments)]
 async fn perform_version_append(
-    database: &Arc<Database>, layer: Option<&Arc<BufferedWriteLayer>>, table_name: &str, project_id: &str, predicate: Option<Expr>,
+    database: &Arc<Database>, layer: Option<&Arc<BufferedWriteLayer>>, table_name: &str, project_id: &str, predicate: Option<&Expr>,
     assignments: &[(String, Expr)], source: Option<&UpdateSource>, tombstone: bool, session: &Arc<dyn Session>,
 ) -> Result<u64> {
-    use datafusion::{
-        datasource::{MemTable, provider_as_source},
-        logical_expr::{LogicalPlanBuilder, col},
-    };
-
     let schema =
         crate::schema::get_schema(table_name).ok_or_else(|| DataFusionError::Execution(format!("merge-on-read: no registered schema for {table_name}")))?;
     if tombstone && schema.tombstone_column.is_none() {
@@ -933,50 +977,8 @@ async fn perform_version_append(
     let candidate = irrelevant && layer.is_some() && database.config().maintenance.timefusion_rollup_version_only_witness;
     let columns = assigned.iter().sorted().join(",");
 
-    // The routing provider IS the logical table: it unions MemBuffer, the hot
-    // tier and Delta and runs DedupExec, so the rows read are current versions.
-    let provider =
-        Arc::new(crate::database::ProjectRoutingTable::new(project_id.to_string(), database.clone(), table_schema.clone(), None, table_name.to_string()));
-    // `project_id` is stripped from the DML predicate by `extract_dml_info`, so
-    // it must be put back as a row filter: routing alone is not tenant
-    // isolation, since every default project shares ONE unified Delta table.
-    let tenant = Expr::Column(Column::from_name("project_id")).eq(lit(project_id));
-    let source_cols: HashSet<String> = source.map(|s| s.schema.fields().iter().map(|f| f.name().clone()).collect()).unwrap_or_default();
-    // The predicate splits at the join: conjuncts referencing a source column
-    // can only be evaluated on the joined row, target-only conjuncts belong on
-    // the scan where they prune. Source-side conjuncts must be DEFERRED, never
-    // dropped — dropping them un-guards the UPDATE.
-    let (pre_join, post_join): (Vec<Expr>, Vec<Expr>) = predicate
-        .as_ref()
-        .map(|p| split_conjunction(p).into_iter().cloned().partition(|c| !c.column_refs().iter().any(|col| source_cols.contains(&col.name))))
-        .unwrap_or_default();
-    let filter = pre_join.into_iter().fold(tenant, Expr::and);
-    let builder = LogicalPlanBuilder::scan(table_name, provider_as_source(provider), None)?.filter(filter)?;
-    let stored = |name: &str| col(Column::new(Some(table_name.to_string()), name));
-
-    let builder = match source {
-        None => builder,
-        Some(src) => {
-            // The equi-join matches only AFTER the whole window is decoded, so push
-            // the source key values down as IN-lists to engage the parquet bloom
-            // filters. Sound because join-key target columns are never mutable.
-            let builder = src.join_keys.iter().try_fold(builder, |builder, (t, s)| {
-                let arr = src.batch.column(src.schema.index_of(s)?);
-                let vals = (0..arr.len())
-                    .map(|i| ScalarValue::try_from_array(arr, i))
-                    .process_results(|vals| vals.sorted_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)).dedup().map(lit).collect())?;
-                builder.filter(Expr::Column(Column::from_name(t)).in_list(vals, false))
-            })?;
-            let mem = MemTable::try_new(src.schema.clone(), vec![vec![src.batch.clone()]])?;
-            let src_plan = LogicalPlanBuilder::scan(MOR_SOURCE, provider_as_source(Arc::new(mem)), None)?.build()?;
-            let on: Vec<Expr> = src.join_keys.iter().map(|(t, s)| stored(t).eq(Expr::Column(Column::new(Some(MOR_SOURCE.to_string()), s)))).collect();
-            let joined = builder.join_on(src_plan, JoinType::Inner, on)?;
-            match post_join.into_iter().reduce(Expr::and) {
-                Some(guard) => joined.filter(requalify_for_merge(guard, &source_cols, MOR_SOURCE, table_name)?)?,
-                None => joined,
-            }
-        }
-    };
+    let (builder, source_cols) = version_rows(database, table_name, project_id, table_schema.clone(), predicate, source, JoinType::Inner)?;
+    let stored = |name: &str| col(Column::new(Some(table_name), name));
 
     // Full-row versions: every column carried forward with the assignments (and
     // tombstone marker) substituted in. The version stamp is deliberately NOT
@@ -1141,6 +1143,30 @@ fn is_version_append(table_name: &str) -> bool {
     crate::schema::get_schema(table_name).is_some_and(|s| s.version_append)
 }
 
+// The guard runs twice. Only repeat simple, deterministic comparisons on a bounded target window.
+fn guarded_enrichment(schema: &crate::schema::TableSchema, assignments: &[(String, Expr)], predicate: Option<&Expr>, src: &UpdateSource) -> Result<bool> {
+    let Some(p) = predicate else { return Ok(false) };
+    if src.join_keys.len() != 1
+        || assignments.is_empty()
+        || !assignments.iter().all(|(c, expr)| schema.field(c).is_some_and(|f| f.enrich_only) && !expr.is_volatile())
+        || src.batch.get_array_memory_size() > 8 * 1024 * 1024
+        || !matches!(histogram_dml_scope(predicate, assignments, Some(&src.schema)),
+            crate::database::HistogramDmlScope::Timestamps(span) if span.end().saturating_sub(*span.start()) < 3_600_000_000)
+    {
+        return Ok(false);
+    }
+    let mut has_null_guard = false;
+    let unsafe_guard = p.exists(|e| {
+        has_null_guard |= matches!(e, Expr::IsNull(_));
+        Ok(match e {
+            Expr::Column(_) | Expr::Literal(..) | Expr::IsNull(_) | Expr::IsNotNull(_) => false,
+            Expr::BinaryExpr(b) => !matches!(b.op, Operator::And | Operator::Or | Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq),
+            _ => true,
+        })
+    })?;
+    Ok(has_null_guard && !unsafe_guard)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn perform_update_with_buffer(
     database: &Arc<Database>, buffered_layer: Option<&Arc<BufferedWriteLayer>>, table_name: &str, project_id: &str, predicate: Option<Expr>,
@@ -1151,19 +1177,39 @@ async fn perform_update_with_buffer(
     // `stamp_version` issues one stamp per batch, so two versions of a key in
     // one append tie on the tiebreak and keep-greatest breaks the tie
     // arbitrarily, silently losing the last write.
-    if is_version_append(table_name) {
+    if let Some(schema) = crate::schema::get_schema(table_name).filter(|s| s.version_append) {
         let append_span = tracing::trace_span!(parent: span, "mor.update");
-        // Keys are disjoint within a round, so chunking a round is semantics-
-        // preserving and keeps key pushdown enabled.
-        let chunks: Vec<Option<UpdateSource>> = match source {
-            Some(src) => split_source_rounds(src)?.into_iter().flat_map(|round| bounded_mor_source_chunks(round).into_iter().map(Some)).collect(),
-            None => vec![None],
+        let append = async |chunk: Option<&UpdateSource>| {
+            perform_version_append(database, buffered_layer, table_name, project_id, predicate.as_ref(), &assignments, chunk, false, &session)
+                .instrument(append_span.clone())
+                .await
+        };
+        let Some(source) = source else {
+            return append(None).await;
         };
         let mut total = 0u64;
-        for chunk in chunks {
-            total += perform_version_append(database, buffered_layer, table_name, project_id, predicate.clone(), &assignments, chunk.as_ref(), false, &session)
-                .instrument(append_span.clone())
-                .await?;
+        for mut round in split_source_rounds(source)? {
+            // Check one source batch against only the guard columns of the current winners.
+            // Recheck the guard on full rows before writing, after all previous rounds.
+            let rows = round.batch.num_rows();
+            if rows >= MOR_KEY_PUSHDOWN_ROWS && rows <= session.config().batch_size() && guarded_enrichment(schema, &assignments, predicate.as_ref(), &round)? {
+                let (guard, _) = version_rows(database, table_name, project_id, schema.schema_ref(), predicate.as_ref(), Some(&round), JoinType::RightSemi)?;
+                let plan = session.create_physical_plan(&guard.build()?).await?;
+                let batches = datafusion::physical_plan::collect(plan, session.task_ctx()).await?;
+                let eligible = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+                let stats = crate::observability::dml_stats();
+                stats.mor_enrichment_keys_checked.fetch_add(rows as u64, Ordering::Relaxed);
+                stats.mor_enrichment_keys_skipped.fetch_add((rows - eligible) as u64, Ordering::Relaxed);
+                if eligible == 0 {
+                    continue;
+                }
+                if eligible < rows {
+                    round = round.with_batch(concat_batches(&round.schema, &batches)?);
+                }
+            }
+            for chunk in bounded_mor_source_chunks(round) {
+                total += append(Some(&chunk)).await?;
+            }
         }
         return Ok(total);
     }
@@ -1233,7 +1279,9 @@ async fn perform_delete_with_buffer(
     // Delta delete + deletion vector.
     if is_version_append(table_name) {
         let append_span = tracing::trace_span!(parent: span, "mor.delete");
-        return perform_version_append(database, buffered_layer, table_name, project_id, predicate, &[], None, true, &session).instrument(append_span).await;
+        return perform_version_append(database, buffered_layer, table_name, project_id, predicate.as_ref(), &[], None, true, &session)
+            .instrument(append_span)
+            .await;
     }
 
     let delete_span = tracing::trace_span!(parent: span, "delta.delete");

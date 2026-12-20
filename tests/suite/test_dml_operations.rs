@@ -343,6 +343,41 @@ mod tests {
         Ok(())
     }
 
+    #[test_case(260, 10, [3, 2]; "one chunk")]
+    #[test_case(1500, 10, [3, 2]; "three chunks")]
+    #[test_case(1500, 1440, [6, 6]; "wide window keeps key pruning")]
+    #[serial]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn guarded_enrichment_skips_wide_scans_for_unchanged_sources(count: usize, minutes: i64, scans: [u64; 2]) -> Result<()> {
+        use timefusion::observability::SCAN_LATENCY;
+        let (_db, ctx) = seeded(OTEL).await?;
+        let now = chrono::Utc::now();
+        let names = (0..count).map(|i| format!("'absent-{i}'")).collect::<Vec<_>>().join(",");
+        let later = names.replace("absent", "later");
+        let sql = format!(
+            "UPDATE {OTEL} o SET attributes___session___id=COALESCE(o.attributes___session___id, u.sid)
+             FROM (SELECT unnest(ARRAY[{names},'Bob','Alice','Charlie',{names},'Bob','Alice']::text[]) AS span_name,
+                         unnest(ARRAY[{names},'session-B','session-A',NULL,{later},'stale-B','stale-A']::text[]) AS sid) u
+             WHERE o.project_id='test_project' AND o.name=u.span_name
+               AND o.timestamp >= '{}' AND o.timestamp < '{}'
+               AND o.attributes___session___id IS NULL AND u.sid IS NOT NULL",
+            (now - chrono::Duration::minutes(minutes)).to_rfc3339(),
+            (now + chrono::Duration::minutes(1)).to_rfc3339()
+        );
+        for (changes, scans) in [2, 0].into_iter().zip(scans) {
+            let before = SCAN_LATENCY.total();
+            assert_eq!(exec_dml(&ctx, &sql).await?, changes);
+            assert_eq!(SCAN_LATENCY.total() - before, scans);
+        }
+        let query = format!(
+            "SELECT attributes___session___id AS sid FROM {OTEL} WHERE project_id='test_project' AND attributes___session___id IS NOT NULL ORDER BY name"
+        );
+        let batches = ctx.sql(&query).await?.collect().await?;
+        let got: Vec<_> = batches.iter().flat_map(|b| (0..b.num_rows()).map(move |i| col_str(b, "sid", i))).collect();
+        assert_eq!(got, ["session-A", "session-B"]);
+        Ok(())
+    }
+
     #[serial]
     #[tokio::test(flavor = "multi_thread")]
     async fn dml_planning_does_not_snapshot_the_target() -> Result<()> {

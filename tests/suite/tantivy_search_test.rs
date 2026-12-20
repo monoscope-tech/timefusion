@@ -1018,6 +1018,12 @@ async fn bundle_ranges_survive_a_restart_in_the_disk_cache() {
         assert!(std::time::Instant::now() < deadline, "a restarted reader must be served from the disk cache");
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
+    let entry = env.manifest().await.entries.into_values().next().unwrap();
+    store.delete(&object_store::path::Path::from(entry.index.unwrap())).await.unwrap();
+    let (offline, _dir) = reader();
+    let r = offline.search_detailed(env.table, env.project, &level_error_node(), 100, None, false).await.unwrap().unwrap();
+    assert_eq!(r.hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), ["a"]);
+    assert_eq!(offline.stats.range_reads.load(Relaxed), 0);
 }
 
 /// Old `tar.zst` indexes are repacked as bundles in place, so searches stop skipping them

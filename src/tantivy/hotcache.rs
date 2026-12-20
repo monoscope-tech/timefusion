@@ -125,42 +125,51 @@ pub fn head_len(blob: &[u8]) -> anyhow::Result<u64> {
     Ok((blob.len() - cursor.len()) as u64 + table.hot.iter().map(|h| h.2).sum::<u64>())
 }
 
+type CachedBlock = Arc<Mutex<Option<Vec<u8>>>>;
+
 /// Decompressed blocks shared by every open bundle, keyed `(bundle, file, block)`.
-pub type BlockCache = Arc<Mutex<lru::LruCache<(u64, u32, u32), Arc<[u8]>>>>;
+pub type BlockCache = Arc<Mutex<lru::LruCache<(u64, u32, u32), CachedBlock>>>;
 
 pub fn block_cache(bytes: usize) -> BlockCache {
     Arc::new(Mutex::new(lru::LruCache::new(std::num::NonZeroUsize::new(bytes / BUNDLE_BLOCK).unwrap_or(std::num::NonZeroUsize::MIN))))
 }
 
-/// Prefetch what `query` reads through its terms, in two parallel rounds: each queried
-/// field's term dictionary, then every term's postings. Sequentially, a cold bundle pays
-/// one round trip per read; this way it pays two, and the search then runs from the cache.
-pub fn warm(searcher: &tantivy::Searcher, query: &dyn tantivy::query::Query) -> io::Result<()> {
+thread_local! { static PREFETCH: std::cell::Cell<bool> = const {std::cell::Cell::new(false)}; }
+/// Cold postings wait on storage. Reuse a bounded pool across terms, indexes
+/// and queries, outside the blocking threads already driving each search.
+pub fn warm(searcher: &tantivy::Searcher, query: &dyn tantivy::query::Query, fanout: usize) -> io::Result<()> {
+    use futures::{
+        executor::{ThreadPool, block_on},
+        stream::{self, TryStreamExt},
+        task::SpawnExt,
+    };
     use tantivy::schema::IndexRecordOption;
-    let mut fields: HashMap<tantivy::schema::Field, Vec<(tantivy::Term, bool)>> = HashMap::new();
-    query.query_terms(&mut |term, positions| fields.entry(term.field()).or_default().push((term.clone(), positions)));
-    let fields = &fields;
-    std::thread::scope(|s| {
-        let readers = searcher
-            .segment_readers()
-            .iter()
-            .flat_map(|segment| fields.iter().map(move |(&field, terms)| (s.spawn(move || segment.inverted_index(field).map_err(io::Error::other)), terms)))
-            .collect_vec();
-        let postings = readers
-            .into_iter()
-            .map(|(reader, terms)| Ok((reader.join().map_err(|_| io::Error::other("warm thread panicked"))??, terms)))
-            .collect::<io::Result<Vec<_>>>()?
-            .into_iter()
-            .flat_map(|(reader, terms)| {
-                terms.iter().map(move |(term, positions)| {
-                    let reader = reader.clone();
-                    let option = if *positions { IndexRecordOption::WithFreqsAndPositions } else { IndexRecordOption::Basic };
-                    s.spawn(move || reader.read_postings(term, option).map(drop))
-                })
-            })
-            .collect_vec();
-        postings.into_iter().try_for_each(|h| h.join().map_err(|_| io::Error::other("warm thread panicked"))?)
-    })
+    const LIMIT: usize = 128;
+    static POOL: std::sync::LazyLock<io::Result<ThreadPool>> =
+        std::sync::LazyLock::new(|| ThreadPool::builder().pool_size(LIMIT).name_prefix("tf-prefetch-").after_start(|_| PREFETCH.set(true)).create());
+    let Ok(pool) = &*POOL else { return Ok(()) };
+    let mut terms = HashMap::<_, bool>::new();
+    query.query_terms(&mut |term, positions| {
+        if terms.len() < LIMIT {
+            *terms.entry(term.clone()).or_default() |= positions;
+        }
+    });
+    // Give each index a share of the pool so one large query cannot queue all its terms ahead of the others.
+    let per_index = (LIMIT / fanout.max(1)).max(4);
+    let work = searcher.segment_readers().iter().cartesian_product(&terms).take(LIMIT);
+    block_on(stream::iter(work.map(Ok)).try_for_each_concurrent(per_index, |(segment, (term, &positions))| async move {
+        let reader = segment.inverted_index(term.field()).map_err(io::Error::other)?;
+        let term = term.clone();
+        let option = if positions { IndexRecordOption::WithFreqsAndPositions } else { IndexRecordOption::Basic };
+        pool.spawn_with_handle(async move {
+            match reader.read_postings(&term, option) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+                r => r.map(drop),
+            }
+        })
+        .map_err(io::Error::other)?
+        .await
+    }))
 }
 
 /// The merged byte ranges that opening `dir` and creating a searcher read.
@@ -367,32 +376,51 @@ impl BundleDirectory {
         if range.is_empty() {
             return Ok(vec![]);
         }
+        if range.end > file.len {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "bundle read beyond file"));
+        }
         if let Some((hot, at)) = file.hot.iter().find(|(hot, _)| hot.start <= range.start && range.end <= hot.end) {
             let start = at + range.start - hot.start;
             return Ok(self.head[start..start + range.len()].to_vec());
         }
         let (first, last) = (range.start / BUNDLE_BLOCK, (range.end - 1) / BUNDLE_BLOCK);
-        let key = |block: usize| self.cache.as_ref().map(|(bundle, _)| (*bundle, file.index, block as u32));
-        let mut blocks: Vec<Option<Arc<[u8]>>> = (first..=last).map(|block| Some(self.cache.as_ref()?.1.lock().get(&key(block)?)?.clone())).collect();
-        // Each run of missing blocks is contiguous in the bundle: one read.
+        // Take block locks in file order. A miss can wait on storage without
+        // holding the LRU lock, and other readers reuse the completed run.
+        let cells = if let Some((bundle, cache)) = &self.cache {
+            let mut cache = cache.lock();
+            (first..=last).map(|block| cache.get_or_insert((*bundle, file.index, block as u32), CachedBlock::default).clone()).collect_vec()
+        } else {
+            (first..=last).map(|_| CachedBlock::default()).collect_vec()
+        };
+        // Don't park every prefetch worker on a single cold positions block.
+        // The actual search always waits for the read or retries on failure.
+        let mut blocks = if PREFETCH.get() && path.extension().is_some_and(|ext| ext == "pos") {
+            cells.iter().map(|b| b.try_lock()).collect::<Option<Vec<_>>>().ok_or(io::ErrorKind::WouldBlock)?
+        } else {
+            cells.iter().map(|b| b.lock()).collect_vec()
+        };
         let missing = (first..=last).filter(|b| blocks[b - first].is_none()).collect_vec();
         for run in missing.chunk_by(|a, b| a + 1 == *b) {
             let (lo, hi) = (run[0], run[run.len() - 1]);
-            let span = self.source.read_file(file.blocks[lo]..file.blocks[hi + 1], path)?;
+            let range = file.blocks[lo]..file.blocks[hi + 1];
+            let span = self.source.read_file(range.clone(), path)?;
+            if span.len() as u64 != range.end - range.start {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short bundle read"));
+            }
             for block in lo..=hi {
                 let compressed = &span[(file.blocks[block] - file.blocks[lo]) as usize..(file.blocks[block + 1] - file.blocks[lo]) as usize];
-                let bytes: Arc<[u8]> = zstd::bulk::decompress(compressed, BUNDLE_BLOCK)?.into();
-                if let (Some((_, cache)), Some(key)) = (&self.cache, key(block)) {
-                    cache.lock().put(key, bytes.clone());
+                let bytes = zstd::bulk::decompress(compressed, BUNDLE_BLOCK)?;
+                if bytes.len() != (file.len - block * BUNDLE_BLOCK).min(BUNDLE_BLOCK) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid bundle block length"));
                 }
-                blocks[block - first] = Some(bytes);
+                *blocks[block - first] = Some(bytes);
             }
         }
         // Slice copies: tantivy opens a fast-field column by reading it whole, so on a day-sized
         // index this runs over hundreds of MB per query, where a per-byte copy cost seconds.
         let mut out = Vec::with_capacity(range.len());
         let mut skip = range.start - first * BUNDLE_BLOCK;
-        for block in blocks.iter().flatten() {
+        for block in blocks.iter().filter_map(|b| b.as_deref()) {
             let block = &block[skip.min(block.len())..];
             skip = 0;
             out.extend_from_slice(&block[..block.len().min(range.len() - out.len())]);
@@ -506,18 +534,55 @@ mod tests {
         udf::{PredNode, TextMatchPred},
     };
 
+    fn test_bundle(data: &[u8]) -> Bytes {
+        let dir = tempfile::tempdir().unwrap();
+        let mut schema = tantivy::schema::Schema::builder();
+        schema.add_text_field("t", tantivy::schema::STRING);
+        tantivy::Index::create_in_dir(dir.path(), schema.build()).unwrap().writer::<tantivy::TantivyDocument>(15_000_000).unwrap().commit().unwrap();
+        std::fs::write(dir.path().join("x.fast"), data).unwrap();
+        pack_bundle(dir.path(), 1).unwrap()
+    }
+
+    #[test]
+    fn concurrent_bundle_misses_share_a_run_and_retry_after_io_failure() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        #[derive(Debug)]
+        struct Source(Bytes, AtomicUsize);
+        impl BundleSource for Source {
+            fn read(&self, range: Range<u64>) -> io::Result<Bytes> {
+                if self.1.fetch_add(1, Relaxed) == 0 {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                self.0.read(range)
+            }
+        }
+        let data = vec![9; 2 * BUNDLE_BLOCK + 7];
+        let blob = test_bundle(&data);
+        let source = Arc::new(Source(blob.clone(), AtomicUsize::new(0)));
+        let directory = BundleDirectory::new(blob, source.clone())?.with_cache(7, block_cache(1 << 20));
+        let handle = directory.get_file_handle(Path::new("x.fast"))?;
+        assert_eq!(handle.read_bytes(1..data.len()).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let ready = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    ready.wait();
+                    assert_eq!(handle.read_bytes(1..data.len()).unwrap().as_slice(), &data[1..]);
+                });
+            }
+        });
+        assert_eq!(source.1.load(Relaxed), 2);
+        Ok(())
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
         /// Any byte range of a multi-block file reads back exactly, cold or from the block cache.
         #[test]
         fn a_bundle_range_reads_back_exactly(len in 1usize..(3 * BUNDLE_BLOCK + 17), a in 0usize..(3 * BUNDLE_BLOCK + 17), b in 0usize..(3 * BUNDLE_BLOCK + 17)) {
             let data: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
-            let dir = tempfile::tempdir().unwrap();
-            let mut schema = tantivy::schema::Schema::builder();
-            schema.add_text_field("t", tantivy::schema::STRING);
-            tantivy::Index::create_in_dir(dir.path(), schema.build()).unwrap().writer::<tantivy::TantivyDocument>(15_000_000).unwrap().commit().unwrap();
-            std::fs::write(dir.path().join("x.fast"), &data).unwrap();
-            let blob = pack_bundle(dir.path(), 1).unwrap();
+            let blob=test_bundle(&data);
             let directory = BundleDirectory::new(blob.clone(), Arc::new(blob)).unwrap().with_cache(7, block_cache(1 << 20));
             let handle = tantivy::Directory::get_file_handle(&directory, Path::new("x.fast")).unwrap();
             let (lo, hi) = (a.min(b) % len, (a.max(b) % len).max(a.min(b) % len));
@@ -662,7 +727,7 @@ mod tests {
             ));
             let q: Box<dyn tantivy::query::Query> =
                 Box::new(tantivy::query::BooleanQuery::new(vec![(tantivy::query::Occur::Must, q), (tantivy::query::Occur::Must, range.box_clone())]));
-            warm(&searcher, &*q)?;
+            warm(&searcher, &*q, 1)?;
             phase("warm");
             searcher.search(&*range, &tantivy::collector::Count)?;
             phase("window count");

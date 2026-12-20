@@ -123,6 +123,9 @@ impl Database {
     /// behaviour is unchanged.
     pub fn spawn_tantivy_backfill(&self) {
         let Some(svc) = self.tantivy_indexer().cloned() else { return };
+        if let Some(layer) = self.buffered_layer() {
+            layer.retain_deferred_tantivy_files(|file| svc.config.is_table_indexed(&file.table_name));
+        }
         let db = self.clone();
         let every = std::time::Duration::from_secs(self.config.tantivy.timefusion_tantivy_backfill_interval_secs.max(60));
         tokio::spawn(async move {
@@ -141,33 +144,40 @@ impl Database {
         });
     }
 
-    /// Rebuild only files deferred by WAL replay, after replay has completed. Queue entries are
-    /// removed only after a successful build, so a second restart resumes the remaining work.
-    pub fn spawn_deferred_tantivy_reindex(self: &Arc<Self>, layer: Arc<crate::write::BufferedWriteLayer>) {
-        let Some(svc) = self.tantivy_indexer().cloned() else { return };
-        if layer.deferred_tantivy_files().is_empty() {
-            return;
+    /// Replay files use the same bounded backfill as all other uncovered files.
+    /// Retire them only after a manifest commit or a confirmed Delta replacement.
+    async fn retire_deferred_indexes(&self, svc: &crate::tantivy::search::TantivyIndexService, name: &str) -> anyhow::Result<()> {
+        let Some(layer) = self.buffered_layer() else { return Ok(()) };
+        let pending = layer.deferred_tantivy_files().into_iter().filter(|f| f.table_name == name).collect_vec();
+        if pending.is_empty() {
+            return Ok(());
         }
-        let db = Arc::clone(self);
-        tokio::spawn(async move {
-            for file in layer.deferred_tantivy_files() {
-                let result = async {
-                    let table = match db.resolve_table("default", &file.table_name).await {
-                        Ok(table) => table,
-                        Err(_) => db.resolve_table(&file.project_id, &file.table_name).await?,
-                    };
-                    let store = table.read().await.log_store().object_store(None);
-                    let rel =
-                        crate::tantivy::search::parquet_rel_of_uri(&file.uri).ok_or_else(|| anyhow::anyhow!("invalid deferred parquet URI {}", file.uri))?;
-                    svc.build_index_for_file(&file.table_name, &file.project_id, rel, &file.uri, store).await
+        let schema = crate::schema::get_schema(name).ok_or_else(|| anyhow::anyhow!("no schema for {name}"))?;
+        let wanted: HashSet<_> = pending.iter().map(|f| f.uri.as_str()).collect();
+        let mut live = HashMap::new();
+        let mut done = std::collections::BTreeSet::new();
+        for (project, files) in pending.iter().into_group_map_by(|f| f.project_id.as_str()) {
+            let table = self.resolve_table(project, name).await?;
+            let root = table.read().await.table_url().to_string();
+            let uris = match live.entry(root) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    refresh_table_snapshot(&table, self.config.maintenance.timefusion_incremental_snapshot).await?;
+                    e.insert(table.read().await.get_file_uris()?.filter(|u| wanted.contains(u.as_str())).collect::<HashSet<_>>())
                 }
-                .await;
-                match result {
-                    Ok(()) => layer.complete_deferred_tantivy_file(&file),
-                    Err(e) => warn!("tantivy recovery reindex failed for {}/{} {}: {e:#}", file.project_id, file.table_name, file.uri),
-                }
-            }
-        });
+            };
+            let manifest = crate::tantivy::load_manifest(svc.object_store.as_ref(), name, project).await?;
+            let covered: HashSet<_> = manifest
+                .entries
+                .values()
+                .filter(|e| e.covers_current_elements(schema))
+                .flat_map(|e| &e.covered_files)
+                .filter(|u| wanted.contains(u.as_str()))
+                .collect();
+            done.extend(files.into_iter().filter(|f| !uris.contains(&f.uri) || covered.contains(&f.uri)));
+        }
+        layer.retain_deferred_tantivy_files(|file| !done.contains(file));
+        Ok(())
     }
 
     /// Startup cache warmer: pull recent index blobs into the local disk cache in the
@@ -589,6 +599,7 @@ impl Database {
                 Self::commit_manifest_batch(svc, table_name, &pid, &mut pending).await;
             }
         }
+        self.retire_deferred_indexes(svc, table_name).await?;
         info!(
             table_name,
             built,
