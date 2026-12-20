@@ -706,13 +706,13 @@ impl LoggingSimpleQueryHandler {
             LAST_FLUSH_MICROS.store(now, Ordering::Release);
         }
         let stats = layer.flush_all_now().await.map_err(|e| admin_err(format!("FLUSH: {e}")))?;
-        info!("pgwire FLUSH: {} bucket(s) flushed ({} rows), {} failed", stats.buckets_flushed, stats.total_rows, stats.buckets_failed);
-        if stats.buckets_failed > 0 {
+        if stats.buckets_failed > 0 || stats.buckets_deferred > 0 {
             return Err(admin_err(format!(
-                "FLUSH: {} bucket(s) failed to flush ({} flushed) — data stays buffered/WAL-durable",
-                stats.buckets_failed, stats.buckets_flushed
+                "FLUSH: {} failed, {} deferred ({} flushed) — data stays buffered/WAL-durable",
+                stats.buckets_failed, stats.buckets_deferred, stats.buckets_flushed
             )));
         }
+        info!("pgwire FLUSH: {} bucket(s) flushed ({} rows)", stats.buckets_flushed, stats.total_rows);
         // Reclaim the consumed WAL while this instance is still serving,
         // otherwise the replacement pays to scan it at boot.
         if !crate::support::is_frozen() {
