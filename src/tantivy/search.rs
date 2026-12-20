@@ -63,6 +63,7 @@ pub struct SearchStats {
     pub range_read_store_bytes: AtomicU64,
     /// Positions: what phrase queries over installs that left them remote cost.
     pub range_read_pos_bytes: AtomicU64,
+    pub phrase_pruned: AtomicU64,
     pub bundle_opens: AtomicU64,
     /// Per-index searches running at once, and the most ever; 1 means the fan-out serialized.
     pub parallel_searches: AtomicU64,
@@ -571,6 +572,7 @@ impl TantivySearchService {
             let prepare_started = Instant::now();
             let opened = self.open_index(table, project_id, file_uuid(&key), &blob_path, bundle).await?;
             let bundled = reads_by_range(&opened);
+            let local_postings = opened.is_right();
             // The rest is synchronous, CPU-bound tantivy work that yields nowhere. On a
             // blocking thread of its own, not `block_in_place`: that parks this whole fan-out
             // task, so `buffer_unordered` ran the searches one at a time (30d: 377 x ~17 ms).
@@ -587,9 +589,8 @@ impl TantivySearchService {
                     PredsQuery::MissingField => Ok((None, rows, entry_covered, ordinals_valid)),
                     PredsQuery::Query(q) => {
                         let searcher = reader.searcher();
-                        if bundled {
-                            super::hotcache::warm(&searcher, &*q, fanout).with_context(|| format!("warm index {uuid}"))?;
-                        }
+                        let excluded =
+                            bundled && !super::hotcache::warm(&searcher, &*q, fanout, local_postings).with_context(|| format!("warm index {uuid}"))?;
                         // Match and count only in-window docs: a sealed-day index spans the whole
                         // day, so its whole-index count overflows the cap for a few-hour fringe
                         // of a busy project. Sound for the zero-hit/row-selection sets because
@@ -597,6 +598,10 @@ impl TantivySearchService {
                         // merge-on-read versions share their row's timestamp.
                         let count = |q: &dyn Query| searcher.search(q, &tantivy::collector::Count).context("count");
                         let (q, rows, hits): (Box<dyn Query>, u64, usize) = match window {
+                            _ if excluded => {
+                                me.stats.phrase_pruned.fetch_add(1, Ordering::Relaxed);
+                                (q, rows, 0)
+                            }
                             None => {
                                 let hits = count(&*q)?;
                                 (q, rows, hits)
@@ -764,13 +769,15 @@ impl TantivySearchService {
             async move {
                 let opened = self.open_index(table, project_id, file_uuid(&key), &blob, bundle).await?;
                 let bundled = reads_by_range(&opened);
+                let local_postings = opened.is_right();
                 let me = Arc::clone(self);
                 tokio::task::spawn_blocking(move || -> Result<(Vec<i64>, Vec<String>)> {
                     let (index, reader) = me.opened(opened)?;
                     let Some(q) = query(&index, &elements)? else { return Ok((Vec::new(), Vec::new())) };
                     let searcher = reader.searcher();
-                    if bundled {
-                        super::hotcache::warm(&searcher, &*q, fanout)?;
+                    if bundled && !super::hotcache::warm(&searcher, &*q, fanout, local_postings)? {
+                        me.stats.phrase_pruned.fetch_add(1, Ordering::Relaxed);
+                        return Ok((Vec::new(), covered));
                     }
                     let q: Box<dyn Query> = match window {
                         None => q,
