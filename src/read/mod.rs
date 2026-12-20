@@ -109,8 +109,7 @@ impl TimeBound {
     /// Advance the run bound, counting violations into `violations`. Returns
     /// true when this row OPENS a new run (moved forward and was not the first
     /// row). A value moving AGAINST the declared direction means the scan's
-    /// advertised ordering is false (a lying parquet footer); dedup stays sound
-    /// because the bound column stays in the dedup key.
+    /// advertised ordering is false. Leave the bound unchanged in that case.
     fn step(&mut self, t: i64, violations: &AtomicU64) -> bool {
         if self.last.is_some_and(|l| self.ahead(l, t)) {
             violations.fetch_add(1, Ordering::Relaxed);
@@ -126,28 +125,39 @@ impl TimeBound {
 
 impl Bound {
     /// Advance over `batch`, yielding per row whether it opens a new run; `None` when an
-    /// i64 lead column is not i64-backed. A tuple run that moves BACKWARD fails with
-    /// [`OrderingViolation`]: its earlier run was already emitted and cannot be retracted.
-    fn run_starts(&mut self, batch: &RecordBatch) -> DFResult<Option<Vec<bool>>> {
+    /// i64 lead column is not i64-backed. A later version of an emitted winner
+    /// cannot be retracted, so keep-greatest requires monotonic input.
+    fn run_starts(&mut self, batch: &RecordBatch, keep_greatest: bool) -> DFResult<Option<Vec<bool>>> {
         match self {
-            Self::Time(time) => Ok(bound_slice(batch.column(time.idx)).map(|values| values.iter().map(|&v| time.advance(v)).collect())),
+            Self::Time(time) => {
+                let Some(values) = bound_slice(batch.column(time.idx)) else { return Ok(None) };
+                let mut starts = Vec::with_capacity(values.len());
+                for &v in values {
+                    starts.push(time.advance(v));
+                    if keep_greatest && time.last != Some(v) {
+                        return Err(DataFusionError::External(Box::new(OrderingViolation)));
+                    }
+                }
+                Ok(Some(starts))
+            }
             Self::Tuple(tuple) => {
                 let columns: Vec<ArrayRef> = tuple.cols.iter().map(|&i| batch.column(i).clone()).collect();
                 let rows = tuple.conv.convert_columns(&columns).map_err(arrow_err)?;
-                rows.iter()
-                    .map(|row| match tuple.last.as_ref().map(|last| row.cmp(&last.row())) {
-                        Some(std::cmp::Ordering::Equal) => Ok(false),
-                        Some(std::cmp::Ordering::Less) => {
-                            ORDERING_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
-                            Err(DataFusionError::External(Box::new(OrderingViolation)))
-                        }
-                        opened => {
-                            tuple.last = Some(row.owned());
-                            Ok(opened.is_some())
-                        }
-                    })
-                    .collect::<DFResult<_>>()
-                    .map(Some)
+                let mut previous = tuple.last.as_ref().map(|last| last.row());
+                let mut starts = Vec::with_capacity(batch.num_rows());
+                for row in rows.iter() {
+                    let ordering = previous.map(|last| row.cmp(&last));
+                    if ordering == Some(std::cmp::Ordering::Less) {
+                        ORDERING_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
+                        return Err(DataFusionError::External(Box::new(OrderingViolation)));
+                    }
+                    starts.push(ordering == Some(std::cmp::Ordering::Greater));
+                    previous = Some(row);
+                }
+                if !starts.is_empty() {
+                    tuple.last = previous.map(|row| row.owned());
+                }
+                Ok(Some(starts))
             }
         }
     }
@@ -706,6 +716,7 @@ impl ExecutionPlan for DedupExec {
                         (produced, false)
                     }
                 };
+                let done = done || produced.is_err();
                 produced.iter().flatten().for_each(|batch| {
                     batch.record_output(&baseline);
                 });
@@ -779,12 +790,13 @@ impl Winners {
             }
             WinnerUpdate::ReplaceLarge => {
                 let Self::Large(entries) = self else { unreachable!("large winner probe changed representation") };
-                entries.insert(key.into(), cand);
+                *entries.get_mut(key).expect("probed winner") = cand;
             }
             WinnerUpdate::Insert => match self {
                 Self::Small(entries) if entries.len() < SMALL_WINNER_LIMIT => entries.push((key.into(), cand)),
                 Self::Small(entries) => {
-                    let promoted: HashMap<_, _, ahash::RandomState> = entries.drain(..).chain([(key.into(), cand)]).collect();
+                    let mut promoted = HashMap::with_capacity_and_hasher(4 * SMALL_WINNER_LIMIT, ahash::RandomState::default());
+                    promoted.extend(entries.drain(..).chain([(key.into(), cand)]));
                     *self = Self::Large(promoted);
                 }
                 Self::Large(entries) => {
@@ -794,11 +806,11 @@ impl Winners {
         }
     }
 
-    fn drain(&mut self, mut f: impl FnMut(Box<[u8]>, Cand)) {
+    fn drain(&mut self, mut f: impl FnMut(Cand)) {
         match self {
-            Self::Small(entries) => entries.drain(..).for_each(|(key, cand)| f(key, cand)),
+            Self::Small(entries) => entries.drain(..).for_each(|(_, cand)| f(cand)),
             Self::Large(entries) => {
-                entries.drain().for_each(|(key, cand)| f(key, cand));
+                entries.drain().for_each(|(_, cand)| f(cand));
                 *self = Self::new();
             }
         }
@@ -834,7 +846,6 @@ impl Winners {
         }
     }
 
-    #[cfg(test)]
     fn len(&self) -> usize {
         match self {
             Self::Small(entries) => entries.len(),
@@ -923,26 +934,18 @@ impl Greatest {
         Ok(Self { idx, conv, best: Winners::new(), batches: Vec::new(), masks: Vec::new(), bytes: 0, reservation, compact_floor: 0 })
     }
 
-    /// Collapse the retained buffer to the rows that are CURRENT winners.
-    ///
-    /// **Sound only while the whole scan is one open run** — i.e. unbounded
-    /// keep-greatest, where `close_run` has not fired and every `masks` entry is
-    /// still false. Bounded mode must NOT call this: its masks carry closed-run
-    /// winners that have not been emitted yet, and this would discard them.
-    ///
-    /// This is what bounds unordered dedup by DISTINCT KEYS instead of by rows:
-    /// `emit_prefix` can only release the prefix ahead of the earliest live
-    /// candidate, so one long-lived winner in batch 0 otherwise pins everything
-    /// behind it.
+    /// Closed winners must be emitted first. An early winner can pin every
+    /// subsequent batch, so retain only the current winner for each open key.
     fn compact_to_winners(&mut self) -> DFResult<()> {
-        if self.batches.is_empty() {
+        let total: usize = self.batches.iter().map(RecordBatch::num_rows).sum();
+        if self.best.len() == total {
             return Ok(());
         }
         let mut keep: Vec<Vec<bool>> = self.batches.iter().map(|b| vec![false; b.num_rows()]).collect();
         self.best.cands_mut(|cand| keep[cand.batch as usize][cand.row as usize] = true);
 
         let old = std::mem::take(&mut self.batches);
-        let dropped: usize = old.iter().map(RecordBatch::num_rows).sum::<usize>() - keep.iter().flatten().filter(|k| **k).count();
+        let dropped = total - self.best.len();
         // Old (batch, row) → new (batch, row), for every row of every old batch.
         // Dropped rows are never looked up: only live winners are re-pointed.
         let mut moved: Vec<Vec<(u32, u32)>> = Vec::with_capacity(old.len());
@@ -993,16 +996,8 @@ impl Greatest {
         }
     }
 
-    /// Close the current bound-value run by marking its winning rows. `partial`
-    /// is the memory-ceiling fallback: park those keys in `seen` so the tail of
-    /// the same run cannot emit them again (the existing keep-first fallback).
-    fn close_run(&mut self, seen: &mut SeenSet, partial: bool) {
-        self.best.drain(|k, c| {
-            self.masks[c.batch as usize][c.row as usize] = true;
-            if partial {
-                seen.insert(k);
-            }
-        });
+    fn close_run(&mut self) {
+        self.best.drain(|c| self.masks[c.batch as usize][c.row as usize] = true);
     }
 
     /// Emit a closed prefix of retained batches exactly once. Any candidates
@@ -1033,8 +1028,7 @@ struct Dedup {
     key_idxs: Vec<usize>,
     conv: RowConverter,
     output_projection: Option<Vec<usize>>,
-    /// Keep-first: keys already emitted. Keep-greatest: keys emitted by a
-    /// partial (overflow) flush of the open run, cleared at the run boundary.
+    /// Keep-first only.
     seen: SeenSet,
     bound: Option<Bound>,
     greatest: Option<Greatest>,
@@ -1043,6 +1037,7 @@ struct Dedup {
 }
 
 enum KeyRows<'a> {
+    Single,
     Encoded(datafusion::arrow::row::Rows),
     /// The `direct_string_key` fast path: a single non-nullable string column,
     /// read in place rather than re-encoded through the row converter.
@@ -1052,6 +1047,7 @@ enum KeyRows<'a> {
 impl KeyRows<'_> {
     fn value(&self, row: usize) -> &[u8] {
         match self {
+            Self::Single => &[],
             Self::Encoded(rows) => rows.row(row).data(),
             Self::Direct(values) => values.value(row).expect("direct string key is non-nullable").as_bytes(),
         }
@@ -1070,41 +1066,52 @@ impl Dedup {
             let keys = encode_keys(&self.conv, &self.key_idxs, batch)?;
             return Ok(dedup_first(batch, &keys, &mut self.seen, self.output_projection.as_deref(), self.bound.as_mut())?.into_iter().collect());
         };
-        let keys = match self.direct_string_key.and_then(|idx| StringValues::from_column(batch.column(idx))) {
-            Some(values) => KeyRows::Direct(values),
-            None => KeyRows::Encoded(encode_keys(&self.conv, &self.key_idxs, batch)?),
-        };
+        if batch.num_rows() == 0 {
+            return Ok(Vec::new());
+        }
+        let not_i64 = || DataFusionError::Internal("DedupExec bound column is not i64-backed".into());
+        let starts = self.bound.as_mut().map(|b| b.run_starts(batch, true)?.ok_or_else(not_i64)).transpose()?;
         let proj = self.output_projection.as_deref();
         let mut out = Vec::new();
-        // Only a BOUNDED run may flush early. Without a bound the whole scan is
-        // one open run: any key can still be beaten by a later batch, so
-        // emitting now would serve the superseded row.
-        if self.bound.is_some() && g.bytes > RUN_BUFFER_MAX_BYTES {
-            g.close_run(&mut self.seen, true);
-            out.extend(g.emit_prefix(g.batches.len(), proj)?);
-        } else if self.bound.is_none() && g.bytes > g.compact_floor.max(RUN_BUFFER_MAX_BYTES) {
-            // Unbounded cannot emit early — a later batch may still beat any
-            // key — but it CAN stop holding rows that are already beaten.
-            g.compact_to_winners()?;
-            g.compact_floor = g.bytes.saturating_mul(2);
+        if g.bytes > g.compact_floor.max(RUN_BUFFER_MAX_BYTES) {
+            if starts.as_ref().is_some_and(|s| s[0]) {
+                g.close_run();
+                out = g.emit_prefix(g.batches.len(), proj)?;
+            } else {
+                // Only the first retained batch can straddle the last boundary.
+                // Never publish the open run while a later version could win.
+                if g.masks[0].iter().any(|&v| v) {
+                    out.push(filter_project_out(&g.batches[0], &BooleanArray::from(std::mem::take(&mut g.masks[0])), proj)?);
+                }
+                g.compact_to_winners()?;
+                if self.bound.is_none() {
+                    g.compact_floor = g.bytes.saturating_mul(2);
+                } else if g.bytes > RUN_BUFFER_MAX_BYTES {
+                    return Err(DataFusionError::ResourcesExhausted("ordered merge-on-read run exceeds 64 MiB after compaction".into()));
+                }
+            }
         }
+        // A verified full tuple already separates every key. A timestamp
+        // can still contain many distinct keys.
+        let keys = if matches!(&self.bound, Some(Bound::Tuple(t)) if self.key_idxs.iter().all(|i| t.cols.contains(i))) {
+            KeyRows::Single
+        } else if let Some(values) = self.direct_string_key.and_then(|idx| StringValues::from_column(batch.column(idx))) {
+            KeyRows::Direct(values)
+        } else {
+            KeyRows::Encoded(encode_keys(&self.conv, &self.key_idxs, batch)?)
+        };
         let tbs = g.tiebreak_rows(batch.column(g.idx))?;
-        let not_i64 = || DataFusionError::Internal("DedupExec bound column is not i64-backed".into());
-        let starts = self.bound.as_mut().map(|b| b.run_starts(batch)?.ok_or_else(not_i64)).transpose()?;
         // Index of `batch` within the open run's buffer; `None` until a row of
         // this batch wins something.
         let mut cur: Option<u32> = None;
         for i in 0..batch.num_rows() {
-            if starts.as_ref().is_some_and(|starts| starts[i]) {
-                g.close_run(&mut self.seen, false);
-                self.seen.clear();
+            if starts.as_ref().is_some_and(|starts| starts[i]) && g.best.len() != 0 {
+                g.close_run();
             }
             let key = keys.value(i);
-            if self.seen.contains(key) {
-                continue;
-            }
             let tb = tbs.value(i);
-            let update = g.best.probe(key, &tb);
+            let alone = starts.as_ref().is_some_and(|s| s[i] && s.get(i + 1) == Some(&true));
+            let update = if alone { WinnerUpdate::Insert } else { g.best.probe(key, &tb) };
             if matches!(update, WinnerUpdate::Loses) {
                 continue;
             }
@@ -1129,7 +1136,11 @@ impl Dedup {
                     bi
                 }
             };
-            g.best.apply(key, Cand { batch: bi, row: i as u32, tb: tb.into_owned() }, update);
+            if alone {
+                g.masks[bi as usize][i] = true;
+            } else {
+                g.best.apply(key, Cand { batch: bi, row: i as u32, tb: tb.into_owned() }, update);
+            }
         }
         // Sorted input guarantees the open run is a suffix. Emit every batch
         // before the earliest candidate it still owns; a batch containing both
@@ -1142,7 +1153,7 @@ impl Dedup {
     /// End of stream: emit the still-open run.
     fn finish(&mut self) -> DFResult<Vec<RecordBatch>> {
         let Some(g) = self.greatest.as_mut() else { return Ok(Vec::new()) };
-        g.close_run(&mut self.seen, false);
+        g.close_run();
         g.emit_prefix(g.batches.len(), self.output_projection.as_deref())
     }
 }
@@ -1167,7 +1178,7 @@ fn dedup_first(
     // correct. Borrowed probe: hash the encoded bytes in place and allocate only on a
     // miss. When the bound advances past the current run the seen-set is cleared
     // first — no earlier key can recur in a sorted stream.
-    let starts = bound.map(|b| b.run_starts(batch)).transpose()?.flatten();
+    let starts = bound.map(|b| b.run_starts(batch, false)).transpose()?.flatten();
     let mask: BooleanArray = (0..batch.num_rows())
         .map(|i| {
             if starts.as_ref().is_some_and(|starts| starts[i]) {
@@ -1263,7 +1274,7 @@ mod tests {
         assert_eq!(winners.min_batch(99), 0);
 
         let mut drained = 0;
-        winners.drain(|_, _| drained += 1);
+        winners.drain(|_| drained += 1);
         assert_eq!(drained, SMALL_WINNER_LIMIT + 1);
         assert!(matches!(winners, Winners::Small(_)), "a closed wide run must return to the hash-free representation");
     }
@@ -1588,19 +1599,21 @@ mod tests {
         }
     }
 
-    /// A false string-led ordering (`A, B, A`) fails the query: the first `A` run was
-    /// emitted when `B` opened, so the second `A` could only be served as a duplicate
-    /// or a superseded version. Without the claim the same rows dedup exactly.
+    #[test_case::test_case(true ; "timestamp led")]
+    #[test_case::test_case(false ; "string led")]
     #[tokio::test]
-    async fn a_false_string_led_ordering_fails_instead_of_serving_two_versions() {
-        let rows = || vec![vbatch(&["a", "b"], &[10, 10], &[Some(1), Some(1)]), vbatch(&["a"], &[10], &[Some(2)])];
+    async fn a_false_ordering_fails_instead_of_serving_two_versions(time_led: bool) {
+        let plan = |ordered| {
+            let batches = vec![vbatch(&["a", "b"], &[10, 20], &[Some(1), Some(1)]), vbatch(&["a"], &[10], &[Some(2)])];
+            if time_led { dedup_plan(batches, ordered, true) } else { string_led_plan(batches, ordered) }
+        };
         let before = ordering_violations();
-        let err = try_collect_rows(&string_led_plan(rows(), true)).await.expect_err("a backward run must fail");
+        let err = try_collect_rows(&plan(true)).await.expect_err("a backward run must fail");
         assert!(matches!(&err, DataFusionError::External(e) if e.is::<OrderingViolation>()), "{err}");
         assert_eq!(ordering_violations(), before + 1);
-        let mut exact = try_collect_rows(&string_led_plan(rows(), false)).await.unwrap();
+        let mut exact = try_collect_rows(&plan(false)).await.unwrap();
         exact.sort();
-        assert_eq!(exact, vec![("a".into(), 10, Some(2)), ("b".into(), 10, Some(1))]);
+        assert_eq!(exact, vec![("a".into(), 10, Some(2)), ("b".into(), 20, Some(1))]);
     }
 
     /// The bounded/full-set counters measure scans that read rows: a project with nothing in
@@ -1758,6 +1771,30 @@ mod tests {
         assert!(n <= 8, "LIMIT 5 pulled {n} of 1M batches — the operator is not streaming");
     }
 
+    #[test]
+    fn ordered_run_pressure_keeps_closed_rows_and_accepts_a_later_version() {
+        let mut d = dedup_state(Some(Bound::Time(TimeBound { idx: 1, desc: false, last: None })));
+        let mut out = d.push(&vbatch(&["done", "open", "open"], &[0, 1, 1], &[Some(1), Some(1), Some(2)])).unwrap();
+        let g = d.greatest.as_mut().unwrap();
+        g.reservation.try_grow(RUN_BUFFER_MAX_BYTES).unwrap();
+        g.bytes += RUN_BUFFER_MAX_BYTES;
+        out.extend(d.push(&vbatch(&["open", "new"], &[1, 2], &[Some(9), Some(1)])).unwrap());
+        out.extend(d.finish().unwrap());
+        assert_eq!(batch_rows(&out), vec![("done".into(), 0, Some(1)), ("open".into(), 1, Some(9)), ("new".into(), 2, Some(1))]);
+        assert_eq!(d.greatest.unwrap().reservation.size(), 0);
+    }
+
+    #[test]
+    fn oversized_live_ordered_run_never_publishes_partial_winners() {
+        let mut d = dedup_state(Some(Bound::Time(TimeBound { idx: 1, desc: false, last: None })));
+        assert!(d.push(&vbatch(&["a"], &[1], &[Some(2)])).unwrap().is_empty());
+        let g = d.greatest.as_mut().unwrap();
+        g.reservation.try_grow(RUN_BUFFER_MAX_BYTES).unwrap();
+        g.bytes += RUN_BUFFER_MAX_BYTES;
+        let result = d.push(&vbatch(&["b"], &[1], &[Some(3)]));
+        assert!(matches!(result, Err(DataFusionError::ResourcesExhausted(_))));
+    }
+
     /// Run state is bounded: after N runs the candidate map and the buffered
     /// batches hold only the open run, not O(scan).
     #[test]
@@ -1769,7 +1806,7 @@ mod tests {
         let g = d.greatest.as_ref().unwrap();
         assert_eq!(g.best.len(), 2, "only the open run's keys are held");
         assert_eq!(g.batches.len(), 1, "only the open run's batches are held");
-        assert!(d.seen.is_empty(), "seen only holds overflow-flushed keys");
+        assert!(d.seen.is_empty());
     }
 
     /// One `vbatch` as a case-table row: ids, timestamps, tiebreak stamps.
