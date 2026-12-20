@@ -491,17 +491,17 @@ fn dedup_key_idxs(key_idxs: &[usize]) -> Vec<usize> {
     key_idxs.to_vec()
 }
 
-/// Enable bounded mode when `timefusion_read_dedup_bounded` is on and the input's
-/// declared ordering leads with dedup keys: an i64-backed lead bounds runs alone;
-/// any other lead bounds them by the whole dedup-key prefix (`tuple_bound`).
-///
-/// The ordering here is *declared*, never verified — `output_ordering()` is only
-/// as trustworthy as the parquet footer behind it; `dedup_key_idxs` keeps the
-/// operator sound when that declaration lies.
+/// A timestamp alone is cheap for scans. An explicit multi-column sort
+/// (notably for visibility masks) can close complete keys even when the
+/// winners at one timestamp would overflow the run buffer.
 fn detect_bound(input: &Arc<dyn ExecutionPlan>, keys: &[String], in_schema: &SchemaRef, enabled: bool) -> Option<Bound> {
-    enabled
-        .then(|| leading_bound(input, in_schema, |name| keys.iter().any(|k| k == name)).map(Bound::Time).or_else(|| tuple_bound(input, in_schema, keys)))
-        .flatten()
+    if !enabled {
+        return None;
+    }
+    if input.is::<datafusion::physical_plan::sorts::sort::SortExec>() && input.properties().output_ordering()?.len() > 1 {
+        return tuple_bound(input, in_schema, keys);
+    }
+    leading_bound(input, in_schema, |name| keys.iter().any(|k| k == name)).map(Bound::Time).or_else(|| tuple_bound(input, in_schema, keys))
 }
 
 /// The input's output ordering, remapped through `output_projection` onto the
