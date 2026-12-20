@@ -186,7 +186,9 @@ struct LocalHistogramHandle {
 
 impl metrics::HistogramFn for LocalHistogramHandle {
     fn record(&self, value: f64) {
-        self.histograms.0.entry(self.name.clone()).or_insert_with(|| Mutex::new(metrics_util::storage::Summary::with_defaults())).lock().add(value);
+        // The default sketch collapses everything below max / 700 into one bucket.
+        // At 0.1% error, half as many buckets still cover nanoseconds through a day.
+        self.histograms.0.entry(self.name.clone()).or_insert_with(|| Mutex::new(metrics_util::storage::Summary::new(0.001, 16_384, 1e-9))).lock().add(value);
     }
 }
 
@@ -2284,6 +2286,19 @@ mod tests {
     fn latency_bucket_brackets_its_value(us: u64) {
         let b = latency_bucket(us);
         assert!(latency_bucket_floor_us(b) <= us && us < latency_bucket_floor_us(b + 1));
+    }
+
+    #[test]
+    fn one_slow_query_cannot_raise_the_since_boot_median() {
+        let local = LocalRecorder::new();
+        metrics::with_local_recorder(&local, || {
+            let latency = metrics::histogram!("latency_seconds");
+            for sample in [0.000001, 0.001, 0.001, 0.002, 144.0] {
+                latency.record(sample);
+            }
+        });
+        let median = local.histograms.0.get("latency_seconds").unwrap().lock().quantile(0.5).unwrap();
+        assert!((median - 0.001).abs() <= 0.000002, "p50 = {median}s");
     }
 
     /// A burst of slow requests stops dominating the p95 once it ages out of the

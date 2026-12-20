@@ -827,8 +827,8 @@ pub struct TaskJournal {
     /// `(operation, allow_quarantined)` whose last claim found nothing, until when.
     /// Every idle worker polls every lane each second under the journal mutex, and
     /// a walk that finds nothing finds nothing again until the queue or the clock
-    /// moves. Runtime only.
-    idle_claims: HashMap<(Operation, bool), i64>,
+    /// moves or more CPU becomes available. Runtime only.
+    idle_claims: HashMap<(Operation, bool), (i64, u32)>,
 }
 
 /// Ensures a claimed task cannot remain stuck in `Running` when its worker
@@ -2249,14 +2249,18 @@ impl TaskJournal {
     /// [`Self::QUARANTINE_ATTEMPTS`] times; the caller must gate it on a small occupancy
     /// permit so proven-unfittable work cannot hold the whole pool.
     pub fn claim_next(&mut self, operation: Operation, now_micros: i64, allow_quarantined: bool) -> Option<MaintenanceTask> {
+        self.claim_next_with_cpu(operation, now_micros, allow_quarantined, u32::MAX)
+    }
+
+    pub(crate) fn claim_next_with_cpu(&mut self, operation: Operation, now_micros: i64, allow_quarantined: bool, cpu: u32) -> Option<MaintenanceTask> {
         let started = std::time::Instant::now();
-        let claimed = self.claim_next_timed(operation, now_micros, allow_quarantined);
+        let claimed = self.claim_next_timed(operation, now_micros, allow_quarantined, cpu);
         crate::observability::record_maintenance_claim(operation, u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
         claimed
     }
 
-    fn claim_next_timed(&mut self, operation: Operation, now_micros: i64, allow_quarantined: bool) -> Option<MaintenanceTask> {
-        if self.idle_claims.get(&(operation, allow_quarantined)).is_some_and(|&until| now_micros < until) {
+    fn claim_next_timed(&mut self, operation: Operation, now_micros: i64, allow_quarantined: bool, cpu: u32) -> Option<MaintenanceTask> {
+        if self.idle_claims.get(&(operation, allow_quarantined)).is_some_and(|&(until, budget)| now_micros < until && cpu <= budget) {
             return None;
         }
         #[cfg(test)]
@@ -2303,7 +2307,12 @@ impl TaskJournal {
         let mut ranked = std::mem::take(&mut self.claim_scratch);
         ranked.clear();
         let mut idle_until = now_micros.saturating_add(IDLE_CLAIM_MEMO_MICROS);
+        // Only compaction admits on the queued estimate. Dedup reprices after preflight.
+        let compaction = matches!(operation, Operation::HotPacking | Operation::SealedConsolidation | Operation::Repair);
         for (index, task) in self.claim_candidates(operation) {
+            if compaction && Resources::rewrite(task.estimated_decoded_bytes).cpu > cpu {
+                continue;
+            }
             if !self.task_can_be_claimed(task, now_micros, allow_quarantined) {
                 if task.deadline_micros > now_micros {
                     idle_until = idle_until.min(task.deadline_micros);
@@ -2330,7 +2339,7 @@ impl TaskJournal {
         ranked.clear();
         self.claim_scratch = ranked;
         let Some(key) = selected else {
-            self.idle_claims.insert((operation, allow_quarantined), idle_until);
+            self.idle_claims.insert((operation, allow_quarantined), (idle_until, cpu));
             return None;
         };
         self.fair_cursors.insert(operation, key.project_id.clone());
@@ -3466,6 +3475,13 @@ pub struct Resources {
     pub object_writes: u32,
 }
 
+impl Resources {
+    pub(crate) fn rewrite(decoded_bytes: u64) -> Self {
+        let decoded_bytes = decoded_bytes.clamp(1, MAX_DECODED_BYTES);
+        Self { cpu: crate::database::Database::admission_cpu_cost(decoded_bytes), decoded_bytes, object_reads: 1, object_writes: 1, ..Self::default() }
+    }
+}
+
 /// Measured prod 2026-09-27, `metrics_1m_v2` (one t-digest): 43.5 GB for a 1.06M-row
 /// unit run alone, ~30 GB for three co-running units totalling 720k rows, 4.2 GB
 /// for six totalling 89k — 43-50 KB per output row across slice widths and shard
@@ -3603,6 +3619,31 @@ impl std::fmt::Display for Refused {
 }
 
 impl AdmissionState {
+    fn cpu_limit(&self, lane: AdmissionLane) -> u32 {
+        let stats = crate::observability::maintenance_stats();
+        // Scale the CPU dimension by measured starvation, and hold back a slice
+        // so rollups cannot be crowded out by continuous compaction work. Every
+        // resource remains independently binding; publish refusals below so a
+        // smaller I/O or memory capacity cannot masquerade as CPU saturation.
+        // A `FLAG SET` capacity takes effect at the next admission; permits already
+        // held keep their tokens, and usage above a lowered ceiling only refuses.
+        let cpu_capacity = crate::config::RuntimeFlag::TimefusionMaintenanceCpuTokens.override_value().unwrap_or(self.capacity.cpu);
+        let publish = |gauge: &AtomicU64, value: u32| {
+            if gauge.load(Relaxed) != u64::from(value) {
+                gauge.store(u64::from(value), Relaxed);
+            }
+        };
+        publish(&stats.maintenance_cpu_tokens_capacity, cpu_capacity);
+        let global_ceiling = lag_scaled_cpu_ceiling(self.cpu_base.min(cpu_capacity), cpu_capacity);
+        let reserved = rollup_reserved_cpu(global_ceiling);
+        publish(&stats.maintenance_cpu_tokens_limit, global_ceiling);
+        publish(&stats.maintenance_rollup_reserved_cpu_tokens, reserved);
+        match lane {
+            AdmissionLane::Rollup => global_ceiling,
+            AdmissionLane::Other => global_ceiling.saturating_sub(reserved).max(1),
+        }
+    }
+
     fn available(&self) -> Resources {
         resources_zip!(saturating_sub, self.capacity, self.used)
     }
@@ -3746,27 +3787,7 @@ impl AdmissionController {
             return Err(refused);
         }
         let mut state = lock(&self.0);
-        // Scale the CPU dimension by measured starvation, and hold back a slice
-        // so rollups cannot be crowded out by continuous compaction work. Every
-        // resource remains independently binding; publish refusals below so a
-        // smaller I/O or memory capacity cannot masquerade as CPU saturation.
-        // A `FLAG SET` capacity takes effect at the next admission; permits already
-        // held keep their tokens, and usage above a lowered ceiling only refuses.
-        let cpu_capacity = crate::config::RuntimeFlag::TimefusionMaintenanceCpuTokens.override_value().unwrap_or(state.capacity.cpu);
-        let publish = |gauge: &AtomicU64, value: u32| {
-            if gauge.load(Relaxed) != u64::from(value) {
-                gauge.store(u64::from(value), Relaxed);
-            }
-        };
-        publish(&stats.maintenance_cpu_tokens_capacity, cpu_capacity);
-        let global_ceiling = lag_scaled_cpu_ceiling(state.cpu_base.min(cpu_capacity), cpu_capacity);
-        let reserved = rollup_reserved_cpu(global_ceiling);
-        publish(&stats.maintenance_cpu_tokens_limit, global_ceiling);
-        publish(&stats.maintenance_rollup_reserved_cpu_tokens, reserved);
-        let lane_ceiling = match lane {
-            AdmissionLane::Rollup => global_ceiling,
-            AdmissionLane::Other => global_ceiling.saturating_sub(reserved).max(1),
-        };
+        let lane_ceiling = state.cpu_limit(lane);
         let used = state.used;
         // A unit priced above the lane's whole ceiling runs ALONE, never NEVER:
         // size-priced CPU (one token per 64 MiB of decode) can exceed a small
@@ -3842,6 +3863,12 @@ impl AdmissionController {
         state.frontier_state += frontier_state;
         Self::publish_utilization(&state);
         Ok(AdmissionPermit { controller: self.clone(), resources: request, frontier_state })
+    }
+
+    /// A hint for dispatch. Admission rechecks every resource and clamps an oversized job to the whole lane when idle.
+    pub(crate) fn claim_budget(&self, lane: AdmissionLane) -> u32 {
+        let state = lock(&self.0);
+        if state.used.cpu == 0 { u32::MAX } else { state.cpu_limit(lane).saturating_sub(state.used.cpu) }
     }
 
     pub fn state_capacity(&self) -> u64 {
@@ -7922,7 +7949,9 @@ mod tests {
             (held.len(), capacity())
         };
         assert_eq!(fill(&mut held), (16, 16));
+        assert_eq!(admission.claim_budget(AdmissionLane::Rollup), 0);
         Flag.set_override(Some(40));
+        assert_eq!(admission.claim_budget(AdmissionLane::Rollup), 24);
         assert_eq!(fill(&mut held), (40, 40));
         Flag.set_override(Some(8));
         assert_eq!(fill(&mut held), (40, 8), "held permits survive, nothing new is admitted");

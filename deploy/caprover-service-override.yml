@@ -45,9 +45,8 @@
 #   2026-09-12). The core count is not just a throughput knob: autotune derives
 #   the maintenance budget tree and `TIMEFUSION_TANTIVY_BUILD_CONCURRENCY`
 #   (cpus/8 = 5 at 44) from it, and ignores env overrides of derived knobs.
-# - UpdateConfig.Order is stop-first, although deploy/README.md describes
-#   forward deployments as start-first (HANDOFF + the 57P03 startup responder
-#   make start-first safe). The two disagree; this records the live value only.
+# - stop-first update: the serving task releases the exclusive WAL lock
+#   before its replacement starts. See deploy/README.md.
 # - stop-first rollback: older binaries might not implement the liveness and
 #   takeover contract, so rollback stays conservative.
 #

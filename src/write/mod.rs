@@ -548,9 +548,8 @@ pub struct BufferedWriteLayer {
     accepting_writes: AtomicBool,
     active_writes: AtomicU64,
     writes_drained: Notify,
-    /// Invalidates leased pre-deploy write fences. Shutdown increments it
-    /// again, so an old lease timer can never reopen admission after SIGTERM.
-    handoff_generation: AtomicU64,
+    /// Serialize lease changes with shutdown (None). Writers only read the atomic fence.
+    handoff_generation: parking_lot::Mutex<Option<u64>>,
     /// True only after HANDOFF fenced admission, quiesced admitted writers,
     /// and flushed every WAL-backed hold. A start-first replacement may then
     /// ask this process to relinquish the single-writer WAL lock.
@@ -694,8 +693,12 @@ impl Drop for WriteAdmission<'_> {
 pub(crate) const DRAINING: &str = "TimeFusion is draining for deployment; retry on the replacement";
 
 impl BufferedWriteLayer {
+    pub(crate) fn writes_fenced(&self) -> bool {
+        !self.accepting_writes.load(Ordering::Acquire)
+    }
+
     fn admit_write(&self) -> Result<WriteAdmission<'_>, &'static str> {
-        if !self.accepting_writes.load(Ordering::Acquire) {
+        if self.writes_fenced() {
             return Err(DRAINING);
         }
         self.active_writes.fetch_add(1, Ordering::AcqRel);
@@ -703,7 +706,7 @@ impl BufferedWriteLayer {
         // Close-vs-increment race: shutdown stores false before waiting on this
         // counter, so this recheck after the increment is required — every
         // admitted writer is then either visible to that wait or rejected here.
-        if !self.accepting_writes.load(Ordering::Acquire) {
+        if self.writes_fenced() {
             return Err(DRAINING);
         }
         Ok(admission)
@@ -713,7 +716,7 @@ impl BufferedWriteLayer {
     /// reads may finish; new INSERT/UPDATE/DELETE calls fail retryably instead
     /// of racing the final WAL cursor snapshot.
     pub fn stop_accepting_writes(&self) {
-        self.handoff_generation.fetch_add(1, Ordering::AcqRel);
+        *self.handoff_generation.lock() = None;
         self.deploy_handoff_ready.store(false, Ordering::Release);
         self.accepting_writes.store(false, Ordering::Release);
     }
@@ -721,10 +724,7 @@ impl BufferedWriteLayer {
     /// Whether a start-first replacement may safely trigger this process's
     /// graceful exit while reads are still being served.
     pub fn is_deploy_handoff_ready(&self) -> bool {
-        self.deploy_handoff_ready.load(Ordering::Acquire)
-            && !self.accepting_writes.load(Ordering::Acquire)
-            && self.active_writes.load(Ordering::Acquire) == 0
-            && self.is_drained()
+        self.deploy_handoff_ready.load(Ordering::Acquire) && self.writes_fenced() && self.active_writes.load(Ordering::Acquire) == 0 && self.is_drained()
     }
 
     async fn wait_for_active_writes_until(&self, deadline: tokio::time::Instant) -> bool {
@@ -762,7 +762,7 @@ impl BufferedWriteLayer {
             accepting_writes: AtomicBool::new(true),
             active_writes: AtomicU64::new(0),
             writes_drained: Notify::new(),
-            handoff_generation: AtomicU64::new(0),
+            handoff_generation: parking_lot::Mutex::new(Some(0)),
             deploy_handoff_ready: AtomicBool::new(false),
             delta_write_callback: None,
             wal_dir_lock: None,
@@ -2906,12 +2906,13 @@ impl BufferedWriteLayer {
     /// shutdown or a newer handoff takes ownership and must not be undone.
     /// Returns whether the fence was ours to reopen.
     fn reopen_write_admission(&self, generation: u64) -> bool {
-        let owned = !self.shutdown.is_cancelled() && self.handoff_generation.load(Ordering::Acquire) == generation;
-        if owned {
-            self.deploy_handoff_ready.store(false, Ordering::Release);
-            self.accepting_writes.store(true, Ordering::Release);
+        let current = self.handoff_generation.lock();
+        if *current != Some(generation) || self.shutdown.is_cancelled() || !self.writes_fenced() {
+            return false;
         }
-        owned
+        self.deploy_handoff_ready.store(false, Ordering::Release);
+        self.accepting_writes.store(true, Ordering::Release);
+        true
     }
 
     /// Fence new writes and drain the now-finite WAL tail while this process remains available
@@ -2924,10 +2925,15 @@ impl BufferedWriteLayer {
         const HANDOFF_LEASE: Duration = Duration::from_secs(5 * 60);
         const DRAIN_BUDGET: Duration = Duration::from_secs(4 * 60);
 
-        let generation = self.handoff_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        self.deploy_handoff_ready.store(false, Ordering::Release);
+        let generation = {
+            let mut current = self.handoff_generation.lock();
+            let lease = current.as_mut().ok_or_else(|| anyhow::anyhow!("HANDOFF refused during shutdown"))?;
+            *lease += 1;
+            self.deploy_handoff_ready.store(false, Ordering::Release);
+            self.accepting_writes.store(false, Ordering::Release);
+            *lease
+        };
         crate::write::wal::clear_takeover_request(self.wal.data_dir());
-        self.accepting_writes.store(false, Ordering::Release);
 
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -2954,6 +2960,8 @@ impl BufferedWriteLayer {
         if stats.buckets_failed > 0 || !self.is_drained() {
             anyhow::bail!("HANDOFF left {} failed bucket(s) or undrained WAL state; write admission reopened", stats.buckets_failed);
         }
+        let current = self.handoff_generation.lock();
+        anyhow::ensure!(*current == Some(generation) && self.writes_fenced(), "HANDOFF lease expired or superseded during drain");
         info!(
             "Deploy handoff ready: write-fenced and drained ({} bucket(s), {} rows); lease={}s",
             stats.buckets_flushed,
@@ -4531,6 +4539,24 @@ mod tests {
         assert!(!layer.is_deploy_handoff_ready(), "shutdown must invalidate the leased takeover authorization");
         assert!(elapsed < Duration::from_secs(1), "drained handoff shutdown must stay constant-time");
         assert!(snap.clean_shutdown && snap.drained);
+    }
+
+    #[test_case::test_case(false ; "handoff after shutdown")]
+    #[test_case::test_case(true ; "shutdown during handoff")]
+    #[tokio::test]
+    async fn a_late_handoff_cannot_reopen_shutdown(during: bool) {
+        let (_dir, cfg, ..) = test_ids_env("late");
+        let layer = Arc::new(test_layer(cfg).unwrap());
+        let flush = layer.flush_lock.lock().await;
+        let mut handoff = Box::pin(layer.prepare_deploy_handoff());
+        if during {
+            assert!(futures::poll!(handoff.as_mut()).is_pending());
+        }
+        layer.stop_accepting_writes();
+        drop(flush);
+        assert!(handoff.await.is_err());
+        assert!(!layer.is_deploy_handoff_ready());
+        assert!(layer.admit_write().is_err());
     }
 
     #[test_case::test_case(false ; "cancelled handoff reopens admission")]
