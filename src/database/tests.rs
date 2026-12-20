@@ -9064,6 +9064,40 @@ async fn schema_flush_reconciles_the_exact_publication_version(ours: bool) -> Re
     Ok(())
 }
 
+#[tokio::test]
+async fn stale_append_returns_only_its_own_file_uris() -> Result<()> {
+    let db = Database::with_config(create_test_config("stale-append")).await?;
+    db.cancel_maintenance();
+    let schema = get_default_schema();
+    let table = mem_backend(Arc::new(object_store::memory::InMemory::new()), &Url::parse("memory:///stale-append")?)
+        .build()?
+        .create()
+        .with_columns(schema.columns()?)
+        .with_partition_columns(schema.partitions.clone())
+        .await?;
+    let shared = Arc::new(RwLock::new(table.clone()));
+    db.unified_tables.write().await.insert(schema.table_name.clone(), shared.clone());
+    let mut written = HashSet::new();
+    let property = "delta.checkpointInterval";
+    for project in ["first", "a+b %20", "after-change"] {
+        if project == "after-change" {
+            let committed = shared.read().await.clone();
+            let external = ensure_table_properties(committed, HashMap::from([(property.to_string(), "50".to_string())])).await;
+            assert_eq!(external.version(), Some(3));
+        }
+        *shared.write().await = table.clone();
+        let batch = json_to_batch(vec![test_span("same", "event", project)])?;
+        let files = db.insert_records_batch(project, &schema.table_name, vec![batch], true, None).await?;
+        assert_eq!(files.len(), 1);
+        assert!(written.insert(files[0].clone()));
+    }
+    let table = shared.read().await;
+    assert_eq!(table.version(), Some(4));
+    assert_eq!(table.snapshot()?.metadata().configuration().get(property).map(String::as_str), Some("50"));
+    assert_eq!(file_uris::<HashSet<_>>(&table), written);
+    Ok(())
+}
+
 /// Exercise the actual fallback against an older Delta schema. Its commit must
 /// preserve WAL recovery metadata and remove the per-attempt observer afterwards.
 #[tokio::test]
