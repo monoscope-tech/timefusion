@@ -64,31 +64,27 @@ fn log_slow_phase(phase: &'static str, table_name: &str, project_id: &str, start
 
 /// Build a clean SessionState with config + runtime from the given session but with
 /// delta-rs's DeltaPlanner instead of our custom DmlQueryPlanner.
-pub(crate) fn delta_session_from(session: &SessionState) -> Arc<dyn Session> {
+fn delta_session_from(session: &SessionState, version_append: bool) -> Arc<dyn Session> {
     // Start from `DeltaSessionConfig::default()` to inherit delta-rs's required
     // defaults. `schema_force_view_types=false` is mandatory: otherwise the
     // reader yields BinaryView for Variant columns while delta_kernel's schema
     // declares Binary, and the operation is rejected on the type mismatch.
     let mut cfg: datafusion::prelude::SessionConfig = deltalake::delta_datafusion::DeltaSessionConfig::default().into();
-    // Inherit Parquet pushdown, partition and spill limits without losing Delta's join safeguards.
-    cfg.options_mut().execution.clone_from(&session.config().options().execution);
-    cfg.options_mut().optimizer.enable_round_robin_repartition = false;
+    let mut builder = SessionStateBuilder::new().with_runtime_env(session.runtime_env().clone()).with_default_features();
+    // Only version appends read through the routing provider. Delta mutations
+    // need unfiltered Parquet row positions to write deletion vectors.
+    if version_append {
+        cfg.options_mut().execution.clone_from(&session.config().options().execution);
+        cfg.options_mut().optimizer.enable_round_robin_repartition = false;
+        builder = builder.with_physical_optimizer_rules(session.physical_optimizers().to_vec());
+    }
     let cfg = cfg.set_bool("datafusion.execution.parquet.schema_force_view_types", false);
     // DML plans read the same nullability-widened files as the query sessions.
     let mut cfg = cfg.set_bool("datafusion.execution.skip_physical_aggregate_schema_check", true);
     // A MERGE-UPDATE re-reads and rewrites whole wide otel rows — the most
     // decode-expensive read in the system; keep it on the narrow decode batch.
     crate::database::set_or_warn(cfg.options_mut(), "datafusion.execution.batch_size", crate::database::WIDE_ROW_DECODE_BATCH_SIZE);
-    // Keep ordered dedup and query admission on the actual target scan.
-    Arc::new(
-        SessionStateBuilder::new()
-            .with_config(cfg)
-            .with_runtime_env(session.runtime_env().clone())
-            .with_default_features()
-            .with_physical_optimizer_rules(session.physical_optimizers().to_vec())
-            .with_query_planner(deltalake::delta_datafusion::planner::DeltaPlanner::new())
-            .build(),
-    )
+    Arc::new(builder.with_config(cfg).with_query_planner(deltalake::delta_datafusion::planner::DeltaPlanner::new()).build())
 }
 
 /// Materialized RHS of an `UPDATE ... FROM` statement plus the equi-join key
@@ -329,7 +325,7 @@ impl QueryPlanner for DmlQueryPlanner {
                 // non-deterministic if it references mutable state.
                 let source = if let Some(sp) = info.source_plan { Some(materialize_source(&self.planner, session_state, sp).await?) } else { None };
 
-                let session = delta_session_from(session_state);
+                let session = delta_session_from(session_state, is_version_append(&info.table_name));
                 Ok(Arc::new(DmlExec {
                     op_type,
                     table_name: info.table_name,
@@ -2076,7 +2072,7 @@ pub async fn redrive_dml_quarantine(db: &Arc<crate::database::Database>, dir: &s
     let ctx = db.clone().create_session_context();
     // The pgwire-facing session reads Variant columns as Utf8View, which the
     // DV-merge write leg cannot cast back; use the variant-safe DML session.
-    let session: Arc<dyn Session> = delta_session_from(&ctx.state());
+    let session: Arc<dyn Session> = delta_session_from(&ctx.state(), false);
     let redriven = dir.join("redriven");
     let (mut ok, mut skipped) = (0usize, 0usize);
     for entry in rd.flatten() {
@@ -3175,7 +3171,9 @@ mod tests {
         // Assert the session actually moves off the inherited default, so this
         // cannot pass by coincidence if DataFusion's default ever equals ours.
         assert!(base.config().options().execution.batch_size.get() > want, "DataFusion's default is the wider batch this fix exists to override");
-        let session = super::delta_session_from(&base);
+        let mutation = super::delta_session_from(&base, false);
+        assert!(!mutation.config().options().execution.parquet.pushdown_filters);
+        let session = super::delta_session_from(&base, true);
         assert_eq!(session.config().target_partitions(), 3);
         assert!(session.config().options().execution.parquet.pushdown_filters);
         assert!(!session.config().options().optimizer.enable_round_robin_repartition);
