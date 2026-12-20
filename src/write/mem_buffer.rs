@@ -733,15 +733,19 @@ pub fn filter_snapshot(
     snapshot: Vec<RecordBatch>, pred: &Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>>, keep: Option<&[usize]>,
 ) -> Vec<RecordBatch> {
     snapshot
-        .iter()
-        .map(|b| {
-            let kept = keep.and_then(|k| b.project(k).ok()).unwrap_or_else(|| b.clone());
-            match pred {
-                Some(p) => eval_bool_mask(p, b).ok().and_then(|mask| filter_record_batch(&kept, &mask).ok()).unwrap_or(kept),
-                None => kept,
+        .into_iter()
+        .filter_map(|b| {
+            let mask = pred.as_ref().and_then(|p| eval_bool_mask(p, &b).ok());
+            let hits = mask.as_ref().map_or(b.num_rows(), BooleanArray::true_count);
+            if hits == 0 {
+                return None;
             }
+            let kept = keep.and_then(|k| b.project(k).ok()).unwrap_or(b);
+            Some(match mask {
+                Some(mask) if hits < kept.num_rows() => filter_record_batch(&kept, &mask).unwrap_or(kept),
+                _ => kept,
+            })
         })
-        .filter(|b| b.num_rows() > 0)
         .collect()
 }
 
@@ -1878,75 +1882,78 @@ impl MemBuffer {
     /// version carries its row's ORIGINAL timestamp, so every older copy lives
     /// in the same bucket). Fail-safe by construction: a missed row flushes
     /// both copies and read-side dedup collapses them — the status quo.
-    pub fn retract_superseded(&self, project_id: &str, table_name: &str, appended: &RecordBatch, keys: &[String], tiebreak: &str, time_col: &str) -> usize {
-        let Some(table) = self.get_table(project_id, table_name) else { return 0 };
+    /// Only a complete scan can return `Some(0)` as evidence for a version-only flush.
+    pub fn retract_superseded(
+        &self, project_id: &str, table_name: &str, appended: &RecordBatch, keys: &[String], tiebreak: &str, time_col: &str,
+    ) -> Option<usize> {
+        let table = self.get_table(project_id, table_name)?;
         let key_cols = |batch: &RecordBatch| keys.iter().map(|k| batch.column_by_name(k).cloned()).collect::<Option<Vec<ArrayRef>>>();
-        let Some(probe_cols) = key_cols(appended) else { return 0 };
-        let Ok(converter) = RowConverter::new(probe_cols.iter().map(|a| SortField::new(a.data_type().clone())).collect()) else { return 0 };
-        let Ok(probe) = converter.convert_columns(&probe_cols) else { return 0 };
-        let updated_keys: std::collections::HashSet<Vec<u8>, ahash::RandomState> = (0..probe.num_rows()).map(|i| probe.row(i).as_ref().to_vec()).collect();
-        let stamp_rows = |batch: &RecordBatch| -> Option<arrow::row::Rows> {
-            let col = batch.column_by_name(tiebreak)?;
-            RowConverter::new(vec![SortField::new(col.data_type().clone())]).ok()?.convert_columns(std::slice::from_ref(col)).ok()
-        };
+        let probe_cols = key_cols(appended)?;
+        let converter = RowConverter::new(probe_cols.iter().map(|a| SortField::new(a.data_type().clone())).collect()).ok()?;
+        let probe = converter.convert_columns(&probe_cols).ok()?;
+        let updated_keys: std::collections::HashMap<_, _, ahash::RandomState> = probe.iter().enumerate().map(|(i, row)| (row.data(), i)).collect();
+        let mut encoded = converter.empty_rows(0, 0);
+        let window = (keys.iter().any(|k| k == "timestamp") && appended.column_by_name("timestamp").is_some_and(|c| c.null_count() == 0))
+            .then(|| batch_timestamp_range(appended))
+            .flatten();
 
         let mut total_removed = 0usize;
-        let mut total_freed = 0usize;
-        for bucket_id in batch_bucket_ids(appended, time_col) {
-            let Some(bucket) = table.buckets.get(&bucket_id) else { continue };
+        let ids = batch_bucket_ids(appended, time_col);
+        if ids.is_empty() {
+            return None;
+        }
+        for bucket_id in ids {
+            let bucket = table.buckets.get(&bucket_id)?;
             let mut batches = bucket.batches.lock();
-            // Pass 1: greatest stamp per updated key across the bucket.
-            let per_batch: Vec<Option<(arrow::row::Rows, arrow::row::Rows)>> =
-                batches.iter().map(|b| Some((converter.convert_columns(&key_cols(b)?).ok()?, stamp_rows(b)?))).collect();
-            let mut max_stamp: std::collections::HashMap<Vec<u8>, Vec<u8>, ahash::RandomState> = Default::default();
-            for (krows, srows) in per_batch.iter().flatten() {
-                for i in 0..krows.num_rows() {
-                    let k = krows.row(i);
-                    if updated_keys.contains(k.as_ref()) {
-                        let s = srows.row(i);
-                        match max_stamp.get(k.as_ref()) {
-                            Some(m) if s.as_ref() <= m.as_slice() => {}
-                            _ => {
-                                max_stamp.insert(k.as_ref().to_vec(), s.as_ref().to_vec());
-                            }
-                        }
+            // Keep only matches across batches. Reuse one Arrow key buffer under the lock.
+            let mut greatest = vec![None; probe.num_rows()];
+            let mut matches = vec![Vec::new(); batches.len()];
+            for (batch, hits) in batches.iter().zip(&mut matches) {
+                if window.is_some_and(|(lo, hi)| batch_timestamp_range(batch).is_some_and(|(a, b)| b < lo || a > hi)) {
+                    continue;
+                }
+                let stamps = batch.column_by_name(tiebreak)?.as_any().downcast_ref::<TimestampMicrosecondArray>()?;
+                encoded.clear();
+                converter.append(&mut encoded, &key_cols(batch)?).ok()?;
+                for (i, key) in encoded.iter().enumerate() {
+                    if let Some(&slot) = updated_keys.get(key.data()) {
+                        let stamp = stamps.is_valid(i).then(|| stamps.value(i));
+                        greatest[slot] = greatest[slot].max(stamp);
+                        hits.push((i, slot, stamp));
                     }
                 }
             }
-            // Pass 2: remove matching rows strictly below their key's winner.
             let (mut removed, mut freed) = (0usize, 0usize);
-            let new_batches: Vec<RecordBatch> = batches
-                .iter()
-                .zip(&per_batch)
-                .map(|(batch, rows)| {
-                    let Some((krows, srows)) = rows else { return Ok(batch.clone()) };
-                    let keep: BooleanArray = (0..krows.num_rows())
-                        .map(|i| Some(max_stamp.get(krows.row(i).as_ref()).is_none_or(|m| srows.row(i).as_ref() >= m.as_slice())))
-                        .collect();
-                    if keep.false_count() == 0 {
-                        return Ok(batch.clone());
-                    }
-                    let survived = filter_record_batch(batch, &keep)?;
-                    removed += batch.num_rows() - survived.num_rows();
-                    freed += estimate_batch_size(batch).saturating_sub(estimate_batch_size(&survived));
-                    Ok(survived)
-                })
-                .collect::<anyhow::Result<_>>()
-                .unwrap_or_else(|_| batches.clone());
+            let mut replacements = Vec::new();
+            for (index, (batch, hits)) in batches.iter().zip(matches).enumerate() {
+                let mut older = hits.into_iter().filter(|&(_, slot, stamp)| stamp < greatest[slot]).peekable();
+                if older.peek().is_none() {
+                    continue;
+                }
+                let mut bits = arrow::array::BooleanBufferBuilder::new(batch.num_rows());
+                bits.append_n(batch.num_rows(), true);
+                for (i, _, _) in older {
+                    bits.set_bit(i, false);
+                }
+                let survived = filter_record_batch(batch, &BooleanArray::new(bits.finish(), None)).ok()?;
+                removed += batch.num_rows() - survived.num_rows();
+                freed += estimate_batch_size(batch).saturating_sub(estimate_batch_size(&survived));
+                replacements.push((index, survived));
+            }
             if removed > 0 {
-                // Filtering is 1:1 by index, so the prefix shrinks only by the batches it empties.
-                let pinned = bucket.flush_pinned_prefix.load(Ordering::Relaxed).min(new_batches.len());
-                bucket.flush_pinned_prefix.store(new_batches[..pinned].iter().filter(|b| b.num_rows() > 0).count(), Ordering::Relaxed);
-                *batches = new_batches.into_iter().filter(|b| b.num_rows() > 0).collect();
+                for (index, batch) in replacements {
+                    batches[index] = batch;
+                }
+                let pinned = bucket.flush_pinned_prefix.load(Ordering::Relaxed).min(batches.len());
+                bucket.flush_pinned_prefix.store(batches[..pinned].iter().filter(|b| b.num_rows() > 0).count(), Ordering::Relaxed);
+                batches.retain(|b| b.num_rows() > 0);
                 bucket.note_dml_mutation(None, false);
                 bucket.row_count.fetch_sub(removed, Ordering::Relaxed);
-                sub_saturating(&bucket.memory_bytes, freed);
+                sub_saturating(&self.estimated_bytes, sub_saturating(&bucket.memory_bytes, freed));
                 total_removed += removed;
-                total_freed += freed;
             }
         }
-        sub_saturating(&self.estimated_bytes, total_freed);
-        total_removed
+        Some(total_removed)
     }
 
     /// Compile assignment exprs to `(target column index, physical expr)`.
@@ -3441,11 +3448,11 @@ mod tests {
     fn retract_superseded_drops_only_strictly_older_versions_of_updated_keys() {
         let buffer = MemBuffer::new();
         let ts = chrono::Utc::now().timestamp_micros();
-        let mk = |ids: Vec<i64>, stamps: Vec<i64>, names: Vec<&str>| -> RecordBatch {
+        let mk = |t: i64, ids: Vec<i64>, stamps: Vec<Option<i64>>, names: Vec<&str>| -> RecordBatch {
             RecordBatch::try_new(
-                schema_of([("timestamp", ts_ty(), false), ("id", Int64, false), ("name", Utf8View, false), ("updated_at", ts_ty(), false)]),
+                schema_of([("timestamp", ts_ty(), false), ("id", Int64, false), ("name", Utf8View, false), ("updated_at", ts_ty(), true)]),
                 vec![
-                    Arc::new(TimestampMicrosecondArray::from(vec![ts; ids.len()]).with_timezone("UTC")),
+                    Arc::new(TimestampMicrosecondArray::from(vec![t; ids.len()]).with_timezone("UTC")),
                     Arc::new(Int64Array::from(ids)),
                     Arc::new(StringViewArray::from(names)),
                     Arc::new(TimestampMicrosecondArray::from(stamps).with_timezone("UTC")),
@@ -3453,14 +3460,18 @@ mod tests {
             )
             .unwrap()
         };
-        buffer.insert("p", "t", mk(vec![1, 2], vec![10, 10], vec!["k1-old", "k2"]), ts).unwrap();
-        let appended = mk(vec![1], vec![20], vec!["k1-new"]);
-        buffer.insert("p", "t", appended.clone(), ts).unwrap();
+        let append = |batch| buffer.insert("p", "t", batch, ts).unwrap();
+        append(mk(ts, vec![1, 2, 1], vec![Some(10), Some(10), None], vec!["old", "other", "legacy"]));
+        append(mk(ts + 1, vec![1], vec![Some(1)], vec!["elsewhere"]));
+        let appended = mk(ts, vec![1, 1], vec![Some(20), Some(20)], vec!["new", "duplicate"]);
+        append(appended.clone());
+        append(mk(ts, vec![1, 1], vec![Some(30), Some(30)], vec!["winner", "tie"]));
         let keys = vec!["id".to_string(), "timestamp".to_string()];
-        assert_eq!(buffer.retract_superseded("p", "t", &appended, &keys, "updated_at", "timestamp"), 1, "exactly the superseded k1 version leaves");
-        let rows: usize = buffer.query("p", "t", &[]).unwrap().iter().map(|b| b.num_rows()).sum();
-        assert_eq!(rows, 2, "k2 and the k1 winner survive");
-        assert_eq!(buffer.retract_superseded("p", "t", &appended, &keys, "updated_at", "timestamp"), 0, "idempotent once nothing older remains");
+        let retract = |stamp| buffer.retract_superseded("p", "t", &appended, &keys, stamp, "timestamp");
+        assert_eq!(retract("missing"), None, "a failed scan cannot certify a version-only flush");
+        assert_eq!(retract("updated_at"), Some(4));
+        assert_eq!(collect_id_name(&buffer, "p", "t"), rows(&[(1, "elsewhere"), (1, "tie"), (1, "winner"), (2, "other")]));
+        assert_eq!(retract("updated_at"), Some(0));
     }
 
     /// The (id, name) table every DML case below mutates.

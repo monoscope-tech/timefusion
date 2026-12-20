@@ -1076,7 +1076,7 @@ impl BufferedWriteLayer {
     /// prove that the predecessor rows were already flushed.
     pub fn retract_superseded(&self, project_id: &str, table_name: &str, appended: &RecordBatch, keys: &[String], tiebreak: &str) -> Option<usize> {
         let _mutation = self.legacy_dml_gate.try_read().ok()?;
-        Some(self.mem_buffer.retract_superseded(project_id, table_name, appended, keys, tiebreak, crate::dml::table_time_column(table_name)))
+        self.mem_buffer.retract_superseded(project_id, table_name, appended, keys, tiebreak, crate::dml::table_time_column(table_name))
     }
 
     pub async fn insert(&self, project_id: &str, table_name: &str, batches: Vec<RecordBatch>) -> anyhow::Result<()> {

@@ -336,6 +336,27 @@ mod tests {
         Ok(())
     }
 
+    #[serial]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dml_planning_does_not_snapshot_the_target() -> Result<()> {
+        use timefusion::observability::SCAN_LATENCY;
+        let (_db, ctx) = seeded(OTEL).await?;
+        let state = ctx.state();
+        for op in ["UPDATE otel_logs_and_spans SET hashes = make_array('500')", "DELETE FROM otel_logs_and_spans"] {
+            let plan = state.create_logical_plan(&format!("{op} WHERE project_id = 'test_project' AND name = 'Bob'")).await?;
+            let before = SCAN_LATENCY.total();
+            let physical = state.create_physical_plan(&plan).await?;
+            assert_eq!(SCAN_LATENCY.total(), before);
+            assert!(physical.children().is_empty());
+            assert_eq!(physical.schema().as_ref(), plan.schema().as_arrow());
+
+            let unscoped = state.create_logical_plan(&format!("{op} WHERE name = 'Bob'")).await?;
+            let err = state.create_physical_plan(&unscoped).await.unwrap_err();
+            assert!(err.to_string().contains("project_id"), "{err}");
+        }
+        Ok(())
+    }
+
     /// The superseded buffered version is dropped right after the append:
     /// 3 seeds + 1 new version − 1 retracted = 3 raw buffered rows, so the
     /// flush writes ONE copy of the updated row. (Skipping the retraction

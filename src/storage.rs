@@ -3138,9 +3138,9 @@ pub fn store_snapshot(dir: &std::path::Path, table_url: &str, state: &DeltaTable
     let write = || -> anyhow::Result<()> {
         fs::create_dir_all(dir)?;
         let tmp = path.with_extension("tmp");
-        let mut enc = zstd::Encoder::new(fs::File::create(&tmp)?, 3)?;
+        let mut enc = std::io::BufWriter::new(zstd::Encoder::new(fs::File::create(&tmp)?, 3)?);
         serde_json::to_writer(&mut enc, &(FORMAT_VERSION, table_url, state))?;
-        enc.finish()?.sync_all()?;
+        enc.into_inner().map_err(std::io::IntoInnerError::into_error)?.finish()?.sync_all()?;
         fs::rename(&tmp, &path)?;
         Ok(())
     };
@@ -3156,7 +3156,7 @@ pub fn store_snapshot(dir: &std::path::Path, table_url: &str, state: &DeltaTable
 pub fn load_snapshot(dir: &std::path::Path, table_url: &str) -> Option<DeltaTableState> {
     let path = path_for(dir, table_url);
     let reader = zstd::Decoder::new(fs::File::open(&path).ok()?).ok()?;
-    match serde_json::from_reader::<_, (u32, String, DeltaTableState)>(reader) {
+    match serde_json::from_reader::<_, (u32, String, DeltaTableState)>(std::io::BufReader::new(reader)) {
         Ok((FORMAT_VERSION, url, state)) if url == table_url => {
             debug!("Restored delta snapshot for {table_url} at version {}", state.version());
             Some(state)
@@ -3269,6 +3269,12 @@ mod snapshot_cache_tests {
 
         // A wrong table url must miss, not mis-restore.
         assert!(load_snapshot(dir.path(), "memory:///other_tbl").is_none());
+
+        let path = path_for(dir.path(), url.as_str());
+        let file = fs::OpenOptions::new().write(true).open(&path)?;
+        file.set_len(file.metadata()?.len() / 2)?;
+        assert!(load_snapshot(dir.path(), url.as_str()).is_none());
+        assert!(!path.exists(), "a truncated cache must not poison the next recovery");
         Ok(())
     }
 }

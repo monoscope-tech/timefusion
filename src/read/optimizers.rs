@@ -684,24 +684,17 @@ impl AnalyzerRule for VariantJsonAccessorPeephole {
     }
 }
 
+fn call<'a>(expr: &'a Expr, name: &str) -> Option<&'a ScalarFunction> {
+    match peel_alias(expr) {
+        Expr::ScalarFunction(sf) if sf.func.name() == name => Some(sf),
+        _ => None,
+    }
+}
+
 /// The Variant-native equivalent of a `json_as_text` over `variant_to_json`,
 /// or None when the shape is not one of the provably equivalent cases.
 fn variant_native_extraction(expr: &Expr) -> Option<Expr> {
     use crate::read::functions::{PathComponent, build_variant_path, extract_path_component, json_to_pg_text_udf, variant_get_udf};
-
-    fn peel(expr: &Expr) -> &Expr {
-        match expr {
-            Expr::Alias(alias) => peel(&alias.expr),
-            other => other,
-        }
-    }
-    // The JSON planner alias-wraps every node it plans, so peel at each step.
-    fn call<'a>(expr: &'a Expr, name: &str) -> Option<&'a ScalarFunction> {
-        match peel(expr) {
-            Expr::ScalarFunction(sf) if sf.func.name() == name => Some(sf),
-            _ => None,
-        }
-    }
 
     let (mut node, mut path) = {
         let sf = call(expr, "json_as_text")?;
@@ -941,19 +934,19 @@ use datafusion::{
 };
 
 use crate::tantivy::{
-    DEFAULT_TOKENIZER, NGRAM3_TOKENIZER, RAW_TOKENIZER,
+    NGRAM3_TOKENIZER, RAW_TOKENIZER,
     udf::{NGRAM_MIN_QUERY_LEN, RoutingHintUdf, classify_like_pattern, is_eq_term_safe, is_search_predicate, regex_required_words},
 };
 
 /// Per-column index facts: the resolved tokenizer, and the text the index holds.
 type IndexedCol = (&'static str, Stored);
 
-/// What an index's text is for its column: the string itself, a Variant's canonical JSON
-/// (`variant_to_json`), or a rendering no SQL expression reproduces.
+/// Text representation used at index time.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Stored {
     Text,
     VariantJson,
+    VariantKv,
     Other,
 }
 type IndexedCols = HashMap<String, IndexedCol>;
@@ -1122,6 +1115,38 @@ fn match_indexed_predicate(expr: &Expr, indexed_columns: &IndexedCols, allow_eq:
     }
 }
 
+/// A direct Variant ->> lookup. Leave casts and computed values to the residual.
+pub(crate) fn variant_equality(expr: &Expr) -> Option<(&str, &Expr)> {
+    let Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) = expr else { return None };
+    let (lookup, value) = match (&**left, &**right) {
+        (lookup, value @ (Expr::Literal(..) | Expr::Placeholder(_))) | (value @ (Expr::Literal(..) | Expr::Placeholder(_)), lookup) => (lookup, value),
+        _ => return None,
+    };
+    let [json] = call(lookup, "json_to_pg_text")?.args.as_slice() else { return None };
+    let mut leaf = call(json, "variant_to_json")?.args.first()?;
+    loop {
+        let [base, _] = call(leaf, "variant_get").or_else(|| call(leaf, "variant_get_step"))?.args.as_slice() else { return None };
+        if let Expr::Column(c) = peel_alias(base) {
+            return Some((&c.name, value));
+        }
+        leaf = base;
+    }
+}
+
+/// A string leaf is present verbatim in the flattened index. Grams from other keys
+/// can add candidates. The original SQL checks the path and case.
+pub(crate) fn variant_needle(table: &str, expr: &Expr) -> Option<crate::tantivy::udf::PredNode> {
+    use crate::tantivy::udf::{PredNode, TextMatchPred};
+    let (column, Expr::Literal(value, _)) = variant_equality(expr)? else { return None };
+    let query = utf8_scalar(value)?;
+    let &(NGRAM3_TOKENIZER, Stored::VariantKv) = indexed_columns_for(table)?.get(column)? else { return None };
+    // Exclude JSON containers and numbers, whose rendering can change during flattening.
+    ((NGRAM_MIN_QUERY_LEN..=128).contains(&query.len())
+        && query.parse::<f64>().is_err()
+        && query.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/')))
+    .then(|| PredNode::Leaf(TextMatchPred { column: column.into(), query: query.clone() }))
+}
+
 /// The indexed column `e` reads as exactly the text its index holds, with its tokenizer:
 /// a string column under value-preserving string casts, or a JSON-indexed Variant read as
 /// text. This rule runs before `coerce_variant_value_positions`, which lowers every text
@@ -1178,14 +1203,11 @@ fn indexed_columns_for(table: &str) -> Option<&'static IndexedCols> {
                             if cfg.list_mode == crate::schema::TantivyListMode::Elements {
                                 return None; // exact membership has a separate route
                             }
-                            let tok = match cfg.tokenizer.as_deref() {
-                                Some(RAW_TOKENIZER) => RAW_TOKENIZER,
-                                Some(DEFAULT_TOKENIZER) => DEFAULT_TOKENIZER,
-                                _ => NGRAM3_TOKENIZER,
-                            };
+                            let tok = crate::tantivy::canonical_tokenizer(cfg);
                             let stored = match f.data_type.as_str() {
                                 "Utf8" | "LargeUtf8" | "Utf8View" => Stored::Text,
-                                "Variant" if cfg.flatten.as_deref() != Some("kv") => Stored::VariantJson,
+                                "Variant" if cfg.flatten.as_deref() == Some("kv") => Stored::VariantKv,
+                                "Variant" => Stored::VariantJson,
                                 _ => Stored::Other,
                             };
                             Some((f.name.clone(), (tok, stored)))
