@@ -953,9 +953,20 @@ impl ProjectRoutingTable {
         // drop valid rows); the MemBuffer side prefilters under its own bucket lock. The tree
         // comes from the unstripped filters: mutable predicates must be detected, and a Variant
         // column's `text_match` never reaches the legs.
-        let text = crate::tantivy::udf::collect_text_match_tree(&self.apply_time_series_optimizations(routed_filters));
-        let use_kv = text.is_none() && self.database.config.tantivy.route_equality() && mutable.is_some();
-        let text_match_tree = if use_kv { routed_filters.iter().find_map(|f| crate::read::optimizers::variant_needle(&self.table_name, f)) } else { text };
+        use crate::tantivy::udf::{PredNode, collect_text_match_tree};
+        let text = collect_text_match_tree(&self.apply_time_series_optimizations(routed_filters));
+        let variant = if mutable.is_some() && self.database.config.tantivy.route_equality() {
+            routed_filters.iter().find_map(|f| crate::read::optimizers::variant_needle(&self.table_name, f))
+        } else {
+            None
+        };
+        // Top-level filters are conjunctive. A common raw term like kind='SERVER'
+        // alone can match nearly every row and hide a selective JSON equality.
+        let variant_only = text.is_none();
+        let text_match_tree = match (text, variant) {
+            (Some(a), Some(b)) => Some(PredNode::And(vec![a, b])),
+            (a, b) => a.or(b),
+        };
         // Query [lo,hi] timestamp window, shared by the tantivy prefilter and the skip-delta
         // watermark check below.
         let query_time_range = filters_time_range(&optimized_filters);
@@ -1001,7 +1012,7 @@ impl ProjectRoutingTable {
             let mut min_sel_pct = tcfg.prefilter_min_selectivity_pct() as u64;
             // Dense attribute lists cost more to materialize than reading a
             // recent page directly. Reuse the refusal cache for wider windows.
-            if use_kv && matches!(tree, crate::tantivy::udf::PredNode::Or(_)) {
+            if variant_only && matches!(tree, PredNode::Or(_)) {
                 max_hits = max_hits.min(1024);
                 min_sel_pct = min_sel_pct.min(1);
             }
@@ -1015,7 +1026,7 @@ impl ProjectRoutingTable {
             };
             // Attribute equality uses the trigram dictionary. Raw trace IDs
             // still need the wider window to pay for their term dictionary.
-            if query_time_range.is_some_and(|(lo, hi)| hi.saturating_sub(lo) < if use_kv { 900_000_000 } else { PREFILTER_WINDOW_US }) {
+            if query_time_range.is_some_and(|(lo, hi)| hi.saturating_sub(lo) < if variant_only { 900_000_000 } else { PREFILTER_WINDOW_US }) {
                 skip("narrow_window")
             } else {
                 // ONE pass over the in-window index set: the predicate tree compiles to a single
