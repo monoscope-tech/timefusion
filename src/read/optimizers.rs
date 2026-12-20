@@ -1107,11 +1107,15 @@ fn match_indexed_predicate(expr: &Expr, indexed_columns: &IndexedCols, allow_eq:
         // set is a superset of both. Only PLAIN substrings route.
         Expr::BinaryExpr(BinaryExpr { left, op: Operator::RegexMatch | Operator::RegexIMatch, right }) => {
             let (c, tok) = indexed_text(left, indexed_columns)?;
-            let Expr::Literal(s, _) = right.as_ref() else { return None };
-            (tok == NGRAM3_TOKENIZER)
-                .then(|| regex_required_words(utf8_scalar(s)?).filter(|q| q.chars().count() >= NGRAM_MIN_QUERY_LEN))
-                .flatten()
-                .map(|q| (c.name.clone(), Route::Ready(q)))
+            if tok != NGRAM3_TOKENIZER {
+                return None;
+            }
+            let route = match right.as_ref() {
+                Expr::Literal(s, _) => Route::Ready(regex_required_words(utf8_scalar(s)?)?),
+                Expr::Placeholder(_) => Route::Deferred { rhs: right.as_ref().clone(), kind: "regex".into() },
+                _ => return None,
+            };
+            Some((c.name.clone(), route))
         }
         _ => None,
     }

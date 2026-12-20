@@ -96,8 +96,8 @@ const REGEX_META: &str = ".^$*+?()[]{}|\\";
 ///
 /// `\X` unescapes to `X` only for X in [`REGEX_META`]; any other escape (`\d`,
 /// `\y`, `\w`, …) is a class/assertion and bails, as do unescaped
-/// metacharacters (including the anchors `^`/`$`). The decoded literal must
-/// also survive tantivy's `QueryParser` unchanged ([`is_tantivy_safe_term_char`]).
+/// metacharacters (including the anchors `^`/`$`). Trigram searches go directly
+/// to the analyzer, so a literal colon cannot select a field.
 pub fn regex_literal_substring(pat: &str) -> Option<String> {
     let mut it = pat.chars();
     let out = std::iter::from_fn(move || {
@@ -109,7 +109,7 @@ pub fn regex_literal_substring(pat: &str) -> Option<String> {
                 c if REGEX_META.contains(c) => None,
                 c => Some(c),
             }
-            .filter(|c| is_tantivy_safe_term_char(*c)),
+            .filter(|c| *c == ':' || is_tantivy_safe_term_char(*c)),
         )
     })
     .collect::<Option<String>>()?;
@@ -337,7 +337,10 @@ pub fn extract_text_match(expr: &datafusion::logical_expr::Expr) -> Option<TextM
     let query = match sf.args.as_slice() {
         [_, q] => utf8_lit(q)?,
         // a `$N` still un-substituted fails `utf8_lit` → opaque
-        [_, value, kind] => classify_deferred(&utf8_lit(kind)?, &utf8_lit(value)?)?,
+        [_, value, kind] => match (sf.func.name(), utf8_lit(kind)?.as_str(), utf8_lit(value)?) {
+            (ROUTING_HINT_NAME, "regex", value) => regex_required_words(&value)?,
+            (_, kind, value) => classify_deferred(kind, &value)?,
+        },
         _ => return None,
     };
     Some(TextMatchPred { column: c.name.clone(), query })
