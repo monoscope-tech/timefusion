@@ -33,7 +33,7 @@ regex = "1.11.1"
 # push, which busts cargo-chef's recipe.json and forces a full dependency
 # recompile in CI. Bump deliberately to pick up fork changes:
 #   cargo update -p deltalake --precise <new-sha>   (then update this rev)
-deltalake = { git = "https://github.com/tonyalaribe/delta-rs-timefusion.git", rev = "c0301511ef7197d0cfc0e141e874fd5bcfb10769", features = [
+deltalake = { git = "https://github.com/tonyalaribe/delta-rs-timefusion.git", rev = "5b04d2291bd5e95fecc69cbe66bcc0448294afa8", features = [
   "datafusion",
   "s3",
 ] }

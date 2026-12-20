@@ -3251,7 +3251,7 @@ async fn a_pruned_to_nothing_delta_scan_does_not_panic() -> Result<()> {
 #[tokio::test]
 async fn dv_window_filters_before_read_dedup() -> Result<()> {
     let (db, project_id) = buffered_db("dv_window_filter").await?;
-    let ts = (chrono::Utc::now() - chrono::Duration::hours(3)).timestamp_micros();
+    let ts = hours_ago(3).div_euclid(60_000_000) * 60_000_000;
     write_to(&db, "mor_dormant", &project_id, (0..30).map(|i| mor_row(&format!("k{i}"), "v", &project_id, ts + i * 1_000_000, None)).collect(), true).await?;
     let mut ctx = Arc::clone(&db).create_session_context();
     db.setup_session_context(&mut ctx)?;
@@ -3264,6 +3264,8 @@ async fn dv_window_filters_before_read_dedup() -> Result<()> {
     let at = |offset: i64| chrono::DateTime::<chrono::Utc>::from_timestamp_micros(ts + offset * 1_000_000).unwrap().format("%Y-%m-%d %H:%M:%S%.f").to_string();
     let sql = format!("SELECT id FROM mor_dormant WHERE project_id = '{project_id}' AND timestamp >= '{}' AND timestamp < '{}'", at(10), at(15));
     let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+    let scan = rendered(&plan);
+    assert!(scan.contains(" predicate=") && scan.contains("__tf_dv_position"), "masked scan lost Parquet pushdown: {scan}");
     let batches = datafusion::physical_plan::collect(plan.clone(), ctx.task_ctx()).await?;
     let mut ids = col0_strings(&batches);
     ids.sort();
