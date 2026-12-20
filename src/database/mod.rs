@@ -4386,7 +4386,9 @@ impl Database {
                         .with_columns(schema.columns().unwrap_or_default())
                         .with_partition_columns(schema.partitions.clone())
                         .with_storage_options(storage_options.clone())
-                        .with_commit_properties(base_commit_properties())
+                        // Retrying CREATE past version zero replaces the winner's table ID
+                        // and strands its WAL receipts. Load the winner below instead.
+                        .with_commit_properties(base_commit_properties().with_max_retries(0))
                         .with_configuration(config)
                         .await
                     {

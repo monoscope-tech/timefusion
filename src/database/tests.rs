@@ -12240,11 +12240,8 @@ async fn cancelling_maintenance_keeps_its_runtime_until_tracked_work_drains() ->
     Ok(())
 }
 
-/// Concurrent first resolutions of one table each run CREATE. A loser is
-/// conflict-checked against the winner's version 0 and fails with "Protocol
-/// changed", which must resolve to loading the winner's table, not an error.
-/// Separate `Database` instances on purpose: one instance serializes its loads,
-/// so its resolvers rarely reach CREATE concurrently and the guard goes vacuous.
+/// Independent creators must adopt version zero. Retrying CREATE as a later
+/// commit changes the table ID and strands already acknowledged WAL receipts.
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_first_create_of_a_table_all_resolve() -> Result<()> {
     let cfg = create_test_config("concurrent-create");
@@ -12266,6 +12263,11 @@ async fn concurrent_first_create_of_a_table_all_resolve() -> Result<()> {
     .await;
     let errs: Vec<String> = results.into_iter().filter_map(|r| r.expect("join").err().map(|e| e.to_string())).collect();
     assert!(errs.is_empty(), "concurrent creates failed: {errs:?}");
+    for name in names {
+        let table = dbs[0].get_or_create_unified_table(&name).await?;
+        let log = table.read().await.log_store();
+        assert_eq!(log.get_latest_version(0).await?, 0, "another creator committed metadata for {name}");
+    }
     Ok(())
 }
 
