@@ -20,16 +20,22 @@ application hosts and the Access tunnel reach it, or set
 `PGWIRE_TLS_CERT_PATH` + `PGWIRE_TLS_KEY_PATH` so TimeFusion terminates TLS.
 Rotate `PGWIRE_PASSWORD` if 5432 was ever reachable from outside.
 
-The CapRover app does not publish a host-mode port. It exposes PGWire to the
-overlay network on TCP 5432. Apply `caprover-service-override.yml` as its
-Service Update Override. Forward deployments are start-first. Rollbacks are
-stop-first.
+The CapRover app exposes PGWire to the overlay on TCP 5432. The service
+override in `caprover-service-override.yml` records the production resource
+limits. Swarm uses **stop-first** for both updates and rollbacks. The stable
+proxy keeps the port but clients can lose access during the switch.
 
-The deployment workflow executes `FLUSH` and then leased `HANDOFF` before it
-submits an update. A replacement binds an unhealthy 57P03 responder, waits for
-the exclusive WAL-directory lock, and requests takeover. Only a drained
-predecessor honors that request. The proxy continues routing to the healthy
-old task until the new WAL owner reaches real PGWire readiness.
+The workflow calls `HANDOFF` before updating the service. This fences new
+writes and maintenance claims, waits for admitted writers and drains the
+finite tail while reads continue. A failed drain aborts deployment. If the
+orchestrator disappears, the five-minute lease reopens writes and claims
+unless shutdown or a newer lease owns the fence.
+
+The replacement requires the exclusive WAL lock. PGWire can return `57P03`
+until recovery finishes. Check the actual running image digest, WAL replay,
+the longest interval without a successful query (30 s budget) and the two-minute
+soak. A failed first task can leave Swarm reporting a paused update even when
+the replacement is serving. Check both the task history and client probes.
 
 The HAProxy configuration deployed in Docker config
 `timefusion-pgwire-proxy-v1` is recorded in `timefusion-pgwire-proxy.cfg`.

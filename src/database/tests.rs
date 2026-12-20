@@ -5548,6 +5548,7 @@ fn test_partition_batch_by_project_row_wise() {
         let ids = Int64Array::from(vec![1, 2, 3, 4]); // interleaved A/B/A + null→default
         let batch = RecordBatch::try_new(schema, vec![pid_col, Arc::new(ids)]).unwrap();
 
+        assert!(partition_projects(batch.clone(), None).is_err(), "rollup slices have no default tenant");
         // BTreeMap → deterministic sorted keys: A, B, default
         let parts = partition_batch_by_project(batch, "default").unwrap();
         let shape: Vec<(String, Vec<i64>)> = parts.iter().map(|(p, b)| (p.clone(), b.column(1).as_primitive::<Int64Type>().values().to_vec())).collect();
@@ -8772,36 +8773,36 @@ async fn session_contexts_share_one_memory_pool() -> Result<()> {
     Ok(())
 }
 
-/// A deploy handoff must be able to stop the maintenance lane GROWING, and the
-/// lane must come back if the handoff fails.
-///
-/// The drain waits up to four minutes for in-flight writers; under a saturated
-/// lane ordinary ingest writes take minutes and it never finishes. Three
-/// consecutive rollouts failed that way on 2026-09-21 — each one then leaving a
-/// mutating lease that blocked the next deploy for two hours.
-///
-/// The resume-on-drop half is the part worth pinning: a handoff that times out
-/// reopens write admission, and a lane left quiesced after that would be a
-/// permanent stall dressed as a safety feature.
 #[tokio::test]
 async fn a_deploy_handoff_can_quiesce_maintenance_and_the_lane_returns() -> Result<()> {
-    let db = Database::with_config(create_test_config("handoff-quiesce")).await?;
-    assert!(!db.maintenance_quiesced.load(std::sync::atomic::Ordering::Acquire), "a fresh database claims normally");
+    use std::sync::atomic::Ordering::Relaxed;
+    let cfg = create_test_config("handoff-quiesce");
+    let layer = Arc::new(test_layer(cfg.clone())?);
+    let db = Database::with_config(cfg).await?.with_buffered_layer(layer.clone());
+    let now = crate::support::now_micros();
+    db.maintenance_debt_planned_at.store(now, Relaxed);
+    db.tantivy_census_at.store(now, Relaxed);
+    let turns = || db.maintenance_schedule_cursor.load(Relaxed);
 
-    let quiesced = db.quiesce_maintenance();
-    assert!(db.maintenance_quiesced.load(std::sync::atomic::Ordering::Acquire), "the guard suspends claiming");
-    assert!(!db.run_maintenance_coordinator_once().await?, "a quiesced coordinator must report IDLE, so its workers park instead of spinning");
+    tokio::time::pause();
+    layer.prepare_deploy_handoff().await?;
+    assert!(layer.is_deploy_handoff_ready());
+    assert!(!db.run_maintenance_coordinator_once().await?);
+    assert_eq!(turns(), 0);
 
-    drop(quiesced);
-    assert!(
-        !db.maintenance_quiesced.load(std::sync::atomic::Ordering::Acquire),
-        "a failed handoff must resume the lane, exactly as it reopens write admission"
-    );
-
-    // And the success path keeps it suspended: the replacement owns writes from
-    // that point, so this process must not compact partitions it has handed over.
-    db.quiesce_maintenance().hold_until_exit();
-    assert!(db.maintenance_quiesced.load(std::sync::atomic::Ordering::Acquire), "a completed handoff holds the lane down until exit");
+    tokio::task::yield_now().await;
+    let half_lease = std::time::Duration::from_secs(151);
+    tokio::time::advance(half_lease).await;
+    layer.prepare_deploy_handoff().await?;
+    tokio::task::yield_now().await;
+    tokio::time::advance(half_lease).await;
+    tokio::task::yield_now().await;
+    assert!(layer.is_deploy_handoff_ready(), "the old timer cannot release a newer fence");
+    tokio::time::advance(half_lease).await;
+    tokio::task::yield_now().await;
+    assert!(!layer.writes_fenced());
+    db.run_maintenance_coordinator_once().await?;
+    assert_eq!(turns(), 1, "an expired lease must resume maintenance with writes");
     Ok(())
 }
 
@@ -8811,8 +8812,9 @@ async fn a_deploy_handoff_can_quiesce_maintenance_and_the_lane_returns() -> Resu
 /// untouched for whoever can.
 #[tokio::test]
 async fn a_packing_unit_never_claims_a_slot_it_cannot_start() -> Result<()> {
-    use crate::maintenance_coordinator::{Operation, TaskKey, TaskState, TimeSlice};
-    let db = Database::with_config(create_test_config("light-permit-preclaim")).await?;
+    use crate::maintenance_coordinator::{AdmissionController, MAX_DECODED_BYTES, Operation, Resources, TaskKey, TaskState, TimeSlice};
+    let mut db = Database::with_config(create_test_config("light-permit-preclaim")).await?;
+    db.maintenance_admission = AdmissionController::with_decoded_capacity(6, 6, u64::MAX, u64::MAX, 256, 256);
     let project = format!("permit_{}", uuid::Uuid::new_v4().simple());
     let day_start = midnight_micros((Utc::now() - chrono::Duration::days(3)).date_naive());
     let key = TaskKey {
@@ -8822,7 +8824,7 @@ async fn a_packing_unit_never_claims_a_slot_it_cannot_start() -> Result<()> {
         slice: TimeSlice::new(day_start, day_start + crate::maintenance_coordinator::DAY_MICROS)?,
         operation: Operation::SealedConsolidation,
     };
-    db.maintenance_tasks.lock().unwrap().enqueue(key.clone(), 0, 1024, 0);
+    db.maintenance_tasks.lock().unwrap().enqueue(key.clone(), 0, MAX_DECODED_BYTES, 0);
 
     // Every light-rewrite permit taken.
     let held = Arc::clone(&db.light_rewrite_sem).acquire_many_owned(db.light_rewrite_sem.available_permits() as u32).await?;
@@ -8836,9 +8838,17 @@ async fn a_packing_unit_never_claims_a_slot_it_cannot_start() -> Result<()> {
     assert_eq!(state, Some(TaskState::Pending), "the unit must stay claimable rather than burn a deadline waiting for a permit");
     assert_eq!(attempts, Some(0), "queueing is not an attempt — inflating it feeds the unit to abandon_running's bisect and its >=900s floor");
 
-    // And with a permit free, the same turn does claim it.
     drop(held);
-    assert!(db.run_coordinator_compaction_once(Operation::SealedConsolidation).await?, "the refusal must be the permit, not the queue being empty");
+    let cpu = db.maintenance_admission.try_acquire(Resources { cpu: 3, ..Default::default() }).unwrap();
+    // Of six tokens, two are reserved for rollups. A small job can still use the last one.
+    assert!(!db.run_coordinator_compaction_once(key.operation).await?);
+    let small = TaskKey { project_id: format!("z{project}"), ..key.clone() };
+    db.journal().enqueue(small.clone(), 0, 1024, 0);
+    assert!(db.run_coordinator_compaction_once(key.operation).await?);
+    assert_eq!(db.journal().attempts(&key), 0);
+    assert!(!db.run_coordinator_compaction_once(key.operation).await?);
+    drop(cpu);
+    assert!(db.run_coordinator_compaction_once(key.operation).await?, "an oversized job runs alone as soon as the lane drains");
     Ok(())
 }
 
@@ -12230,11 +12240,8 @@ async fn cancelling_maintenance_keeps_its_runtime_until_tracked_work_drains() ->
     Ok(())
 }
 
-/// Concurrent first resolutions of one table each run CREATE. A loser is
-/// conflict-checked against the winner's version 0 and fails with "Protocol
-/// changed", which must resolve to loading the winner's table, not an error.
-/// Separate `Database` instances on purpose: one instance serializes its loads,
-/// so its resolvers rarely reach CREATE concurrently and the guard goes vacuous.
+/// Independent creators must adopt version zero. Retrying CREATE as a later
+/// commit changes the table ID and strands already acknowledged WAL receipts.
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_first_create_of_a_table_all_resolve() -> Result<()> {
     let cfg = create_test_config("concurrent-create");
@@ -12256,6 +12263,11 @@ async fn concurrent_first_create_of_a_table_all_resolve() -> Result<()> {
     .await;
     let errs: Vec<String> = results.into_iter().filter_map(|r| r.expect("join").err().map(|e| e.to_string())).collect();
     assert!(errs.is_empty(), "concurrent creates failed: {errs:?}");
+    for name in names {
+        let table = dbs[0].get_or_create_unified_table(&name).await?;
+        let log = table.read().await.log_store();
+        assert_eq!(log.get_latest_version(0).await?, 0, "another creator committed metadata for {name}");
+    }
     Ok(())
 }
 

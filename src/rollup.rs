@@ -340,8 +340,14 @@ fn generated_bucket_id(bucket: i64, grain: i64, generation: &str, dimensions: &[
 pub fn to_rollup_batches(
     spec: &RollupSpec, source: &str, project_id: &str, date: &str, generation: &str, aggregated: &[arrow::record_batch::RecordBatch],
 ) -> anyhow::Result<Vec<arrow::record_batch::RecordBatch>> {
+    shape_batches(spec, source, project_id, date, generation, aggregated, false)
+}
+
+fn shape_batches(
+    spec: &RollupSpec, source: &str, project_id: &str, date: &str, generation: &str, aggregated: &[arrow::record_batch::RecordBatch], merged: bool,
+) -> anyhow::Result<Vec<arrow::record_batch::RecordBatch>> {
     use arrow::{
-        array::{Array, ArrayRef, BooleanArray, Date32Array, StringArray, TimestampMicrosecondArray},
+        array::{Array, ArrayRef, Date32Array, StringViewBuilder, TimestampMicrosecondArray},
         compute::kernels::cast::cast,
         datatypes::DataType,
     };
@@ -363,39 +369,42 @@ pub fn to_rollup_batches(
             let rows = batch.num_rows();
             let timestamp = batch.column_by_name("timestamp").ok_or_else(|| anyhow::anyhow!("rollup aggregate is missing timestamp"))?;
             let timestamp = cast(timestamp, &DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, Some("UTC".into())))?;
-            let timestamp = timestamp
+            let timestamps = timestamp
                 .as_any()
                 .downcast_ref::<TimestampMicrosecondArray>()
                 .ok_or_else(|| anyhow::anyhow!("rollup aggregate timestamp cannot cast to microseconds"))?;
-            let timestamps =
-                timestamp.iter().map(|value| value.ok_or_else(|| anyhow::anyhow!("rollup aggregate timestamp is null"))).collect::<anyhow::Result<Vec<_>>>()?;
+            anyhow::ensure!(timestamps.null_count() == 0, "rollup aggregate timestamp is null");
             let dimension_columns = spec
                 .dimensions
                 .iter()
-                .map(|name| batch.column_by_name(name).ok_or_else(|| anyhow::anyhow!("rollup aggregate is missing dimension `{name}`")))
-                .collect::<anyhow::Result<Vec<&ArrayRef>>>()?;
-            let ids = (0..rows)
-                .map(|row| {
-                    let values = dimension_columns.iter().map(|column| ScalarValue::try_from_array(column, row)).collect::<DFResult<Vec<_>>>()?;
-                    Ok(generated_bucket_id(timestamps[row], grain, generation, &values))
+                .map(|name| -> anyhow::Result<_> {
+                    let col = batch.column_by_name(name).ok_or_else(|| anyhow::anyhow!("rollup aggregate is missing dimension `{name}`"))?;
+                    // Bucket ids include the Arrow type. Skipping the merge must preserve its target-schema cast.
+                    Ok(if merged { cast(col, schema.field_with_name(name)?.data_type())? } else { Arc::clone(col) })
                 })
-                .collect::<DFResult<Vec<_>>>()?;
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let mut ids = StringViewBuilder::with_capacity(rows);
+            for row in 0..rows {
+                let values = dimension_columns.iter().map(|column| ScalarValue::try_from_array(column, row)).collect::<DFResult<Vec<_>>>()?;
+                ids.append_value(generated_bucket_id(timestamps.value(row), grain, generation, &values));
+            }
 
             let columns = schema
                 .fields()
                 .iter()
                 .map(|field| -> anyhow::Result<ArrayRef> {
                     let array: ArrayRef = match field.name().as_str() {
-                        "project_id" => Arc::new(StringArray::from(vec![Some(project_id); rows])),
-                        "timestamp" => Arc::new(TimestampMicrosecondArray::from(timestamps.clone()).with_timezone("UTC")),
-                        "date" => Arc::new(Date32Array::from(vec![date_days; rows])),
-                        "id" => Arc::new(StringArray::from(ids.clone())),
-                        "updated_at" => Arc::new(TimestampMicrosecondArray::from(vec![now; rows]).with_timezone("UTC")),
-                        "deleted" => Arc::new(BooleanArray::from(vec![Some(false); rows])),
-                        "rollup_generation" => Arc::new(StringArray::from(vec![Some(generation); rows])),
-                        name if spec.dimensions.iter().any(|dimension| dimension == name) || spec.measures.iter().any(|measure| measure.name == name) => {
+                        "project_id" => ScalarValue::new_utf8view(project_id).to_array_of_size(rows)?,
+                        "timestamp" => Arc::clone(&timestamp),
+                        "date" => Arc::new(Date32Array::from_value(date_days, rows)),
+                        "id" => Arc::new(ids.finish()),
+                        "updated_at" => Arc::new(TimestampMicrosecondArray::from_value(now, rows).with_timezone("UTC")),
+                        "deleted" => ScalarValue::Boolean(Some(false)).to_array_of_size(rows)?,
+                        "rollup_generation" => ScalarValue::new_utf8view(generation).to_array_of_size(rows)?,
+                        name if spec.measures.iter().any(|measure| measure.name == name) => {
                             batch.column_by_name(name).cloned().ok_or_else(|| anyhow::anyhow!("rollup aggregate is missing `{name}`"))?
                         }
+                        name if let Some(i) = spec.dimensions.iter().position(|dimension| dimension == name) => Arc::clone(&dimension_columns[i]),
                         name => anyhow::bail!("generated rollup schema has unsupported field `{name}`"),
                     };
                     Ok(if array.data_type() == field.data_type() { array } else { cast(&array, field.data_type())? })
@@ -410,34 +419,14 @@ pub fn to_rollup_batches(
 /// with its own generation. The aggregate must retain `project_id` as a group
 /// key; synthesizing it from the cohort request would mix tenant identities.
 pub(crate) fn to_rollup_batches_by_project(
-    spec: &RollupSpec, source: &str, date: &str, generations: &HashMap<String, String>, aggregated: &[arrow::record_batch::RecordBatch],
+    spec: &RollupSpec, source: &str, date: &str, generations: &HashMap<String, String>, aggregated: &[arrow::record_batch::RecordBatch], merged: bool,
 ) -> anyhow::Result<HashMap<String, Vec<arrow::record_batch::RecordBatch>>> {
-    use arrow::{
-        array::{Array, StringArray},
-        compute::cast,
-        datatypes::DataType,
-    };
-
     let mut grouped: HashMap<String, Vec<arrow::record_batch::RecordBatch>> = HashMap::new();
-    for batch in aggregated.iter().filter(|batch| batch.num_rows() > 0) {
-        let projects = batch.column_by_name("project_id").ok_or_else(|| anyhow::anyhow!("cohort aggregate is missing project_id"))?;
-        let projects = cast(projects, &DataType::Utf8)?;
-        let projects = projects.as_any().downcast_ref::<StringArray>().ok_or_else(|| anyhow::anyhow!("cohort project_id cannot cast to Utf8"))?;
-        let rows_by_project: HashMap<&str, Vec<u32>> = (0..batch.num_rows())
-            .map(|row| match projects.is_null(row) {
-                true => Err(anyhow::anyhow!("cohort aggregate project_id is null")),
-                false => Ok((projects.value(row), u32::try_from(row)?)),
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?
-            .into_iter()
-            .into_group_map();
-        for (project_id, rows) in rows_by_project {
-            let indices = arrow::array::UInt32Array::from(rows);
-            let columns = batch.columns().iter().map(|column| arrow::compute::take(column, &indices, None)).collect::<arrow::error::Result<Vec<_>>>()?;
-            let slice = arrow::record_batch::RecordBatch::try_new(batch.schema(), columns)?;
-            let generation = generations.get(project_id).ok_or_else(|| anyhow::anyhow!("cohort output contains unexpected project `{project_id}`"))?;
-            let shaped = to_rollup_batches(spec, source, project_id, date, generation, &[slice])?;
-            grouped.entry(project_id.to_string()).or_default().extend(shaped);
+    for batch in aggregated {
+        for (project, slice) in crate::database::partition_projects(batch.clone(), None)? {
+            let generation = generations.get(&project).ok_or_else(|| anyhow::anyhow!("cohort output contains unexpected project `{project}`"))?;
+            let shaped = shape_batches(spec, source, &project, date, generation, &[slice], merged)?;
+            grouped.entry(project).or_default().extend(shaped);
         }
     }
     Ok(grouped)
@@ -1070,6 +1059,28 @@ fn held_measures(spec: &RollupSpec, held: Option<&HashSet<String>>) -> HashSet<S
 pub(crate) fn measures_short<'a>(spec: &RollupSpec, held: Option<&HashSet<String>>, mut wanted: impl Iterator<Item = &'a String>) -> bool {
     let held = held_measures(spec, held);
     wanted.any(|name| !held.contains(name))
+}
+
+/// A series key shared by both identities keeps all versions of a point and
+/// every point in its aggregate together. Other groups can cross shards and
+/// need a second aggregate over their partial states.
+pub(crate) fn slice_shards(source: &crate::schema::TableSchema, spec: &RollupSpec, derived: bool, shards: u64) -> (impl Iterator<Item = String>, bool) {
+    let has_series = |keys: &[String]| keys.iter().any(|key| key == "series_id");
+    let by_series = !derived && has_series(&source.dedup_keys) && has_series(&spec.dimensions);
+    let key = if by_series {
+        "series_id".to_owned()
+    } else {
+        let keys = if derived || source.dedup_keys.is_empty() {
+            ["project_id", "timestamp"].into_iter().chain(spec.dimensions.iter().map(String::as_str)).collect_vec()
+        } else {
+            source.dedup_keys.iter().map(String::as_str).collect_vec()
+        };
+        let columns = keys.into_iter().map(|name| format!("CAST({} AS VARCHAR)", quoted(name))).join(", ");
+        format!("concat_ws(chr(31), {columns})")
+    };
+    let predicates =
+        (0..shards).map(move |i| if shards == 1 { String::new() } else { format!(" AND hash_bucket(arrow_cast({key}, 'Utf8View'), {shards}) = {i}") });
+    (predicates, shards > 1 && !by_series)
 }
 
 /// The SELECT a rollup slice reads its input through, collapsing duplicates
@@ -3131,6 +3142,53 @@ mod tests {
         assert!(!undeduped.contains("__tf_rn"), "no dedup means a bare SELECT; this is the shape that over-counted");
     }
 
+    #[tokio::test]
+    async fn series_shards_produce_complete_groups_after_winner_selection() -> anyhow::Result<()> {
+        use arrow::{array::AsArray, datatypes::Int64Type};
+        let source = crate::schema::get_schema("otel_metrics").expect("metrics");
+        let tier = |name| source.rollups.iter().find(|spec| spec.name.as_deref() == Some(name)).expect("tier");
+        let spec = tier("series_5m_v1");
+        assert!(slice_shards(source, tier("metrics_1m_v2"), false, 3).1);
+        assert!(slice_shards(source, spec, true, 3).1);
+        let (predicates, merge) = slice_shards(source, spec, false, 3);
+        assert!(!merge);
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.register_udf(crate::read::functions::hash_bucket_udf());
+        let points = ctx
+            .sql(
+                "SELECT 'p' AS project_id, DATE '1970-01-01' AS date, to_timestamp_micros(ts) AS timestamp, \
+            'requests' AS metric_name, CAST(i AS VARCHAR) AS series_id, 'DELTA' AS aggregation_temporality, value, updated_at, deleted \
+            FROM generate_series(1, 64) AS ids(i) CROSS JOIN (VALUES (1, 999, 1, false), (1, 4, 2, false), \
+            (2, 123, 1, false), (2, 0, 2, true), (3, 5, 1, false)) v(ts, value, updated_at, deleted)",
+            )
+            .await?
+            .collect()
+            .await?;
+        let present = points[0].schema().fields().iter().map(|field| field.name().clone()).collect();
+        ctx.register_table("points", std::sync::Arc::new(datafusion::datasource::MemTable::try_new(points[0].schema(), vec![points])?))?;
+        let range = (0, 300_000_000);
+        let sql = build_cohort_sql_range_mode(spec, "winners", &["p".into()], "1970-01-01", range, false)?;
+        let mut partials = Vec::new();
+        for (i, predicate) in predicates.enumerate() {
+            let dedup = SliceDedup { keys: &source.dedup_keys, tiebreak: source.dedup_tiebreak.as_deref(), tombstone: source.tombstone_column.as_deref() };
+            let input = slice_input_sql(source, SliceInput::Deduplicate(dedup), "points", "p", range, &predicate, Some(&present));
+            partials.push(format!("SELECT {i} AS shard, * FROM (WITH winners AS ({input}) {sql})"));
+        }
+        let check = format!(
+            "SELECT count(*), count(DISTINCT series_id), count(DISTINCT shard), \
+            count(*) FILTER (WHERE value_first = 4 AND value_sum = 9 AND value_max = 5) FROM ({})",
+            partials.join(" UNION ALL ")
+        );
+        let result = ctx.sql(&check).await?.collect().await?;
+        assert_eq!(result[0].columns().iter().map(|c| c.as_primitive::<Int64Type>().value(0)).collect_vec(), [64, 64, 3, 64]);
+        let aggregate = ctx.sql(&partials[0]).await?.collect().await?;
+        let generations = HashMap::from([("p".to_owned(), "gen".to_owned())]);
+        let direct = to_rollup_batches_by_project(spec, "otel_metrics", "1970-01-01", &generations, &aggregate, true)?;
+        let merged = to_rollup_batches_by_project(spec, "otel_metrics", "1970-01-01", &generations, &direct["p"], false)?;
+        assert_eq!(direct["p"][0].column_by_name("id"), merged["p"][0].column_by_name("id"), "bucket ids must survive the target-schema cast");
+        Ok(())
+    }
+
     #[test_case::test_case(true ; "winning tombstones remain filtered")]
     #[test_case::test_case(false ; "legacy input without tombstone column")]
     #[tokio::test]
@@ -5174,7 +5232,12 @@ mod tests {
         let input = aggregate_batch(&spec, Some(&["project-b", "project-a"]), &[(2_000_000, "b", &[2_u8][..], 2), (1_000_000, "a", &[1_u8][..], 1)]);
         let generations =
             std::collections::HashMap::from([("project-a".to_string(), "generation-a".to_string()), ("project-b".to_string(), "generation-b".to_string())]);
-        let output = to_rollup_batches_by_project(&spec, SOURCE, "1970-01-01", &generations, &[input]).expect("shape cohort");
+        let mut columns = input.columns().to_vec();
+        let col = input.schema().index_of("project_id").unwrap();
+        columns[col] = arrow::compute::cast(&columns[col], &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8))).unwrap();
+        let input = RecordBatch::try_from_iter(input.schema().fields().iter().map(|f| f.name().as_str()).zip(columns)).unwrap();
+        assert!(to_rollup_batches_by_project(&spec, SOURCE, "1970-01-01", &HashMap::new(), std::slice::from_ref(&input), false).is_err());
+        let output = to_rollup_batches_by_project(&spec, SOURCE, "1970-01-01", &generations, &[input], false).expect("shape cohort");
         for (project, generation) in [("project-a", "generation-a"), ("project-b", "generation-b")] {
             assert_eq!(utf8(&output[project][0], "project_id"), project);
             assert_eq!(utf8(&output[project][0], "rollup_generation"), generation);

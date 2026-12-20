@@ -2787,6 +2787,15 @@ impl Database {
     fn claim_coordinator_task(
         &self, selection: TaskSelection<'_>,
     ) -> Option<(crate::maintenance_coordinator::MaintenanceTask, Option<tokio::sync::OwnedSemaphorePermit>)> {
+        use crate::maintenance_coordinator::{AdmissionLane, Operation};
+        let budget = match selection {
+            TaskSelection::Next(Operation::BaseRollup | Operation::DerivedRollup) => self.maintenance_admission.claim_budget(AdmissionLane::Rollup),
+            TaskSelection::Next(_) => self.maintenance_admission.claim_budget(AdmissionLane::Other),
+            TaskSelection::Exact(_) => u32::MAX,
+        };
+        if budget == 0 {
+            return None;
+        }
         let permit = Arc::clone(&self.maintenance_quarantine_slots).try_acquire_owned().ok();
         let task = {
             // `claim_next` makes up to three full passes over the operation's task
@@ -2801,7 +2810,7 @@ impl Database {
             let mut journal = self.journal();
             let now = crate::support::now_micros();
             match selection {
-                TaskSelection::Next(operation) => journal.claim_next(operation, now, permit.is_some()),
+                TaskSelection::Next(operation) => journal.claim_next_with_cpu(operation, now, permit.is_some(), budget),
                 TaskSelection::Exact(key) => journal.claim_exact(key, now, permit.is_some()),
             }?
         };
@@ -2912,8 +2921,7 @@ impl Database {
         }
         // The unit's OWN size, not the fleet maximum: admission scales its ceiling by
         // pool occupancy, so always asking for `MAX_DECODED_BYTES` starves on a busy pool.
-        let clamped = estimated_bytes.clamp(1, MAX_DECODED_BYTES);
-        let request = Resources { cpu: Self::admission_cpu_cost(clamped), decoded_bytes: clamped, object_reads: 1, object_writes: 1, ..Resources::default() };
+        let request = Resources::rewrite(estimated_bytes);
         let Some(_permit) = self.maintenance_admission.try_acquire(request) else {
             // Deliberately NOT `resource_admission`: that reason makes `retry_or_split`
             // split the unit. The request is clamped, so a refusal means only "busy now".
@@ -3538,33 +3546,20 @@ impl Database {
         // computed over exactly this set.
         let materialized = crate::rollup::materialized_measures(spec, derived, &present_columns, &target_schema.schema_ref(), base_evidence.as_ref());
         let generation = crate::rollup::generation_id(spec, &key.source, &key.project_id, &date.to_string(), Some(&materialized));
-        let default_shard_keys = || ["project_id".to_owned(), "timestamp".to_owned()].into_iter().chain(spec.dimensions.iter().cloned()).collect::<Vec<_>>();
-        let shard_keys = if derived || source_schema.dedup_keys.is_empty() { default_shard_keys() } else { source_schema.dedup_keys.clone() };
-        let shard_key_sql = shard_keys.iter().map(|field| format!("CAST({} AS VARCHAR)", crate::rollup::quoted(field))).collect::<Vec<_>>().join(", ");
-        // An even, stable spread is all this needs; a cryptographic digest is not free.
-        const MAINTENANCE_SLICE_BUCKETS: u64 = 65_536;
-        let shard_hash = format!("hash_bucket(arrow_cast(concat_ws(chr(31), {shard_key_sql}), 'Utf8View'), {MAINTENANCE_SLICE_BUCKETS})");
         let date_string = date.to_string();
         let range = (key.slice.start_micros, key.slice.end_micros);
         let projects = std::slice::from_ref(&key.project_id);
         let cohort_sql = |from: &str, derived: bool| crate::rollup::build_cohort_sql_range_mode(spec, from, projects, &date_string, range, derived);
+        let (shards, needs_merge) = crate::rollup::slice_shards(source_schema, spec, derived, hash_shards);
         let shaped_for_project = |aggregated: &[RecordBatch]| -> Result<Vec<RecordBatch>> {
             let generations = HashMap::from([(key.project_id.clone(), generation.clone())]);
-            let mut by_project = crate::rollup::to_rollup_batches_by_project(spec, &key.source, &date_string, &generations, aggregated)?;
+            let mut by_project =
+                crate::rollup::to_rollup_batches_by_project(spec, &key.source, &date_string, &generations, aggregated, hash_shards > 1 && !needs_merge)?;
             Ok(by_project.remove(&key.project_id).unwrap_or_default())
         };
-        let mut shard_states = Vec::new();
-        let mut aggregate = Vec::new();
-        for shard in 0..hash_shards {
+        let mut batches = Vec::new();
+        for (shard, shard_predicate) in shards.enumerate() {
             let input = format!("__maintenance_slice_input_{shard}");
-            let shard_predicate = if hash_shards == 1 {
-                String::new()
-            } else {
-                let lo = shard * MAINTENANCE_SLICE_BUCKETS / hash_shards;
-                let hi = (shard + 1) * MAINTENANCE_SLICE_BUCKETS / hash_shards;
-                let upper = if hi < MAINTENANCE_SLICE_BUCKETS { format!(" AND {shard_hash} < {hi}") } else { String::new() };
-                format!(" AND {shard_hash} >= {lo}{upper}")
-            };
             let dedup = match (&tier_dedup, derived) {
                 (Some((keys, tiebreak, tombstone)), _) => Some(crate::rollup::SliceDedup { keys, tiebreak: Some(tiebreak), tombstone: *tombstone }),
                 // A derived tier whose schema lacks the identity columns has no
@@ -3602,23 +3597,18 @@ impl Database {
             crate::observability::record_rollup_scan_bytes(&key.physical_table, whole_file_bytes);
             let shard_aggregate = collect_watched(&ctx, &aggregate_sql).await.map_err(|error| lease.note_failure(error))?;
             heap.mark(format!("s{shard}"));
-            if hash_shards == 1 {
-                aggregate = shard_aggregate;
-            } else {
-                shard_states.extend(shaped_for_project(&shard_aggregate)?);
-            }
+            batches.extend(shaped_for_project(&shard_aggregate)?);
         }
-        if hash_shards > 1 && !shard_states.is_empty() {
+        if needs_merge && !batches.is_empty() {
             const STATES: &str = "__maintenance_slice_states";
-            ctx.register_table(STATES, Arc::new(datafusion::datasource::MemTable::try_new(target_schema.schema_ref(), vec![shard_states])?))?;
+            ctx.register_table(STATES, Arc::new(datafusion::datasource::MemTable::try_new(target_schema.schema_ref(), vec![batches])?))?;
             let merge_sql = cohort_sql(STATES, true)?;
-            aggregate = collect_watched(&ctx, &merge_sql).await?;
+            let aggregate = collect_watched(&ctx, &merge_sql).await?;
             // The MemTable owns the per-shard states; they must not outlive the merge.
             ctx.deregister_table(STATES)?;
+            batches = shaped_for_project(&aggregate)?;
         }
         heap.mark("merge");
-        let batches = shaped_for_project(&aggregate)?;
-        drop(aggregate);
         let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>() as u64;
         // Everything above is read + aggregate; everything below is write.
         let scan_ms = unit_started.elapsed().as_millis() as u64;
@@ -4372,7 +4362,7 @@ impl Database {
             return Ok(false);
         }
         let operation = selection.operation();
-        use crate::maintenance_coordinator::{AdmissionLane, MAX_DECODED_BYTES, Operation, Resources, TaskLease, TaskState};
+        use crate::maintenance_coordinator::{AdmissionLane, Operation, Resources, TaskLease, TaskState};
         // Current-day packing must not repeatedly win every shared light permit
         // while an older sealed day is waiting. This cap is conditional: once
         // sealed debt reaches zero, hot packing may use the whole pool again.
@@ -4521,8 +4511,7 @@ impl Database {
         // Admit on the queued estimate BEFORE selecting files. Pricing only the selected
         // files' decoded estimate admitted far more concurrent sorts than their real
         // footprint allowed (prod OOM 2026-09-26: 55 running units, anon 123.8 GB).
-        let clamped = task.estimated_decoded_bytes.clamp(1, MAX_DECODED_BYTES);
-        let request = Resources { cpu: Self::admission_cpu_cost(clamped), decoded_bytes: clamped, object_reads: 1, object_writes: 1, ..Resources::default() };
+        let request = Resources::rewrite(task.estimated_decoded_bytes);
         let _permit = match self.maintenance_admission.acquire(request, AdmissionLane::Other, self.admission_memory(), None, crate::support::now_micros()) {
             Ok(permit) => permit,
             Err(refused) => return self.retried(&key, format!("admission_busy:{refused}"), self.admission_backoff_for(&key)),
@@ -4691,11 +4680,9 @@ impl Database {
 
     pub(crate) async fn run_maintenance_coordinator_once(&self) -> Result<bool> {
         use crate::maintenance_coordinator::Operation;
-        // Quiesced for a deploy handoff: claim nothing new and report idle, so
-        // workers park on `maintenance_work` instead of spinning. In-flight units
-        // are left to finish — this stops the lane GROWING while the write fence
-        // drains, it does not abandon work. See `Database::quiesce_maintenance`.
-        if self.maintenance_quiesced.load(std::sync::atomic::Ordering::Acquire) {
+        // A saturated lane can starve the handoff drain. Share its fence so a
+        // failed deployment resumes claims with writes when the lease expires.
+        if self.buffered_layer.get().is_some_and(|layer| layer.writes_fenced()) {
             return Ok(false);
         }
         let now = crate::support::now_micros();
@@ -11762,7 +11749,6 @@ mod rollup_noop_skip_tests {
 
         const SOURCE: &str = "otel_logs_and_spans";
         const PROJECT: &str = "shard-experiment";
-        const HASH_BUCKETS: u64 = 65_536;
         let date = "2026-09-01";
         let start = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")?.and_hms_opt(12, 0, 0).expect("valid hour").and_utc().timestamp_micros();
         let range = (start, start + 60_000_000);
@@ -11814,8 +11800,6 @@ mod rollup_noop_skip_tests {
             ctx
         };
         ctx.register_parquet("shard_raw", dir.path().to_str().expect("UTF8 temporary path"), ParquetReadOptions::default()).await?;
-        let keys = source.dedup_keys.iter().map(|key| format!("CAST({} AS VARCHAR)", crate::rollup::quoted(key))).join(", ");
-        let hash = format!("hash_bucket(arrow_cast(concat_ws(chr(31), {keys}), 'Utf8View'), {HASH_BUCKETS})");
         let cohort = |from: &str, derived| crate::rollup::build_cohort_sql_range_mode(spec, from, &[PROJECT.to_owned()], date, range, derived);
         async fn measured(ctx: &SessionContext, sql: &str) -> Result<(Vec<RecordBatch>, u64, u64, u64)> {
             let plan = ctx.sql(sql).await?.create_physical_plan().await?;
@@ -11890,15 +11874,9 @@ mod rollup_noop_skip_tests {
             let mut spills = 0;
             let mut spilled_bytes = 0;
             let mut states = Vec::new();
-            for shard in 0..shards {
-                let predicate = if shards == 1 {
-                    String::new()
-                } else {
-                    let lo = shard * HASH_BUCKETS / shards;
-                    let hi = (shard + 1) * HASH_BUCKETS / shards;
-                    let upper = if hi < HASH_BUCKETS { format!(" AND {hash} < {hi}") } else { String::new() };
-                    format!(" AND {hash} >= {lo}{upper}")
-                };
+            let (predicates, needs_merge) = crate::rollup::slice_shards(source, spec, false, shards);
+            assert_eq!(needs_merge, shards > 1);
+            for predicate in predicates {
                 let input = crate::rollup::slice_input_sql(
                     source,
                     crate::rollup::SliceInput::Deduplicate(crate::rollup::SliceDedup {

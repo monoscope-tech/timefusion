@@ -380,10 +380,8 @@ impl ProjectRoutingTable {
                 debug!("tantivy file pruning: {}/{} scanning {} files", cache_key.0, self.table_name, sel.len());
             }
             let session_state = state.as_any().downcast_ref::<datafusion::execution::context::SessionState>().cloned();
-            // Same DV opt-in as the cached-provider path below: without it,
-            // `parquet_pushdown_enabled` is false on any DeletionVectors-feature
-            // table and the leg scans with no parquet predicate. DV-bearing FILES
-            // still disable the predicate per-file inside the fork.
+            // Match the cached read path. Parquet supplies physical positions
+            // when filtering files with deletion vectors.
             let mut builder = table.table_provider().with_pushdown_with_deletion_vectors(true);
             if let Some(selected) = file_selection {
                 builder = builder.with_file_selection(FileSelection::from_file_paths(selected).with_missing_file_policy(MissingSelectedFilePolicy::Ignore));

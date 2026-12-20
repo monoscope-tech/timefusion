@@ -1383,6 +1383,11 @@ pub fn extract_project_id(batch: &RecordBatch) -> Option<String> {
 /// to `default_project`; a homogeneous batch is returned as-is (no copy). Groups
 /// come back in sorted key order for deterministic table writes.
 pub fn partition_batch_by_project(batch: RecordBatch, default_project: &str) -> DFResult<Vec<(String, RecordBatch)>> {
+    partition_projects(batch, Some(default_project))
+}
+
+/// Rollups require a project on every row, including dictionary-encoded partitions.
+pub(crate) fn partition_projects(batch: RecordBatch, default_project: Option<&str>) -> DFResult<Vec<(String, RecordBatch)>> {
     use std::collections::BTreeMap;
 
     use datafusion::arrow::{array::UInt32Array, compute::take_record_batch};
@@ -1394,12 +1399,21 @@ pub fn partition_batch_by_project(batch: RecordBatch, default_project: &str) -> 
     // so a row allocates a `String` only for a project not seen yet.
     let mut groups: BTreeMap<String, Vec<u32>> = BTreeMap::new();
     {
-        let Some(rows) = batch.column_by_name("project_id").and_then(str_col_rows) else { return Ok(vec![(default_project.to_string(), batch)]) };
+        let missing = || DataFusionError::Execution("missing or null project_id".to_owned());
+        let projects = batch.column_by_name("project_id");
+        let decoded = match (projects, default_project) {
+            (Some(column), None) => Some(arrow::compute::cast(column, &arrow::datatypes::DataType::Utf8View)?),
+            _ => None,
+        };
+        let Some(rows) = decoded.as_ref().or(projects).and_then(str_col_rows) else {
+            return Ok(vec![(default_project.ok_or_else(missing)?.to_owned(), batch)]);
+        };
         for (i, pid) in rows.enumerate() {
-            let pid = pid.unwrap_or(default_project);
+            let pid = pid.or(default_project).ok_or_else(missing)?;
+            let i = u32::try_from(i).map_err(|e| DataFusionError::Execution(e.to_string()))?;
             match groups.get_mut(pid) {
-                Some(v) => v.push(i as u32),
-                None => drop(groups.insert(pid.to_string(), vec![i as u32])),
+                Some(v) => v.push(i),
+                None => drop(groups.insert(pid.to_string(), vec![i])),
             }
         }
     }
@@ -2938,9 +2952,6 @@ pub struct Database {
     light_rewrite_sem: Arc<tokio::sync::Semaphore>,
     /// Live-memory admission for the hygiene lane — see [`HygieneGate`].
     hygiene_gate: Arc<HygieneGate>,
-    /// Set while a deploy handoff drains the write fence — see
-    /// [`Database::quiesce_maintenance`].
-    maintenance_quiesced: Arc<std::sync::atomic::AtomicBool>,
     /// `flush_stalled` as of the backfill census's last pass, so the pass can
     /// tell "a flush stalled in the last minute" from the counter's history.
     /// Arc for the struct's Clone; the census is the only reader.
@@ -3581,7 +3592,6 @@ impl Database {
             maintenance_rewrite_sem: Arc::new(tokio::sync::Semaphore::new(cfg.derived.rewrite_permits().max(1))),
             light_rewrite_sem: Arc::new(tokio::sync::Semaphore::new(light_rewrite_permits)),
             hygiene_gate: Default::default(),
-            maintenance_quiesced: Default::default(),
             backfill_flush_stalls_seen: Default::default(),
             census_admitted: Default::default(),
             census_query_timeouts_seen: Default::default(),
@@ -4376,7 +4386,9 @@ impl Database {
                         .with_columns(schema.columns().unwrap_or_default())
                         .with_partition_columns(schema.partitions.clone())
                         .with_storage_options(storage_options.clone())
-                        .with_commit_properties(base_commit_properties())
+                        // Retrying CREATE past version zero replaces the winner's table ID
+                        // and strands its WAL receipts. Load the winner below instead.
+                        .with_commit_properties(base_commit_properties().with_max_retries(0))
                         .with_configuration(config)
                         .await
                     {
@@ -6227,53 +6239,7 @@ impl HygieneGate {
     }
 }
 
-/// Suspends maintenance claiming until dropped — see
-/// [`Database::quiesce_maintenance`].
-#[must_use = "the lane resumes the moment this is dropped"]
-pub(crate) struct MaintenanceQuiesce(Arc<std::sync::atomic::AtomicBool>);
-
-impl MaintenanceQuiesce {
-    /// Keep the lane suspended for the rest of the process's life.
-    ///
-    /// Only correct once the handoff has SUCCEEDED: the replacement owns the
-    /// writes from that point and this process is waiting to be replaced, so
-    /// resuming compaction here would dirty partitions the successor has already
-    /// taken responsibility for.
-    pub(crate) fn hold_until_exit(self) {
-        std::mem::forget(self);
-    }
-}
-
-impl Drop for MaintenanceQuiesce {
-    fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::Release);
-    }
-}
-
 impl Database {
-    /// Stop claiming new maintenance units until the returned guard is dropped.
-    ///
-    /// A deploy handoff fences write admission and then waits up to four minutes
-    /// for in-flight writers to drain. Under a saturated maintenance lane that
-    /// wait does not finish: prod 2026-09-21 failed three consecutive rollouts
-    /// with 59 units running and memory at 96%, because ordinary ingest writes
-    /// take minutes under that pressure. Maintenance does not hold write
-    /// admission itself — the coupling is through memory and IO — so the fix is
-    /// to stop ADDING load for the duration of the drain rather than to keep
-    /// shaving the lane's steady-state concurrency, which trades throughput
-    /// against deployability forever.
-    ///
-    /// In-flight units are deliberately left alone. Cancelling them would requeue
-    /// work and dirty partitions on every deploy; this only stops the lane
-    /// growing while the fence drains.
-    ///
-    /// RAII because the failure path matters most: a handoff that times out must
-    /// resume maintenance, exactly as it reopens write admission.
-    pub(crate) fn quiesce_maintenance(&self) -> MaintenanceQuiesce {
-        self.maintenance_quiesced.store(true, std::sync::atomic::Ordering::Release);
-        MaintenanceQuiesce(Arc::clone(&self.maintenance_quiesced))
-    }
-
     /// The memory reading admission sizes its decoded-bytes ceiling from.
     ///
     /// Shares the hygiene gate's cached sample deliberately: two views of the
