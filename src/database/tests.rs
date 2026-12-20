@@ -12266,6 +12266,25 @@ async fn cancelling_maintenance_keeps_its_runtime_until_tracked_work_drains() ->
     Ok(())
 }
 
+#[tokio::test]
+async fn concurrent_readers_share_one_cold_table_load() -> Result<()> {
+    crate::observability::init_local_metrics_for_test();
+    let db = Database::with_config(create_test_config("share-table-load")).await?;
+    db.cancel_maintenance();
+    let mut first = Box::pin(db.get_or_create_unified_table("otel_logs_and_spans"));
+    assert!(futures::poll!(&mut first).is_pending());
+    drop(first);
+    assert!(db.table_loads.is_empty(), "a cancelled loader must release its slot");
+
+    let loads = || crate::observability::counter_value(scan_metric_names::TABLE_LOADS_TOTAL);
+    let before = loads();
+    let opened = futures::future::try_join_all((0..16).map(|_| db.get_or_create_unified_table("otel_logs_and_spans"))).await?;
+    assert!(opened.iter().all(|t| Arc::ptr_eq(t, &opened[0])));
+    assert_eq!(loads() - before, 1);
+    assert!(db.table_loads.is_empty());
+    Ok(())
+}
+
 /// Independent creators must adopt version zero. Retrying CREATE as a later
 /// commit changes the table ID and strands already acknowledged WAL receipts.
 #[tokio::test(flavor = "multi_thread")]

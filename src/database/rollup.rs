@@ -740,21 +740,8 @@ impl Database {
                                             false
                                         }
                                     };
-                                    if idle {
-                                        // Wake on the ENQUEUE, not on a timer. The sleep
-                                        // stays as a floor so a notify that races an idle
-                                        // worker cannot park it indefinitely.
-                                        let woken = cancel
-                                            .run_until_cancelled(async {
-                                                tokio::select! {
-                                                    () = db.maintenance_work.notified() => {}
-                                                    () = tokio::time::sleep(COORDINATOR_IDLE_BACKOFF) => {}
-                                                }
-                                            })
-                                            .await;
-                                        if woken.is_none() {
-                                            return;
-                                        }
+                                    if idle && cancel.run_until_cancelled(db.maintenance_work.notified()).await.is_none() {
+                                        return;
                                     }
                                 }
                             });
@@ -790,11 +777,14 @@ impl Database {
                             }
                         });
 
+                        // One clock for delayed retries and missed enqueues across all idle workers.
+                        while cancel.run_until_cancelled(tokio::time::sleep(COORDINATOR_IDLE_BACKOFF)).await.is_some() {
+                            db.maintenance_work.notify_one();
+                        }
                         // Dropping the runtime drops every task on it, including IO that
                         // delta-kernel's `block_on` is blocked waiting for (it panics with
                         // `RecvError`). So outlive tracked work; the server `process::exit`s
                         // rather than waiting on a unit that ignores cancellation.
-                        cancel.cancelled().await;
                         db.maintenance_tasks_tracker.close();
                         db.maintenance_tasks_tracker.wait().await;
                     });

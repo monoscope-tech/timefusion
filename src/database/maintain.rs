@@ -2814,6 +2814,9 @@ impl Database {
                 TaskSelection::Exact(key) => journal.claim_exact(key, now, permit.is_some()),
             }?
         };
+        // A successful claim can mean more work. Let the next worker
+        // check now, before this one waits on storage.
+        self.maintenance_work.notify_one();
         let quarantined = crate::maintenance_coordinator::TaskJournal::is_quarantined(&task);
         Some((task, permit.filter(|_| quarantined)))
     }
@@ -7592,7 +7595,7 @@ impl Database {
             crate::observability::maintenance_stats().dirty_bin_enqueued.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             info!(project_id, table_name, date, bin, event = "dirty_bin_enqueued");
             // Wake idle workers now rather than letting them sleep out the poll.
-            self.maintenance_work.notify_waiters();
+            self.maintenance_work.notify_one();
             self.persist_dirty_bins();
         }
     }
@@ -14163,6 +14166,31 @@ mod maintenance_teardown_tests {
 
     use super::*;
     use crate::support::test_helpers::TestConfigBuilder;
+
+    #[tokio::test]
+    async fn maintenance_wakes_one_worker_then_passes_work_to_the_next() -> Result<()> {
+        use crate::maintenance_coordinator::{Operation, TaskKey, TimeSlice};
+        let db = Database::with_config(TestConfigBuilder::new("wake-maintenance").build()).await?;
+        let (first, next) = (db.maintenance_work.notified(), db.maintenance_work.notified());
+        tokio::pin!(first, next);
+        assert!(futures::poll!(&mut first).is_pending() && futures::poll!(&mut next).is_pending());
+        db.enqueue_dirty_bin("p", "otel_logs_and_spans", "2026-01-01", 0);
+        assert!(futures::poll!(&mut first).is_ready());
+        let pick = TaskSelection::Next(Operation::BaseRollup);
+        assert!(db.claim_coordinator_task(pick).is_none());
+        assert!(futures::poll!(&mut next).is_pending(), "idle polling woke another worker");
+        let key = TaskKey {
+            source: "otel_logs_and_spans".to_owned(),
+            physical_table: "otel_logs_and_spans__dashboard_1m_v2".to_owned(),
+            project_id: "p".to_owned(),
+            slice: TimeSlice::new(0, 3_600_000_000)?,
+            operation: Operation::BaseRollup,
+        };
+        db.journal().enqueue(key, 0, 1, 0);
+        assert!(db.claim_coordinator_task(pick).is_some());
+        assert!(futures::poll!(&mut next).is_ready(), "pending work must not wait for a timer");
+        Ok(())
+    }
 
     /// Shutdown must WAIT for maintenance work, not merely signal it.
     ///

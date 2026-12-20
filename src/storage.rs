@@ -3108,16 +3108,18 @@ mod tests {
 // Local persistence of Delta table snapshots so a restart replays only commits
 // made since. Any failure falls back to a full S3 load.
 //
-// Format: zstd-compressed JSON of `(FORMAT_VERSION, table_url, state)`. Must be
-// self-describing — delta-rs's snapshot Serialize uses `serialize_seq(None)`,
-// which bincode and friends reject.
+// The previous JSON cache stays readable during upgrade and rollback.
+// CBOR stores the Arrow IPC payload as bytes, avoiding a number per byte.
 
-use std::fs;
+use std::{
+    fs,
+    io::{BufRead, BufReader, BufWriter},
+};
 
 use deltalake::table::state::DeltaTableState;
 
 /// Bump on incompatible layout changes; old files then miss and fall back to a full load.
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 
 /// Snapshot files untouched this long belong to dropped or long-idle tables
 /// (active ones rewrite theirs every flush).
@@ -3125,23 +3127,25 @@ pub const SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// FROZEN HASH: this names a FILE on disk, so changing the hasher orphans every
 /// existing snapshot sidecar.
-fn path_for(dir: &std::path::Path, table_url: &str) -> PathBuf {
+fn path_for(dir: &std::path::Path, table_url: &str, format: &str) -> PathBuf {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut h = DefaultHasher::new();
     table_url.hash(&mut h);
-    dir.join(format!("{:016x}.json.zst", h.finish()))
+    dir.join(format!("{:016x}.{format}.zst", h.finish()))
 }
 
 /// Best-effort atomic persist (tmp + rename); failures are logged, never propagated.
 pub fn store_snapshot(dir: &std::path::Path, table_url: &str, state: &DeltaTableState) {
-    let path = path_for(dir, table_url);
+    let path = path_for(dir, table_url, "cbor");
     let write = || -> anyhow::Result<()> {
         fs::create_dir_all(dir)?;
-        let tmp = path.with_extension("tmp");
-        let mut enc = std::io::BufWriter::new(zstd::Encoder::new(fs::File::create(&tmp)?, 3)?);
-        serde_json::to_writer(&mut enc, &(FORMAT_VERSION, table_url, state))?;
-        enc.into_inner().map_err(std::io::IntoInnerError::into_error)?.finish()?.sync_all()?;
-        fs::rename(&tmp, &path)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        let mut enc = zstd::Encoder::new(tmp.as_file_mut(), 3)?;
+        enc.include_checksum(true)?;
+        let mut writer = BufWriter::new(enc);
+        ciborium::into_writer(&(FORMAT_VERSION, table_url, state), &mut writer)?;
+        writer.into_inner().map_err(std::io::IntoInnerError::into_error)?.finish()?.sync_all()?;
+        tmp.persist(&path)?;
         Ok(())
     };
     match write() {
@@ -3154,23 +3158,34 @@ pub fn store_snapshot(dir: &std::path::Path, table_url: &str, state: &DeltaTable
 /// incompatible, or a table-url mismatch) returns `None`; the caller must then
 /// perform a full load.
 pub fn load_snapshot(dir: &std::path::Path, table_url: &str) -> Option<DeltaTableState> {
-    let path = path_for(dir, table_url);
-    let reader = zstd::Decoder::new(fs::File::open(&path).ok()?).ok()?;
-    match serde_json::from_reader::<_, (u32, String, DeltaTableState)>(std::io::BufReader::new(reader)) {
-        Ok((FORMAT_VERSION, url, state)) if url == table_url => {
-            debug!("Restored delta snapshot for {table_url} at version {}", state.version());
-            Some(state)
+    [("cbor", FORMAT_VERSION), ("json", 1)].into_iter().find_map(|(format, expected)| {
+        let path = path_for(dir, table_url, format);
+        let file = fs::File::open(&path).ok()?;
+        let read = || -> anyhow::Result<(u32, String, DeltaTableState)> {
+            let mut reader = BufReader::new(zstd::Decoder::new(file)?);
+            if expected == 1 {
+                return Ok(serde_json::from_reader(reader)?);
+            }
+            let saved = ciborium::from_reader(&mut reader)?;
+            anyhow::ensure!(reader.fill_buf()?.is_empty(), "trailing data after snapshot");
+            Ok(saved)
+        };
+        match read() {
+            Ok((version, url, state)) if version == expected && url == table_url => {
+                debug!("Restored delta snapshot for {table_url} at version {}", state.version());
+                Some(state)
+            }
+            Ok((version, url, _)) => {
+                debug!("Ignoring delta snapshot {path:?}: version {version} / url {url} does not match {expected} / {table_url}");
+                None
+            }
+            Err(e) => {
+                warn!("Discarding unreadable delta snapshot {path:?}: {e}");
+                let _ = fs::remove_file(&path);
+                None
+            }
         }
-        Ok((version, url, _)) => {
-            debug!("Ignoring delta snapshot {path:?}: version {version} / url {url} does not match {FORMAT_VERSION} / {table_url}");
-            None
-        }
-        Err(e) => {
-            warn!("Discarding unreadable delta snapshot {path:?}: {e}");
-            let _ = fs::remove_file(&path);
-            None
-        }
-    }
+    })
 }
 
 /// Remove snapshot files not refreshed within `max_age`. Best-effort.
@@ -3239,6 +3254,35 @@ mod snapshot_cache_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn snapshot_upgrade_preserves_the_legacy_seed_for_rollback() -> anyhow::Result<()> {
+        let (mem, url) = mem_store("snap_upgrade")?;
+        let table = create_table(&mem, &url).await?;
+        let dir = tempfile::tempdir()?;
+        let legacy = path_for(dir.path(), url.as_str(), "json");
+        let seed = zstd::encode_all(serde_json::to_vec(&(1, url.as_str(), table.snapshot()?))?.as_slice(), 3)?;
+        fs::write(&legacy, &seed)?;
+        let version = || load_snapshot(dir.path(), url.as_str()).map(|s| s.version());
+        assert_eq!(version(), Some(0));
+
+        let table = commit_property(table).await?;
+        store_snapshot(dir.path(), url.as_str(), table.snapshot()?);
+        assert_eq!(version(), Some(1));
+        assert!(fs::read(legacy)? == seed, "a rollback must still be able to open the legacy snapshot");
+
+        let current = path_for(dir.path(), url.as_str(), "cbor");
+        let mut data = fs::read(&current)?;
+        let mut trailing = data.clone();
+        trailing.extend(zstd::encode_all(&b"extra"[..], 3)?);
+        *data.last_mut().unwrap() ^= 1;
+        for invalid in [trailing, data] {
+            fs::write(&current, invalid)?;
+            assert_eq!(version(), Some(0));
+            assert!(!current.exists());
+        }
+        Ok(())
+    }
+
     /// The boot path: restore at version V, replay commits > V.
     #[tokio::test(flavor = "multi_thread")]
     async fn snapshot_roundtrip_and_incremental_catchup() -> anyhow::Result<()> {
@@ -3270,7 +3314,7 @@ mod snapshot_cache_tests {
         // A wrong table url must miss, not mis-restore.
         assert!(load_snapshot(dir.path(), "memory:///other_tbl").is_none());
 
-        let path = path_for(dir.path(), url.as_str());
+        let path = path_for(dir.path(), url.as_str(), "cbor");
         let file = fs::OpenOptions::new().write(true).open(&path)?;
         file.set_len(file.metadata()?.len() / 2)?;
         assert!(load_snapshot(dir.path(), url.as_str()).is_none());

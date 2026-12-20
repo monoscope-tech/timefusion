@@ -1562,7 +1562,9 @@ pub fn unpack_to_dir(mut blob: impl std::io::Read, dest: &Path, remote_positions
 /// already holds the whole tar in memory, so writing it to disk is pure waste.
 pub fn verify_blob(blob: &[u8]) -> Result<()> {
     if hotcache::is_bundle(blob) {
-        let dir = hotcache::BundleDirectory::in_memory(Bytes::copy_from_slice(blob))?;
+        let end = usize::try_from(hotcache::head_len(blob)?)?;
+        let head = blob.get(..end).context("bundle head is truncated")?;
+        let dir = hotcache::BundleDirectory::in_memory(Bytes::copy_from_slice(head))?;
         ensure!(dir.bundle_len() == blob.len() as u64, "bundle is {} bytes, its table describes {}", blob.len(), dir.bundle_len());
         return immutable_reader(&open_index_in(dir)?).map(drop).map_err(|e| anyhow!("open bundle reader: {e}"));
     }

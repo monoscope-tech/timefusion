@@ -193,42 +193,53 @@ pub fn pack_bundle(dir: &Path, level: i32) -> anyhow::Result<Bytes> {
         .collect();
     names.sort();
     let (mut files, mut data, mut block) = (vec![], vec![], vec![0; BUNDLE_BLOCK]);
+    let mut encoder = zstd::bulk::Compressor::new(level)?;
+    let mut compressed = vec![0; zstd::zstd_safe::compress_bound(BUNDLE_BLOCK)];
     for name in names {
         let mut file = std::fs::File::open(dir.join(&name))?;
         let mut entry = BundleFile { name, len: file.metadata()?.len(), blocks: vec![] };
         for start in (0..entry.len).step_by(BUNDLE_BLOCK) {
             let chunk = &mut block[..BUNDLE_BLOCK.min((entry.len - start) as usize)];
             file.read_exact(chunk)?;
-            let compressed = zstd::bulk::compress(chunk, level)?;
-            entry.blocks.push(u32::try_from(compressed.len())?);
-            data.extend_from_slice(&compressed);
+            let size = encoder.compress_to_buffer(chunk, &mut compressed[..])?;
+            entry.blocks.push(u32::try_from(size)?);
+            data.extend_from_slice(&compressed[..size]);
         }
         files.push(entry);
     }
     let mut hot_bytes = vec![];
     for (path, range) in &hot {
-        let mut buf = vec![0; range.len()];
-        std::fs::File::open(dir.join(path))?.read_exact_at(&mut buf, range.start as u64)?;
-        hot_bytes.extend_from_slice(&buf);
+        let start = hot_bytes.len();
+        hot_bytes.resize(start + range.len(), 0);
+        std::fs::File::open(dir.join(path))?.read_exact_at(&mut hot_bytes[start..], range.start as u64)?;
     }
     let hot = hot.into_iter().map(|(path, r)| (path.to_string_lossy().into_owned(), r.start as u64, r.len() as u64)).collect();
     let table = serde_json::to_vec(&BundleTable { files, hot })?;
-    let mut out = Vec::with_capacity(8 + table.len() + hot_bytes.len() + data.len());
+    let mut out = Vec::with_capacity(8 + table.len() + hot_bytes.len());
     out.extend_from_slice(BUNDLE_MAGIC);
     out.extend_from_slice(&u32::try_from(table.len())?.to_le_bytes());
     out.extend_from_slice(&table);
     out.extend_from_slice(&hot_bytes);
-    out.extend_from_slice(&data);
-    Ok(out.into())
+    // Shift the compressed payload in place instead of holding two full bundles.
+    data.splice(..0, out);
+    Ok(data.into())
 }
 
 fn read_table(r: &mut impl std::io::Read) -> anyhow::Result<BundleTable> {
     let mut head = [0; 8];
     r.read_exact(&mut head)?;
     anyhow::ensure!(is_bundle(&head), "not a bundle");
-    let mut table = vec![0; u32::from_le_bytes(head[4..].try_into()?) as usize];
-    r.read_exact(&mut table)?;
-    Ok(serde_json::from_slice(&table)?)
+    let len = u64::from(u32::from_le_bytes(head[4..].try_into()?));
+    let mut encoded = vec![];
+    std::io::Read::read_to_end(&mut std::io::Read::take(r, len), &mut encoded)?;
+    anyhow::ensure!(encoded.len() as u64 == len, "truncated bundle table");
+    let table: BundleTable = serde_json::from_slice(&encoded)?;
+    let bound = zstd::zstd_safe::compress_bound(BUNDLE_BLOCK);
+    for file in &table.files {
+        anyhow::ensure!(file.len.div_ceil(BUNDLE_BLOCK as u64) == file.blocks.len() as u64, "invalid bundle file length");
+        anyhow::ensure!(file.blocks.iter().all(|&b| b > 0 && b as usize <= bound), "invalid compressed block length");
+    }
+    Ok(table)
 }
 
 /// Stream a bundle into `dest` as plain files; memory is one block.
@@ -261,25 +272,38 @@ fn holds_positional_grams(head: Bytes) -> bool {
 /// index unpacks whole, so binaries without [`LocalFirst`] can still open it.
 pub fn unpack_bundle(mut r: impl std::io::Read, dest: &Path, remote_positions: bool) -> anyhow::Result<()> {
     use std::io::Write;
+    fn skip_exact(r: &mut impl std::io::Read, size: u64) -> io::Result<()> {
+        if std::io::copy(&mut std::io::Read::take(r, size), &mut std::io::sink())? != size {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        Ok(())
+    }
     let mut head = vec![];
     let table = {
         let mut tee = Tee(&mut r, &mut head);
         let table = read_table(&mut tee)?;
-        std::io::copy(&mut std::io::Read::take(&mut tee, table.hot.iter().map(|h| h.2).sum()), &mut std::io::sink())?;
+        skip_exact(&mut tee, table.hot.iter().map(|h| h.2).sum())?;
         table
     };
-    let remote_positions = remote_positions && holds_positional_grams(Bytes::from(head.clone()));
+    let head = Bytes::from(head);
+    let remote_positions = remote_positions && holds_positional_grams(head.clone());
     let mut buf = vec![];
+    let mut decoder = zstd::bulk::Decompressor::new()?;
+    let mut block = vec![0; BUNDLE_BLOCK];
     for file in &table.files {
         if remote_positions && file.name.ends_with(".pos") {
-            std::io::copy(&mut std::io::Read::take(&mut r, file.blocks.iter().map(|&b| u64::from(b)).sum()), &mut std::io::sink())?;
+            skip_exact(&mut r, file.blocks.iter().map(|&b| u64::from(b)).sum())?;
             continue;
         }
         let mut out = std::io::BufWriter::new(std::fs::File::create(dest.join(&file.name))?);
+        let mut left = usize::try_from(file.len)?;
         for &size in &file.blocks {
             buf.resize(size as usize, 0);
             r.read_exact(&mut buf)?;
-            out.write_all(&zstd::bulk::decompress(&buf, BUNDLE_BLOCK)?)?;
+            let n = decoder.decompress_to_buffer(&buf, &mut block[..])?;
+            anyhow::ensure!(n == left.min(BUNDLE_BLOCK), "invalid bundle block length");
+            out.write_all(&block[..n])?;
+            left -= n;
         }
         out.flush()?;
     }
@@ -544,6 +568,24 @@ mod tests {
     }
 
     #[test]
+    fn reject_an_incomplete_bundle_before_install_or_search() -> anyhow::Result<()> {
+        let blob = test_bundle(&[42; 133]);
+        let mut cursor = &blob[..];
+        let mut table = read_table(&mut cursor)?;
+        let dest = tempfile::tempdir()?;
+        for len in [134, BUNDLE_BLOCK as u64 + 1] {
+            table.files.iter_mut().find(|f| f.name == "x.fast").unwrap().len = len;
+            let json = serde_json::to_vec(&table)?;
+            let broken = [BUNDLE_MAGIC, &(json.len() as u32).to_le_bytes()[..], &json, cursor].concat();
+            assert!(unpack_bundle(&broken[..], dest.path(), false).is_err());
+            if len > BUNDLE_BLOCK as u64 {
+                assert!(BundleDirectory::in_memory(broken.into()).is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn concurrent_bundle_misses_share_a_run_and_retry_after_io_failure() -> anyhow::Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         #[derive(Debug)]
@@ -653,7 +695,10 @@ mod tests {
             writer.add_document(tantivy::doc!(body => format!("{text} {i}")))?;
         }
         writer.commit()?;
+        std::fs::write(whole_dir.path().join("z.pos"), [1; 42])?;
         let blob = pack_bundle(whole_dir.path(), 3)?;
+        let short = tempfile::tempdir()?;
+        assert!(unpack_bundle(&blob[..blob.len() - 1], short.path(), true).is_err());
         unpack_bundle(&blob[..], part_dir.path(), true)?;
         assert!(!std::fs::read_dir(part_dir.path())?.flatten().any(|e| e.path().extension().is_some_and(|x| x == "pos")), "positions stay remote");
         let source = Arc::new(Counted(blob.clone(), Default::default()));

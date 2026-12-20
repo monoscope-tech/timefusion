@@ -218,6 +218,7 @@ pub mod scan_metric_names {
     scan_metrics! {
     rows {
         SCANS_TOTAL = "timefusion.scan.scans_total" as scan.total;
+        TABLE_LOADS_TOTAL = "timefusion.scan.table_loads_total" as scan.table_loads_total;
         SCANS_SKIPPED_DELTA = "timefusion.scan.scans_skipped_delta" as scan.skipped_delta;
         SCANS_MEM_ONLY = "timefusion.scan.scans_mem_only" as scan.mem_only;
         SCANS_DELTA_ONLY = "timefusion.scan.scans_delta_only" as scan.delta_only;
@@ -2781,6 +2782,7 @@ pub struct Database {
     unified_tables: UnifiedTables,
     /// Custom project tables: isolated tables for projects with their own S3 bucket
     custom_project_tables: CustomProjectTables,
+    table_loads: Arc<dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Lock-free (project, table) → resolved Delta table cache. The inner `Arc<RwLock<DeltaTable>>`
     /// is the same object held in the table maps above, so slow-path `update_state` is seen by
     /// hot-path callers. No eviction.
@@ -3519,6 +3521,7 @@ impl Database {
             repair_session_states: Default::default(),
             unified_tables: Default::default(),
             custom_project_tables: Default::default(),
+            table_loads: Default::default(),
             fast_resolve_cache: Default::default(),
             delta_has_files: Default::default(),
             delta_provider_cache: Default::default(),
@@ -4227,15 +4230,24 @@ impl Database {
     ///
     /// The load MUST happen outside the write lock: the Delta-log replay is
     /// network-bound and unbounded, and tokio's RwLock is write-preferring, so one
-    /// stuck writer wedges every later reader. Racing first touches may both load;
-    /// the double-check keeps the first insert. Returns the post-insert cache size
-    /// when this call inserted, `None` on a cache hit.
+    /// stuck writer wedges every later reader. Share the load only for the same
+    /// physical table. Returns the post-insert size for the caller that inserted.
     async fn get_or_create_cached<K: Eq + std::hash::Hash + Clone>(
         &self, cache: &RwLock<HashMap<K, Arc<RwLock<DeltaTable>>>>, key: K, storage_uri: &str, storage_options: &HashMap<String, String>, table_name: &str,
     ) -> Result<(Arc<RwLock<DeltaTable>>, Option<usize>)> {
         if let Some(table) = cache.read().await.get(&key) {
             return Ok((Arc::clone(table), None));
         }
+        // A cancelled or failed loader releases the URI to the next waiter.
+        scopeguard::defer! {
+            self.table_loads.remove_if(storage_uri, |_, lock| Arc::strong_count(lock) == 1);
+        }
+        let lock = self.table_loads.entry(storage_uri.to_owned()).or_default().clone();
+        let _loading = lock.lock_owned().await;
+        if let Some(table) = cache.read().await.get(&key) {
+            return Ok((Arc::clone(table), None));
+        }
+        metrics::counter!(scan_metric_names::TABLE_LOADS_TOTAL).increment(1);
         let table = self.create_delta_table_internal(storage_uri, storage_options, table_name).await?;
         let mut tables = cache.write().await;
         if let Some(table) = tables.get(&key) {
