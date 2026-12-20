@@ -9817,13 +9817,14 @@ async fn startup_flush_publication_refreshes_each_physical_table_once(table_coun
         db.unified_tables.write().await.insert(name.into(), target.clone());
         for tenant in 0..8 {
             let project = format!("startup-grouping-{tenant}");
-            let mut row = test_span("original", "before", &project);
+            let ts = crate::support::now_micros() - (tenant % 2) * crate::write::mem_buffer::bucket_duration_micros();
+            let mut row = test_span_ts("original", "before", &project, ts);
             row["shape"] = serde_json::json!("startup grouping");
             layer.insert(&project, name, vec![json_to_batch_for(name, vec![row])?]).await?;
         }
         tables.push((store, url, target));
     }
-    layer.force_flush_current_buckets().await?;
+    layer.flush_all_now().await?;
     assert_eq!(crate::write::wal::FlushPublicationJournal::load(layer.wal().data_dir())?.collect::<std::result::Result<Vec<_>, _>>()?.len(), table_count * 8);
     let wait = std::time::Duration::from_millis(100);
     for (store, url, target) in tables {
