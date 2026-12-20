@@ -137,6 +137,11 @@ impl SearchStats {
         }
     }
 
+    fn disk_hit(&self, len: u64) {
+        Self::add(&self.range_disk_hits, 1);
+        Self::add(&self.range_disk_hit_bytes, len);
+    }
+
     fn add(c: &AtomicU64, n: u64) {
         c.fetch_add(n, Ordering::Relaxed);
     }
@@ -993,13 +998,31 @@ impl TantivySearchService {
         if let Some(v) = self.cached_reader(&key) {
             return Ok(v);
         }
-        let head = self
-            .stats
-            .read_range(self.object_store.as_ref(), &ObjPath::from(blob_path), 0..head_len)
-            .await
-            .with_context(|| format!("get head of {blob_path}"))?;
-        let index = super::open_index_in(self.bundle_directory(blob_path, head)?)?;
-        let reader = super::immutable_reader(&index).map_err(|e| anyhow!("open bundle reader: {e}"))?;
+        let open = |head| -> Result<_> {
+            let index = super::open_index_in(self.bundle_directory(blob_path, head)?)?;
+            let reader = super::immutable_reader(&index).map_err(|e| anyhow!("open bundle reader: {e}"))?;
+            Ok((index, reader))
+        };
+        let disk_key = format!("tantivy-head:{blob_path}:{head_len}");
+        let (index, reader) = if let Some(cache) = &self.disk_cache
+            && let Some(head) = cache.get_immutable(&disk_key).await
+            && head.len() as u64 == head_len
+            && let Ok(opened) = open(head)
+        {
+            self.stats.disk_hit(head_len);
+            opened
+        } else {
+            let head = self
+                .stats
+                .read_range(self.object_store.as_ref(), &ObjPath::from(blob_path), 0..head_len)
+                .await
+                .with_context(|| format!("get head of {blob_path}"))?;
+            let opened = open(head.clone())?;
+            if let Some(cache) = &self.disk_cache {
+                cache.put_immutable(disk_key, head);
+            }
+            opened
+        };
         SearchStats::add(&self.stats.bundle_opens, 1);
         self.readers.lock().put(key, (index.clone(), reader.clone()));
         Ok((index, reader))
@@ -1260,8 +1283,7 @@ impl StoreSource {
         let key = |chunk: u64| disk_chunk_key(&self.path, chunk);
         let mut got = futures::future::join_all(chunks.iter().map(|&chunk| async move { cache.get_immutable(&key(chunk)).await })).await;
         for bytes in got.iter().flatten() {
-            SearchStats::add(&self.stats.range_disk_hits, 1);
-            SearchStats::add(&self.stats.range_disk_hit_bytes, bytes.len() as u64);
+            self.stats.disk_hit(bytes.len() as u64);
         }
         let missing = (0..chunks.len()).filter(|&i| got[i].is_none()).collect_vec();
         for run in missing.chunk_by(|a, b| a + 1 == *b) {
