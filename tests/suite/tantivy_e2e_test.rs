@@ -2243,6 +2243,17 @@ async fn verify_mutable_candidate_input(
     if run != PageRun::Contract {
         return Ok(());
     }
+    if matches!(contract, PageContract::IssueSample) {
+        let sql = format!(
+            "SELECT id FROM otel_logs_and_spans WHERE project_id='{p}' AND timestamp BETWEEN to_timestamp_micros({}) AND to_timestamp_micros({now})
+             AND array_contains(hashes,'{hash}') AND context___trace_id <> '' ORDER BY timestamp DESC LIMIT 1",
+            now - 1_800_000_000
+        );
+        let before = counter_value(PREFILTER_MUTABLE_CANDIDATES);
+        assert_eq!(ordered_ids(&ctx, &sql).await?, ["kept"]);
+        assert_eq!(counter_value(PREFILTER_MUTABLE_CANDIDATES), before + u64::from(!cold_disk));
+        assert_eq!(ordered_ids(&ctx_off, &sql).await?, ["kept"]);
+    }
     verify_candidate_predicates(&on, &ctx, &ctx_off, &p, now, budget_secs, requires_raw_fallback).await
 }
 

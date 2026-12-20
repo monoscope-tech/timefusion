@@ -753,13 +753,16 @@ impl TantivySearchService {
         n: usize, time_range: Option<(i64, i64)>,
     ) -> Result<(Vec<i64>, HashSet<String>)> {
         let m = self.load_manifest_cached(table, project_id, time_range.and_then(|(lo, hi)| crate::tantivy::shard_dates(lo, hi))).await?;
+        // A short probe should not pull a remote term dictionary.
+        let remote = time_range.is_none_or(|(lo, hi)| hi.saturating_sub(lo) >= PREFILTER_WINDOW_US);
         let redundant = m.redundant_keys();
         let work: Vec<_> = m
             .entries
             .iter()
             .filter(|(key, e)| !redundant.contains(*key) && usable_entry(e))
             .filter_map(|(key, e)| {
-                let (blob, window) = windowed_blob(e, time_range).filter(|(blob, _)| self.is_warm(table, project_id, key, blob, e.bundle_head))?;
+                let (blob, window) =
+                    windowed_blob(e, time_range).filter(|(blob, _)| self.is_warm(table, project_id, key, blob, e.bundle_head.filter(|_| remote)))?;
                 Some((key.clone(), blob.to_string(), window, e.bundle_head, e.element_fields.clone(), e.covered_files.clone()))
             })
             .collect();
