@@ -127,6 +127,34 @@ Never remove unflushed WAL to satisfy a disk threshold.
 WAL replay allocation bounds and append chunking defend against both corrupted frames and ordinary huge entries.
 Limits must apply before allocation. A resource ceiling does not justify truncating a durable logical write.
 
+### Crossing the WAL position change
+
+WAL payloads retain the same format. Checkpoints now identify a segment and
+a physical slot, so reclaiming a preceding file cannot renumber an unread
+record. The local `position_index.db` and Delta metadata field
+`timefusion.wal_watermark_v2` separate these positions from legacy offsets.
+A durable index replacement covers every updated shard of one topic.
+
+Use the deployment's fenced `HANDOFF` for upgrades and rollback. A clean,
+drained snapshot crosses versions. Boot consumes this one-use permission
+before deleting any segment or admitting new writes. If the permission
+cannot be invalidated durably, startup stops. Restore access to the metadata
+directory and let the service retry. Never delete the WAL or its receipts.
+
+A dirty upgrade can replay old records conservatively. Before downgrading,
+let the new binary recover, flush and finish a clean handoff. If it cannot
+drain, keep the data directory intact and repair forward. An older reader
+cannot interpret the new checkpoints.
+
+Check `wal.recovery_complete`, `wal.replay_rows`, `wal.quarantine_files`
+and `wal.quarantine_mb` in `timefusion_stats`. Missing topic names are
+recovered from readable frames. Damaged segments and undecodable envelopes
+are retained under `quarantine/segments` and `quarantine/envelopes`.
+A valid header lets recovery resume after the bad payload. With a damaged
+header only subsequent independently readable blocks are safe to replay.
+Keep the originals for inspection. The automatic insert retry handles
+decodable payloads only.
+
 ## Storage layout and resource accounting
 
 Keep durable WAL and journals on durable storage.

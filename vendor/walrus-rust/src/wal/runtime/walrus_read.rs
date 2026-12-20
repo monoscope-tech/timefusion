@@ -1,25 +1,38 @@
+use std::io;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::Ordering;
-use std::{
-    io,
-    sync::{Arc, RwLock},
-};
 
 #[cfg(target_os = "linux")]
 use io_uring;
-use rkyv::{AlignedVec, Deserialize};
 
-use super::{ReadConsistency, Walrus, allocator::BlockStateTracker, position::WalPosition, reader::ColReaderInfo};
+use super::{ReadConsistency, Walrus, allocator::FileStateTracker, position::WalPosition, reader::ColReaderInfo};
 #[cfg(target_os = "linux")]
 use crate::wal::config::USE_FD_BACKEND;
 use crate::wal::{
     block::{Block, Entry, Metadata},
-    config::{MAX_BATCH_ENTRIES, PREFIX_META_SIZE, checksum64, debug_print},
+    config::{MAX_BATCH_ENTRIES, PREFIX_META_SIZE, checksum64},
 };
 
 impl Walrus {
+    // A rotating writer acquires the column lock. Snapshot it before locking the reader.
+    fn active_block(&self, col: &str) -> io::Result<Option<(Block, u64)>> {
+        let writer = self.writers.read().map_err(|_| io::Error::other("writers lock poisoned"))?.get(col).cloned();
+        writer.map(|w| w.snapshot_block()).transpose()
+    }
+
+    fn hydrate_reader(&self, col: &str, info: &mut ColReaderInfo, active: &Option<(Block, u64)>) -> io::Result<()> {
+        if !info.hydrated_from_index {
+            let index = self.read_offset_index.read().map_err(|_| io::Error::other("index lock poisoned"))?;
+            if let Some(pos) = index.get(col) {
+                info.restore(pos, active.as_ref().map(|(b, n)| (b.id, *n)));
+            }
+            info.hydrated_from_index = true;
+        }
+        Ok(())
+    }
+
     /// Read the next entry, discarding its position. Thin wrapper over
     /// [`Self::read_next_with_position`] for callers that don't need the
     /// entry's WAL position (the common case).
@@ -48,301 +61,66 @@ impl Walrus {
     }
 
     fn read_next_with_position_inner(&self, col_name: &str, checkpoint: bool, persist_checkpoint: bool) -> io::Result<Option<(Entry, WalPosition)>> {
-        const TAIL_FLAG: u64 = 1u64 << 63;
-        let info_arc = if let Some(arc) = {
-            let map = self.reader.data.read().map_err(|_| io::Error::new(io::ErrorKind::Other, "reader map read lock poisoned"))?;
-            map.get(col_name).cloned()
-        } {
-            arc
-        } else {
-            let mut map = self.reader.data.write().map_err(|_| io::Error::new(io::ErrorKind::Other, "reader map write lock poisoned"))?;
-            map.entry(col_name.to_string())
-                .or_insert_with(|| {
-                    Arc::new(RwLock::new(ColReaderInfo {
-                        chain: Vec::new(),
-                        cur_block_idx: 0,
-                        cur_block_offset: 0,
-                        reads_since_persist: 0,
-                        tail_block_id: 0,
-                        tail_offset: 0,
-                        hydrated_from_index: false,
-                    }))
-                })
-                .clone()
-        };
-        let mut info = info_arc.write().map_err(|_| io::Error::new(io::ErrorKind::Other, "col info write lock poisoned"))?;
-        debug_print!(
-            "[reader] read_next start: col={}, chain_len={}, idx={}, offset={}",
-            col_name,
-            info.chain.len(),
-            info.cur_block_idx,
-            info.cur_block_offset
-        );
-
-        // Load persisted position (supports tail sentinel)
-        let mut persisted_tail: Option<(u64 /*block_id*/, u64 /*offset*/)> = None;
-        if !info.hydrated_from_index {
-            if let Ok(idx_guard) = self.read_offset_index.read() {
-                if let Some(pos) = idx_guard.get(col_name) {
-                    if (pos.cur_block_idx & TAIL_FLAG) != 0 {
-                        let tail_block_id = pos.cur_block_idx & (!TAIL_FLAG);
-                        persisted_tail = Some((tail_block_id, pos.cur_block_offset));
-                        // sealed state is considered caught up
-                        info.cur_block_idx = info.chain.len();
-                        info.cur_block_offset = 0;
-                        // Mirror the persisted tail into in-memory state so subsequent
-                        // `read_next` calls (which skip hydration) still see it via the
-                        // `info.tail_*` fallback in the tail-path else-branch below.
-                        info.tail_block_id = tail_block_id;
-                        info.tail_offset = pos.cur_block_offset;
-                    } else {
-                        let mut ib = pos.cur_block_idx as usize;
-                        if ib > info.chain.len() {
-                            ib = info.chain.len();
-                        }
-                        info.cur_block_idx = ib;
-                        if ib < info.chain.len() {
-                            let used = info.chain[ib].used;
-                            info.cur_block_offset = pos.cur_block_offset.min(used);
-                        } else {
-                            info.cur_block_offset = 0;
-                        }
-                    }
-                    info.hydrated_from_index = true;
-                } else {
-                    // No persisted state present; mark hydrated to avoid re-checking every call
-                    info.hydrated_from_index = true;
-                }
-            }
-        }
-
-        // If we have a persisted tail and some sealed blocks were recovered, fold into the
-        // last block. Only clear `persisted_tail` if we actually folded — otherwise the
-        // tail-path code below needs to honour it. Without this guard a persisted tail
-        // pointing at the still-active block (chain empty) gets silently reset to
-        // offset 0, which is wrong when callers explicitly set the cursor via
-        // `Walrus::set_persisted_read_position`.
-        if let Some((tail_block_id, tail_off)) = persisted_tail {
-            if !info.chain.is_empty() {
-                if let Some((idx, block)) = info.chain.iter().enumerate().find(|(_, b)| b.id == tail_block_id) {
-                    let used = block.used;
-                    info.cur_block_idx = idx;
-                    info.cur_block_offset = tail_off.min(used);
-                    persisted_tail = None;
-                } else {
-                    info.cur_block_idx = 0;
-                    info.cur_block_offset = 0;
-                    persisted_tail = None;
-                }
-            }
-        }
-
-        // Important: release the per-column lock; we'll reacquire each iteration
-        drop(info);
-
+        let active = self.active_block(col_name)?;
+        let info_arc = self.reader.info(col_name)?;
+        let mut info = info_arc.write().map_err(|_| io::Error::other("column lock poisoned"))?;
+        self.hydrate_reader(col_name, &mut info, &active)?;
         loop {
-            // Reacquire column lock at the start of each iteration
-            let mut info = info_arc.write().map_err(|_| io::Error::new(io::ErrorKind::Other, "col info write lock poisoned"))?;
-            // Sealed chain path
-            if info.cur_block_idx < info.chain.len() {
-                let idx = info.cur_block_idx;
-                let off = info.cur_block_offset;
-                let block = info.chain[idx].clone();
-
-                if off >= block.used {
-                    debug_print!("[reader] read_next: advance block col={}, block_id={}, offset={}, used={}", col_name, block.id, off, block.used);
-                    // A volatile replay head is protected by an external
-                    // rewind marker, not by walrus's persisted index. Do not
-                    // make its block reclaimable until the caller explicitly
-                    // persists the final cursor; a crash must still be able to
-                    // rewind into this block.
-                    if persist_checkpoint {
-                        BlockStateTracker::set_checkpointed_true(block.id as usize);
+            let (block, off, sealed) = if let Some(block) = info.chain.get(info.cur_block_idx) {
+                if info.cur_block_offset >= block.used {
+                    if persist_checkpoint && info.reads_since_persist == 0 {
+                        FileStateTracker::checkpoint(block);
                     }
                     info.cur_block_idx += 1;
                     info.cur_block_offset = 0;
                     continue;
                 }
-
-                match block.read(off) {
-                    Ok((entry, consumed)) => {
-                        // Compute new offset and decide whether to commit progress
-                        let new_off = off + consumed as u64;
-                        let mut maybe_persist = None;
-                        if checkpoint {
-                            info.cur_block_offset = new_off;
-                            maybe_persist =
-                                if persist_checkpoint && self.should_persist(&mut info, false) { Some((info.cur_block_idx as u64, new_off)) } else { None };
-                        }
-
-                        // Drop the column lock before touching the index to avoid lock inversion
-                        drop(info);
-                        if persist_checkpoint {
-                            if let Some((idx_val, off_val)) = maybe_persist {
-                                if let Ok(mut idx_guard) = self.read_offset_index.write() {
-                                    let _ = idx_guard.set(col_name.to_string(), idx_val, off_val);
-                                }
-                            }
-                        }
-
-                        debug_print!("[reader] read_next: OK col={}, block_id={}, consumed={}, new_offset={}", col_name, block.id, consumed, new_off);
-                        // Position of THIS entry = the read head before advancing.
-                        return Ok(Some((entry, WalPosition { block_id: block.id, offset: off })));
-                    }
-                    Err(_) => {
-                        debug_print!("[reader] read_next: read error col={}, block_id={}, offset={}", col_name, block.id, off);
-                        return Ok(None);
-                    }
+                (block, info.cur_block_offset, true)
+            } else {
+                let Some((block, written)) = &active else {
+                    return Ok(None);
+                };
+                let off = if info.tail_block_id == block.id { info.tail_offset } else { 0 };
+                if off >= *written || info.chain.last().is_some_and(|b| b.id >= block.id) {
+                    return Ok(None);
                 }
-            }
-
-            // Tail path
-            let tail_snapshot = (info.tail_block_id, info.tail_offset);
-            drop(info);
-
-            let writer_arc = {
-                let map = self.writers.read().map_err(|_| io::Error::new(io::ErrorKind::Other, "writers read lock poisoned"))?;
-                match map.get(col_name) {
-                    Some(w) => w.clone(),
-                    None => return Ok(None),
-                }
+                (block, off, false)
             };
-            let (active_block, written) = writer_arc.snapshot_block()?;
-
-            // If persisted tail points to a different block and that block is now sealed in chain, fold it
-            // Reacquire column lock for folding/rebasing decisions
-            let mut info = info_arc.write().map_err(|_| io::Error::new(io::ErrorKind::Other, "col info write lock poisoned"))?;
-            if let Some((tail_block_id, tail_off)) = persisted_tail {
-                if tail_block_id != active_block.id {
-                    if let Some((idx, _)) = info.chain.iter().enumerate().find(|(_, b)| b.id == tail_block_id) {
-                        info.cur_block_idx = idx;
-                        info.cur_block_offset = tail_off.min(info.chain[idx].used);
-                        if persist_checkpoint {
-                            if self.should_persist(&mut info, true) {
-                                if let Ok(mut idx_guard) = self.read_offset_index.write() {
-                                    let _ = idx_guard.set(col_name.to_string(), info.cur_block_idx as u64, info.cur_block_offset);
-                                }
-                            }
-                        }
-                        persisted_tail = None; // sealed now
-                        drop(info);
-                        continue;
+            let pos = WalPosition { block_id: block.id, offset: off };
+            let (entry, consumed) = match block.read(off) {
+                Ok(result) => result,
+                Err(e) if sealed && e.kind() == io::ErrorKind::InvalidData => {
+                    block.quarantine(off)?;
+                    let Some(meta) = block.metadata(off)? else {
+                        return Err(e);
+                    };
+                    info.cur_block_offset += PREFIX_META_SIZE as u64 + meta.read_size as u64;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if checkpoint {
+                let end = off + consumed as u64;
+                if persist_checkpoint {
+                    let every = match self.read_consistency {
+                        ReadConsistency::StrictlyAtOnce => 1,
+                        ReadConsistency::AtLeastOnce { persist_every } => persist_every.max(1),
+                    };
+                    if info.reads_since_persist >= every - 1 {
+                        self.persist_position(col_name, pos.block_id, end)?;
+                        info.reads_since_persist = 0;
                     } else {
-                        // rebase tail to current active block at 0
-                        persisted_tail = Some((active_block.id, 0));
-                        if persist_checkpoint {
-                            if self.should_persist(&mut info, true) {
-                                if let Ok(mut idx_guard) = self.read_offset_index.write() {
-                                    let _ = idx_guard.set(col_name.to_string(), active_block.id | TAIL_FLAG, 0);
-                                }
-                            }
-                        }
+                        info.reads_since_persist += 1;
                     }
                 }
-            } else {
-                // No persisted_tail in this call (typically: hydration already ran on a
-                // prior read). Fall back to the in-memory tail recorded by either a prior
-                // read or by hydration mirroring — both cases mean we've already claimed
-                // the cursor on a previous call. Only the genuinely-fresh case (no
-                // in-memory state) needs the force-persist that initializes
-                // `(active_block | TAIL_FLAG, 0)` to claim the cursor.
-                let has_prior_state = info.tail_block_id == active_block.id && (info.tail_offset > 0 || info.cur_block_idx > 0 || info.cur_block_offset > 0);
-                if has_prior_state {
-                    persisted_tail = Some((info.tail_block_id, info.tail_offset));
+                if sealed {
+                    info.cur_block_offset = end;
                 } else {
-                    persisted_tail = Some((active_block.id, 0));
-                }
-                if persist_checkpoint && !has_prior_state {
-                    if self.should_persist(&mut info, true) {
-                        if let Ok(mut idx_guard) = self.read_offset_index.write() {
-                            let _ = idx_guard.set(col_name.to_string(), active_block.id | TAIL_FLAG, 0);
-                        }
-                    }
+                    info.tail_block_id = pos.block_id;
+                    info.tail_offset = end;
                 }
             }
-            drop(info);
-
-            // Choose the best known tail offset: prefer in-memory snapshot for current active block
-            let (tail_block_id, mut tail_off) = match persisted_tail {
-                Some(v) => v,
-                None => return Ok(None),
-            };
-            if tail_block_id == active_block.id {
-                let (snap_id, snap_off) = tail_snapshot;
-                if snap_id == active_block.id {
-                    tail_off = tail_off.max(snap_off);
-                }
-            } else {
-                // If writer rotated and persisted tail points elsewhere, loop above will fold/rebase
-            }
-            // If writer rotated after we set persisted_tail, loop to fold/rebase
-            if tail_block_id != active_block.id {
-                // Loop to next iteration; `info` will be reacquired at loop top
-                continue;
-            }
-
-            if tail_off < written {
-                match active_block.read(tail_off) {
-                    Ok((entry, consumed)) => {
-                        let new_off = tail_off + consumed as u64;
-                        // Reacquire column lock to update in-memory progress, then decide persistence
-                        let mut info = info_arc.write().map_err(|_| io::Error::new(io::ErrorKind::Other, "col info write lock poisoned"))?;
-                        let mut maybe_persist = None;
-                        if checkpoint {
-                            info.tail_block_id = active_block.id;
-                            info.tail_offset = new_off;
-                            maybe_persist =
-                                if persist_checkpoint && self.should_persist(&mut info, false) { Some((tail_block_id | TAIL_FLAG, new_off)) } else { None };
-                        }
-                        drop(info);
-                        if persist_checkpoint {
-                            if let Some((idx_val, off_val)) = maybe_persist {
-                                if let Ok(mut idx_guard) = self.read_offset_index.write() {
-                                    let _ = idx_guard.set(col_name.to_string(), idx_val, off_val);
-                                }
-                            }
-                        }
-
-                        debug_print!(
-                            "[reader] read_next: tail OK col={}, block_id={}, consumed={}, new_tail_off={}",
-                            col_name,
-                            active_block.id,
-                            consumed,
-                            new_off
-                        );
-                        // Position of THIS entry = the tail read head before advancing.
-                        return Ok(Some((entry, WalPosition { block_id: active_block.id, offset: tail_off })));
-                    }
-                    Err(_) => {
-                        debug_print!("[reader] read_next: tail read error col={}, block_id={}, offset={}", col_name, active_block.id, tail_off);
-                        return Ok(None);
-                    }
-                }
-            } else {
-                debug_print!("[reader] read_next: tail caught up col={}, block_id={}, off={}, written={}", col_name, active_block.id, tail_off, written);
-                return Ok(None);
-            }
-        }
-    }
-
-    fn should_persist(&self, info: &mut ColReaderInfo, force: bool) -> bool {
-        match self.read_consistency {
-            ReadConsistency::StrictlyAtOnce => true,
-            ReadConsistency::AtLeastOnce { persist_every } => {
-                let every = persist_every.max(1);
-                if force {
-                    info.reads_since_persist = 0;
-                    return true;
-                }
-                let next = info.reads_since_persist.saturating_add(1);
-                if next >= every {
-                    info.reads_since_persist = 0;
-                    true
-                } else {
-                    info.reads_since_persist = next;
-                    false
-                }
-            }
+            return Ok(Some((entry, pos)));
         }
     }
 
@@ -356,86 +134,10 @@ impl Walrus {
             chain_idx: Option<usize>,
         }
 
-        const TAIL_FLAG: u64 = 1u64 << 63;
-
-        // Pre-snapshot active writer state to avoid lock-order inversion later
-        let writer_snapshot: Option<(Block, u64)> = {
-            let map = self.writers.read().map_err(|_| io::Error::new(io::ErrorKind::Other, "writers read lock poisoned"))?;
-            match map.get(col_name).cloned() {
-                Some(w) => match w.snapshot_block() {
-                    Ok(snapshot) => Some(snapshot),
-                    Err(_) => None,
-                },
-                None => None,
-            }
-        };
-
-        // 1) Get or create reader info
-        let info_arc = if let Some(arc) = {
-            let map = self.reader.data.read().map_err(|_| io::Error::new(io::ErrorKind::Other, "reader map read lock poisoned"))?;
-            map.get(col_name).cloned()
-        } {
-            arc
-        } else {
-            let mut map = self.reader.data.write().map_err(|_| io::Error::new(io::ErrorKind::Other, "reader map write lock poisoned"))?;
-            map.entry(col_name.to_string())
-                .or_insert_with(|| {
-                    Arc::new(RwLock::new(ColReaderInfo {
-                        chain: Vec::new(),
-                        cur_block_idx: 0,
-                        cur_block_offset: 0,
-                        reads_since_persist: 0,
-                        tail_block_id: 0,
-                        tail_offset: 0,
-                        hydrated_from_index: false,
-                    }))
-                })
-                .clone()
-        };
-
-        let mut info = info_arc.write().map_err(|_| io::Error::new(io::ErrorKind::Other, "col info write lock poisoned"))?;
-
-        // Hydrate from index if needed
-        let mut persisted_tail_for_fold: Option<(u64 /*block_id*/, u64 /*offset*/)> = None;
-        if !info.hydrated_from_index {
-            if let Ok(idx_guard) = self.read_offset_index.read() {
-                if let Some(pos) = idx_guard.get(col_name) {
-                    if (pos.cur_block_idx & TAIL_FLAG) != 0 {
-                        let tail_block_id = pos.cur_block_idx & (!TAIL_FLAG);
-                        info.tail_block_id = tail_block_id;
-                        info.tail_offset = pos.cur_block_offset;
-                        info.cur_block_idx = info.chain.len();
-                        info.cur_block_offset = 0;
-                        persisted_tail_for_fold = Some((tail_block_id, pos.cur_block_offset));
-                    } else {
-                        let mut ib = pos.cur_block_idx as usize;
-                        if ib > info.chain.len() {
-                            ib = info.chain.len();
-                        }
-                        info.cur_block_idx = ib;
-                        if ib < info.chain.len() {
-                            let used = info.chain[ib].used;
-                            info.cur_block_offset = pos.cur_block_offset.min(used);
-                        } else {
-                            info.cur_block_offset = 0;
-                        }
-                    }
-
-                    info.hydrated_from_index = true;
-                } else {
-                    info.hydrated_from_index = true;
-                }
-            }
-        }
-
-        // Fold persisted tail into sealed blocks if possible
-        if let Some((tail_block_id, tail_off)) = persisted_tail_for_fold {
-            if let Some(idx) = info.chain.iter().enumerate().find(|(_, b)| b.id == tail_block_id).map(|(idx, _)| idx) {
-                let used = info.chain[idx].used;
-                info.cur_block_idx = idx;
-                info.cur_block_offset = tail_off.min(used);
-            }
-        }
+        let writer_snapshot = self.active_block(col_name)?;
+        let info_arc = self.reader.info(col_name)?;
+        let mut info = info_arc.write().map_err(|_| io::Error::other("column lock poisoned"))?;
+        self.hydrate_reader(col_name, &mut info, &writer_snapshot)?;
 
         // 2) Build read plan up to byte and entry limits
         let mut plan: Vec<ReadPlan> = Vec::new();
@@ -447,7 +149,9 @@ impl Walrus {
         while cur_idx < info.chain.len() && planned_bytes < max_bytes {
             let block = info.chain[cur_idx].clone();
             if cur_off >= block.used {
-                BlockStateTracker::set_checkpointed_true(block.id as usize);
+                if checkpoint && matches!(self.read_consistency, ReadConsistency::StrictlyAtOnce) {
+                    FileStateTracker::checkpoint(&block);
+                }
                 cur_idx += 1;
                 cur_off = 0;
                 continue;
@@ -464,7 +168,7 @@ impl Walrus {
 
         // Plan tail if we're at the end of sealed chain
         if cur_idx >= chain_len_at_plan {
-            if let Some((active_block, written)) = writer_snapshot.clone() {
+            if let Some((active_block, written)) = writer_snapshot.filter(|(active, _)| info.chain.last().is_none_or(|b| b.id < active.id)) {
                 // Use in-memory tail progress if available for this block
                 let tail_start = if info.tail_block_id == active_block.id { info.tail_offset } else { 0 };
                 if tail_start < written {
@@ -545,7 +249,7 @@ impl Walrus {
             plan.iter()
                 .map(|read_plan| {
                     let mut buffer = vec![0u8; (read_plan.end - read_plan.start) as usize];
-                    read_plan.blk.mmap()?.read((read_plan.blk.offset + read_plan.start) as usize, &mut buffer);
+                    read_plan.blk.mmap()?.read((read_plan.blk.offset + read_plan.start) as usize, &mut buffer)?;
                     Ok(buffer)
                 })
                 .collect::<io::Result<_>>()?
@@ -556,7 +260,7 @@ impl Walrus {
             .iter()
             .map(|read_plan| {
                 let mut buffer = vec![0u8; (read_plan.end - read_plan.start) as usize];
-                read_plan.blk.mmap()?.read((read_plan.blk.offset + read_plan.start) as usize, &mut buffer);
+                read_plan.blk.mmap()?.read((read_plan.blk.offset + read_plan.start) as usize, &mut buffer)?;
                 Ok(buffer)
             })
             .collect::<io::Result<_>>()?;
@@ -587,30 +291,14 @@ impl Walrus {
                     break; // Not enough data for header
                 }
 
-                let meta_len = (buffer[buf_offset] as usize) | ((buffer[buf_offset + 1] as usize) << 8);
-
-                if meta_len == 0 || meta_len > PREFIX_META_SIZE - 2 {
-                    // Invalid or zeroed header - stop parsing this block
+                let Some(meta) = Metadata::decode(&buffer[buf_offset..buf_offset + PREFIX_META_SIZE])? else {
+                    break;
+                };
+                let data_size = meta.read_size;
+                if data_size > buffer.len() - buf_offset - PREFIX_META_SIZE {
                     break;
                 }
-
-                // Deserialize metadata
-                let mut aligned = AlignedVec::with_capacity(meta_len);
-                aligned.extend_from_slice(&buffer[buf_offset + 2..buf_offset + 2 + meta_len]);
-
-                let archived = unsafe { rkyv::archived_root::<Metadata>(&aligned[..]) };
-                let meta: Metadata = match archived.deserialize(&mut rkyv::Infallible) {
-                    Ok(m) => m,
-                    Err(_) => break, // Parse error - stop
-                };
-
-                let data_size = meta.read_size;
                 let entry_consumed = PREFIX_META_SIZE + data_size;
-
-                // Check if we have enough buffer space for the data
-                if buf_offset + entry_consumed > buffer.len() {
-                    break; // Incomplete entry
-                }
 
                 // Enforce byte budget on payload bytes, but always allow at least one entry.
                 let next_total = total_data_bytes.checked_add(data_size).unwrap_or(usize::MAX);
@@ -649,75 +337,29 @@ impl Walrus {
             }
         }
 
-        // 5) Commit progress (optional)
-        if entries_parsed > 0 {
-            enum PersistTarget {
-                Tail { blk_id: u64, off: u64 },
-                Sealed { idx: u64, off: u64 },
-                None,
-            }
-            let mut target = PersistTarget::None;
-
-            if hold_lock_during_io {
-                // We still hold the original write guard here
-                let mut info = info_opt.take().expect("column lock should be held");
-                if checkpoint {
-                    if saw_tail {
-                        info.cur_block_idx = chain_len_at_plan;
-                        info.cur_block_offset = 0;
-                        info.tail_block_id = final_tail_block_id;
-                        info.tail_offset = final_tail_offset;
-                        target = PersistTarget::Tail { blk_id: final_tail_block_id, off: final_tail_offset };
-                    } else {
-                        info.cur_block_idx = final_block_idx;
-                        info.cur_block_offset = final_block_offset;
-                        target = PersistTarget::Sealed { idx: final_block_idx as u64, off: final_block_offset };
-                    }
+        if checkpoint && entries_parsed > 0 {
+            let mut info = match info_opt {
+                Some(guard) => guard,
+                None => info_arc.write().map_err(|_| io::Error::other("column lock poisoned"))?,
+            };
+            match self.read_consistency {
+                ReadConsistency::StrictlyAtOnce => {
+                    let (id, offset) = if saw_tail { (final_tail_block_id, final_tail_offset) } else { (info.chain[final_block_idx].id, final_block_offset) };
+                    self.persist_position(col_name, id, offset)?;
                 }
-                drop(info);
+                ReadConsistency::AtLeastOnce { persist_every } => {
+                    // A batch contributes up to the next single-read checkpoint.
+                    info.reads_since_persist = info.reads_since_persist.saturating_add(entries_parsed).min(persist_every.saturating_sub(1));
+                }
+            }
+            if saw_tail {
+                info.cur_block_idx = chain_len_at_plan;
+                info.cur_block_offset = 0;
+                info.tail_block_id = final_tail_block_id;
+                info.tail_offset = final_tail_offset;
             } else {
-                // Reacquire to update
-                let mut info2 = info_arc.write().map_err(|_| io::Error::new(io::ErrorKind::Other, "col info write lock poisoned"))?;
-                if checkpoint {
-                    if saw_tail {
-                        info2.cur_block_idx = chain_len_at_plan;
-                        info2.cur_block_offset = 0;
-                        info2.tail_block_id = final_tail_block_id;
-                        info2.tail_offset = final_tail_offset;
-                        if let ReadConsistency::AtLeastOnce { persist_every } = self.read_consistency {
-                            // Clamp contribution so a single call can't reach the threshold
-                            let room = persist_every.saturating_sub(1).saturating_sub(info2.reads_since_persist);
-                            let add = entries_parsed.min(room);
-                            info2.reads_since_persist = info2.reads_since_persist.saturating_add(add);
-                            // target remains None here to avoid persisting to end in one batch
-                        }
-                    } else {
-                        info2.cur_block_idx = final_block_idx;
-                        info2.cur_block_offset = final_block_offset;
-                        if let ReadConsistency::AtLeastOnce { persist_every } = self.read_consistency {
-                            let room = persist_every.saturating_sub(1).saturating_sub(info2.reads_since_persist);
-                            let add = entries_parsed.min(room);
-                            info2.reads_since_persist = info2.reads_since_persist.saturating_add(add);
-                        }
-                    }
-                }
-                drop(info2);
-            }
-
-            if checkpoint {
-                match target {
-                    PersistTarget::Tail { blk_id, off } => {
-                        if let Ok(mut idx_guard) = self.read_offset_index.write() {
-                            let _ = idx_guard.set(col_name.to_string(), blk_id | TAIL_FLAG, off);
-                        }
-                    }
-                    PersistTarget::Sealed { idx, off } => {
-                        if let Ok(mut idx_guard) = self.read_offset_index.write() {
-                            let _ = idx_guard.set(col_name.to_string(), idx, off);
-                        }
-                    }
-                    PersistTarget::None => {}
-                }
+                info.cur_block_idx = final_block_idx;
+                info.cur_block_offset = final_block_offset;
             }
         }
 

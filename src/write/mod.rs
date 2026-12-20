@@ -1457,7 +1457,16 @@ impl BufferedWriteLayer {
             let mut chunk = Vec::with_capacity(DECODE_CHUNK_ENTRIES);
             let mut chunk_bytes = 0usize;
             for _ in 0..DECODE_CHUNK_ENTRIES {
-                let Some((entry, shard, pos)) = iter.next_entry() else { break };
+                let (entry, shard, pos) = match iter.next_entry() {
+                    Ok(Some(item)) => item,
+                    Ok(None) => break,
+                    Err(e) => {
+                        if let Some(h) = drain_task.take() {
+                            let _ = h.await;
+                        }
+                        return Err(e.into());
+                    }
+                };
                 chunk_bytes = chunk_bytes.saturating_add(entry.data.len());
                 let frontier = iter.frontier();
                 chunk.push((entry, shard, pos, frontier));
@@ -4278,6 +4287,32 @@ mod tests {
         assert!(layer.is_empty(), "flushed prefix must drain from MemBuffer after the commit lands");
     }
 
+    #[tokio::test]
+    async fn a_failed_segment_read_keeps_the_rewind_marker() -> anyhow::Result<()> {
+        use std::{fs, os::unix::fs::FileExt};
+        let (_dir, cfg, project, table) = test_ids_env("io");
+        let open = || crate::support::test_helpers::test_layer(Arc::clone(&cfg)).map(Arc::new);
+        let layer = open()?;
+        layer.wal().append_raw_for_test(&project, &table, b"broken")?;
+        let root = cfg.core.wal_dir();
+        let pos = layer.wal().current_position(&project, &table)?.into_iter().max().unwrap();
+        layer.insert(&project, &table, vec![create_test_batch(&project)]).await?;
+        drop(layer);
+        let segment = fs::read_dir(&root)?.flatten().find(|e| e.file_name().to_string_lossy().parse::<u64>().is_ok()).unwrap().path();
+        fs::OpenOptions::new().write(true).open(segment)?.write_all_at(b"x", pos.offset - 1)?;
+        let blocked = root.join(wal::QUARANTINE_DIR_NAME).join("segments");
+        fs::create_dir_all(blocked.parent().unwrap())?;
+        fs::write(&blocked, [])?;
+        assert!(open()?.recover_from_wal().await.is_err());
+        assert!(wal::meta_path(&root, "recovery_rewind.json").exists());
+        fs::remove_file(blocked)?;
+        let layer = open()?;
+        layer.recover_from_wal().await?;
+        assert_eq!(wal::quarantine_stats(&root).0, 1);
+        assert_eq!(rows_in(&layer, &project, &table), 3);
+        Ok(())
+    }
+
     /// Corruption at/over the threshold must quarantine the payloads and let
     /// recovery come up (on both boots), never bail and rewind to P0 forever.
     #[serial]
@@ -4301,6 +4336,7 @@ mod tests {
             if boot == 0 {
                 assert!(stats.corrupted_entries_skipped >= 1, "boot 0: corruption must be counted, got {stats:?}");
             }
+            assert_eq!(wal::quarantine_stats(&cfg.core.wal_dir()).0, 1, "preserve malformed envelopes on both boots");
             assert_eq!(rows_in(&layer, &project, &table), 3, "boot {boot}: healthy entries must still replay");
         }
     }

@@ -1,20 +1,17 @@
 use std::{
-    collections::{HashMap, HashSet},
-    fs,
+    collections::HashMap,
     sync::{Arc, RwLock, mpsc},
 };
 
-use rkyv::Deserialize;
-
 use super::{
     WalIndex,
-    allocator::{BlockAllocator, BlockStateTracker, FileStateTracker, flush_check},
+    allocator::{BlockAllocator, FileStateTracker},
     background::start_background_workers,
     reader::Reader,
     writer::Writer,
 };
 use crate::wal::{
-    block::{Block, Metadata},
+    block::Block,
     config::{DEFAULT_BLOCK_SIZE, FsyncSchedule, MAX_FILE_SIZE, PREFIX_META_SIZE, debug_print},
     paths::WalPathManager,
     storage::{SharedMmapKeeper, set_fsync_schedule},
@@ -34,7 +31,6 @@ pub struct Walrus {
     pub(super) read_offset_index: Arc<RwLock<WalIndex>>,
     pub(super) read_consistency: ReadConsistency,
     pub(super) fsync_schedule: FsyncSchedule,
-    pub(super) paths: Arc<WalPathManager>,
 }
 
 impl Walrus {
@@ -77,11 +73,12 @@ impl Walrus {
         // Store the fsync schedule globally for SharedMmap::new to access
         set_fsync_schedule(fsync_schedule);
 
+        let segments = paths.segments()?;
         let allocator = Arc::new(BlockAllocator::new(paths.clone())?);
         let reader = Arc::new(Reader::new());
         let tx_arc = start_background_workers(fsync_schedule);
 
-        let idx = WalIndex::new_in(&paths, "read_offset_idx")?;
+        let idx = WalIndex::new_in(&paths, "position")?;
         let instance = Walrus {
             allocator,
             reader,
@@ -90,10 +87,14 @@ impl Walrus {
             read_offset_index: Arc::new(RwLock::new(idx)),
             read_consistency: mode,
             fsync_schedule,
-            paths,
         };
-        instance.startup_chore()?;
+        instance.startup_chore(segments)?;
         Ok(instance)
+    }
+
+    pub fn reader_topics(&self) -> std::io::Result<std::collections::HashSet<String>> {
+        let map = self.reader.data.read().map_err(|_| std::io::Error::other("reader map poisoned"))?;
+        Ok(map.keys().cloned().collect())
     }
 
     /// Roll every writer whose active block lives in a file `stale` accepts, so the file
@@ -126,154 +127,68 @@ impl Walrus {
         Ok(writer)
     }
 
-    pub(super) fn startup_chore(&self) -> std::io::Result<()> {
-        // Minimal recovery: scan wal data dir, build reader chains, and rebuild trackers
-        let dir = match fs::read_dir(self.paths.root()) {
-            Ok(d) => d,
-            Err(_) => return Ok(()),
-        };
-        let mut files: Vec<String> = Vec::new();
-        for entry in dir {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            let path = entry.path();
-            if let Ok(ft) = entry.file_type() {
-                if ft.is_dir() {
-                    continue;
+    fn startup_chore(&self, files: Vec<(u64, String)>) -> std::io::Result<()> {
+        for (base, path) in files {
+            let len = (SharedMmapKeeper::get_mmap_arc(&path)?.len() as u64).min(MAX_FILE_SIZE);
+            let mut offset = 0;
+            while offset < len {
+                let mut block = Block { id: base + offset / DEFAULT_BLOCK_SIZE, file_path: path.clone(), offset, limit: len - offset, used: 0 };
+                if offset == 0 && len < MAX_FILE_SIZE {
+                    block.quarantine(len)?;
                 }
-            }
-            if let Some(s) = path.to_str() {
-                // skip index files
-                if s.ends_with("_index.db") {
-                    continue;
-                }
-                files.push(s.to_string());
-            }
-        }
-        files.sort();
-        if !files.is_empty() {
-            debug_print!("[recovery] scanning files: {}", files.len());
-        }
-
-        // synthetic block ids btw
-        let mut next_block_id: usize = 1;
-        let mut seen_files = HashSet::new();
-
-        for file_path in files.iter() {
-            let mmap = match SharedMmapKeeper::get_mmap_arc(file_path) {
-                Ok(m) => m,
-                Err(e) => {
-                    debug_print!("[recovery] mmap open failed for {}: {}", file_path, e);
-                    continue;
-                }
-            };
-            seen_files.insert(file_path.clone());
-            FileStateTracker::register_file_if_absent(file_path);
-            debug_print!("[recovery] file {}", file_path);
-
-            let mut block_offset: u64 = 0;
-            while block_offset + DEFAULT_BLOCK_SIZE <= MAX_FILE_SIZE {
-                // heuristic: if first bytes are zero, assume no more blocks
-                let mut probe = [0u8; 8];
-                mmap.read(block_offset as usize, &mut probe);
-                if probe.iter().all(|&b| b == 0) {
-                    break;
-                }
-
-                let mut used: u64 = 0;
-
-                // try to read first metadata to get column name (with 2-byte length prefix)
-                let mut meta_buf = vec![0u8; PREFIX_META_SIZE];
-                mmap.read(block_offset as usize, &mut meta_buf);
-                let meta_len = (meta_buf[0] as usize) | ((meta_buf[1] as usize) << 8);
-                if meta_len == 0 || meta_len > PREFIX_META_SIZE - 2 {
-                    break;
-                }
-                let mut aligned = rkyv::AlignedVec::with_capacity(meta_len);
-                aligned.extend_from_slice(&meta_buf[2..2 + meta_len]);
-                // SAFETY: `aligned` was constructed from a bounded metadata slice
-                // read from our file; alignment is ensured by `AlignedVec`.
-                // SAFETY: `aligned` is built from bounded bytes inside the block,
-                // copied into `AlignedVec` ensuring alignment for rkyv.
-                let archived = unsafe { rkyv::archived_root::<Metadata>(&aligned[..]) };
-                let md: Metadata = match archived.deserialize(&mut rkyv::Infallible) {
-                    Ok(m) => m,
-                    Err(_) => {
+                // Rebuild offsets from validated headers. Only replay needs to read and checksum payloads.
+                let mut owner = None;
+                loop {
+                    let meta = match block.metadata(block.used) {
+                        Ok(None) => break,
+                        Ok(Some(m)) => m,
+                        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                            block.quarantine(block.used)?;
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let end = meta.next_block_start;
+                    if end <= offset
+                        || end > MAX_FILE_SIZE
+                        || !end.is_multiple_of(DEFAULT_BLOCK_SIZE)
+                        || end - offset < block.used + PREFIX_META_SIZE as u64 + meta.read_size as u64
+                        || owner.as_ref().is_some_and(|col| col != &meta.owned_by || end.min(len) != offset + block.limit)
+                    {
+                        block.quarantine(block.used)?;
                         break;
                     }
-                };
-                let col_name = md.owned_by;
-
-                // scan entries to compute used
-                let block_stub = Block { id: next_block_id as u64, file_path: file_path.clone(), offset: block_offset, limit: DEFAULT_BLOCK_SIZE, used: 0 };
-                let mut in_block_off: u64 = 0;
-                loop {
-                    match block_stub.read(in_block_off) {
-                        Ok((_entry, consumed)) => {
-                            used += consumed as u64;
-                            in_block_off += consumed as u64;
-                            if in_block_off >= DEFAULT_BLOCK_SIZE {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
+                    block.limit = end.min(len) - offset;
+                    block.used += PREFIX_META_SIZE as u64 + meta.read_size as u64;
+                    owner = Some(meta.owned_by);
                 }
-                if used == 0 {
-                    break;
-                }
-
-                let block = Block { id: next_block_id as u64, file_path: file_path.clone(), offset: block_offset, limit: DEFAULT_BLOCK_SIZE, used };
-                // register and append
-                BlockStateTracker::register_block(next_block_id, file_path);
-                FileStateTracker::add_block_to_file_state(file_path);
-                if !col_name.is_empty() {
-                    let _ = self.reader.append_block_to_chain(&col_name, block.clone());
-                    debug_print!("[recovery] appended block: file={}, block_id={}, used={}, col={}", file_path, block.id, block.used, col_name);
-                }
-                next_block_id += 1;
-                block_offset += DEFAULT_BLOCK_SIZE;
-            }
-        }
-
-        // hydrate index into memory and mark checkpointed blocks
-        if let Ok(idx_guard) = self.read_offset_index.read() {
-            let map = self.reader.data.read().ok();
-            if let Some(map) = map {
-                for (col, info_arc) in map.iter() {
-                    if let Some(pos) = idx_guard.get(col) {
-                        let mut info = match info_arc.write() {
-                            Ok(v) => v,
-                            Err(_) => continue,
-                        };
-                        let mut ib = pos.cur_block_idx as usize;
-                        if ib > info.chain.len() {
-                            ib = info.chain.len();
-                        }
-                        info.cur_block_idx = ib;
-                        if ib < info.chain.len() {
-                            let used = info.chain[ib].used;
-                            info.cur_block_offset = pos.cur_block_offset.min(used);
-                        } else {
-                            info.cur_block_offset = 0;
-                        }
-                        for i in 0..ib {
-                            BlockStateTracker::set_checkpointed_true(info.chain[i].id as usize);
-                        }
-                        if ib < info.chain.len() && info.cur_block_offset >= info.chain[ib].used {
-                            BlockStateTracker::set_checkpointed_true(info.chain[ib].id as usize);
-                        }
-                    }
+                if let Some(col) = owner {
+                    offset += block.limit;
+                    FileStateTracker::register(&block, false);
+                    self.reader.append_block_to_chain(&col, block)?;
+                } else {
+                    // An empty reservation can precede committed blocks from other topics.
+                    offset += DEFAULT_BLOCK_SIZE;
                 }
             }
         }
 
-        // enqueue deletion checks
-        for f in seen_files.into_iter() {
-            flush_check(f);
+        if let (Ok(index), Ok(readers)) = (self.read_offset_index.read(), self.reader.data.read()) {
+            for (col, reader) in readers.iter() {
+                if let Some(pos) = index.get(col)
+                    && let Ok(mut info) = reader.write()
+                {
+                    info.restore(pos, None);
+                    info.hydrated_from_index = true;
+                    let end = info.cur_block_idx + usize::from(info.chain.get(info.cur_block_idx).is_some_and(|b| info.cur_block_offset >= b.used));
+                    for block in &info.chain[..end] {
+                        FileStateTracker::checkpoint(block);
+                    }
+                    info.checkpointed = end;
+                }
+            }
         }
+
         Ok(())
     }
 }

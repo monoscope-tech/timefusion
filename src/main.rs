@@ -508,6 +508,9 @@ async fn async_main(cfg: &'static AppConfig) -> anyhow::Result<()> {
     // older process's appends. Blocks until the previous process releases the
     // flock; held for the whole process lifetime and released even on SIGKILL.
     let wal_dir_lock = Arc::new(timefusion::write::wal::WalDirLock::acquire(&cfg.core.wal_dir()).await?);
+    // Cleanup and Delta startup use independent directories. The blocking
+    // worker holds the fence even if database initialization fails early.
+    let wal_ready = tokio::task::spawn_blocking(move || timefusion::write::wal::boot_wal_gc(&cfg.core.wal_dir()).map(|()| wal_dir_lock));
 
     let t_db = std::time::Instant::now();
     let mut db = Database::with_config(Arc::clone(&cfg_arc)).await?;
@@ -545,9 +548,7 @@ async fn async_main(cfg: &'static AppConfig) -> anyhow::Result<()> {
     db.setup_session_udfs(&mut session_context)?;
     let registry: Arc<timefusion::read::functions::FnRegistry> = Arc::new(session_context.state());
 
-    // Pre-init WAL GC (gated + drained-flag consumption inside the helper).
-    timefusion::write::wal::boot_wal_gc(&cfg.core.wal_dir());
-
+    let wal_dir_lock = wal_ready.await??;
     let t_layer = std::time::Instant::now();
     let mut layer = BufferedWriteLayer::with_config(cfg_arc.clone(), registry)?.with_delta_writer(delta_write_callback).with_wal_dir_lock(wal_dir_lock.clone());
     info!("bootstrap.phase=buffered_write_layer_init elapsed_ms={}", t_layer.elapsed().as_millis());

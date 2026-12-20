@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::wal::config::{MAX_FILE_SIZE, now_millis_str, sanitize_namespace, wal_data_dir};
+use crate::wal::config::{BLOCKS_PER_FILE, LAST_MILLIS, MAX_FILE_SIZE, next_segment_millis, sanitize_namespace, wal_data_dir};
 
 #[derive(Debug, Clone)]
 pub(crate) struct WalPathManager {
@@ -44,11 +44,27 @@ impl WalPathManager {
         self.root.join(format!("{}_index.db", file_name))
     }
 
-    pub(crate) fn create_new_file(&self) -> std::io::Result<String> {
+    pub(crate) fn segments(&self) -> std::io::Result<Vec<(u64, String)>> {
         self.ensure_root()?;
-        let file_name = now_millis_str();
-        let path = self.root.join(&file_name);
-        let f = std::fs::File::create(&path)?;
+        let mut files = Vec::new();
+        for entry in fs::read_dir(self.root())? {
+            let entry = entry?;
+            let Ok(ms) = entry.file_name().to_string_lossy().parse::<u64>() else { continue };
+            if entry.file_type()?.is_file() {
+                files.push((segment_base(ms)?, entry.path().to_string_lossy().into_owned()));
+                LAST_MILLIS.fetch_max(ms, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        files.sort_unstable();
+        Ok(files)
+    }
+
+    pub(crate) fn create_new_file(&self) -> std::io::Result<(u64, String)> {
+        self.ensure_root()?;
+        let ms = next_segment_millis();
+        let path = self.root.join(ms.to_string());
+        let base = segment_base(ms)?;
+        let f = std::fs::File::create_new(&path)?;
         f.set_len(MAX_FILE_SIZE)?;
 
         // Sync file metadata (size, etc.) to disk
@@ -59,12 +75,21 @@ impl WalPathManager {
         let dir = std::fs::File::open(&self.root)?;
         dir.sync_all()?;
 
-        Ok(path.to_string_lossy().into_owned())
+        Ok((base, path.to_string_lossy().into_owned()))
     }
 
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
+}
+
+// Position zero is origin. Reserve a stable range for each segment, even
+// after earlier segments have been reclaimed or a block spans several slots.
+fn segment_base(ms: u64) -> std::io::Result<u64> {
+    ms.checked_add(1)
+        .and_then(|n| n.checked_mul(BLOCKS_PER_FILE))
+        .map(|end| end - BLOCKS_PER_FILE + 1)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid WAL timestamp"))
 }
 
 thread_local! {

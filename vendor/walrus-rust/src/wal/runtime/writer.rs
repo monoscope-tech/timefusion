@@ -39,7 +39,7 @@ pub(super) struct Writer {
 impl Drop for Writer {
     fn drop(&mut self) {
         let block = self.current_block.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner());
-        FileStateTracker::set_block_unlocked(block.id as usize);
+        FileStateTracker::unlock(block);
     }
 }
 
@@ -139,8 +139,6 @@ impl Writer {
         let mut block = self.current_block.lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "current_block lock poisoned"))?;
         let mut cur_offset = self.current_offset.lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "current_offset lock poisoned"))?;
 
-        let mut revert_info = BatchRevertInfo { original_offset: *cur_offset, allocated_block_ids: Vec::new() };
-
         // Build write plan: (Block, in_block_offset, batch_index)
         let mut write_plan: Vec<(Block, u64, usize)> = Vec::new();
         let mut batch_idx = 0;
@@ -161,24 +159,12 @@ impl Writer {
             } else {
                 // Need to seal and allocate new block
                 debug_print!("[batch] sealing block_id={}, used={}, need={}, limit={}", block.id, planning_offset, need, block.limit);
-                FileStateTracker::set_block_unlocked(block.id as usize);
-                let mut sealed = block.clone();
-                sealed.used = planning_offset;
-                sealed.flush()?;
-                let _ = self.reader.append_block_to_chain(&self.col, sealed);
-
-                // Allocate new block
-                // SAFETY: We hold locks, so this writer has exclusive ownership
-                let new_block = unsafe { self.allocator.alloc_block(need.max(DEFAULT_BLOCK_SIZE))? };
-                debug_print!("[batch] allocated new block_id={}", new_block.id);
-
-                revert_info.allocated_block_ids.push(new_block.id);
-                *block = new_block;
-                planning_offset = 0;
+                self.seal_and_switch(&mut block, &mut planning_offset, need.max(DEFAULT_BLOCK_SIZE))?;
+                *cur_offset = 0;
             }
         }
 
-        debug_print!("[batch] planning complete: {} write operations across {} blocks", write_plan.len(), revert_info.allocated_block_ids.len() + 1);
+        debug_print!("[batch] planning complete: {} write operations", write_plan.len());
 
         // Phase 2 & 3: io_uring preparation and submission (FD backend only)
         #[cfg(target_os = "linux")]
@@ -188,7 +174,7 @@ impl Writer {
         #[cfg(target_os = "linux")]
         {
             if USE_FD_BACKEND.load(Ordering::Relaxed) && io_uring_available() {
-                return self.submit_batch_via_io_uring(&write_plan, batch, &mut revert_info, &mut *cur_offset, planning_offset, total_bytes_usize);
+                return self.submit_batch_via_io_uring(&write_plan, batch, &mut *cur_offset, planning_offset, total_bytes_usize);
             }
         }
 
@@ -211,10 +197,6 @@ impl Writer {
                     }
                 }
 
-                *cur_offset = revert_info.original_offset;
-                for block_id in revert_info.allocated_block_ids {
-                    FileStateTracker::set_block_unlocked(block_id as usize);
-                }
                 return Err(e);
             }
         }
@@ -237,8 +219,7 @@ impl Writer {
 
     #[cfg(target_os = "linux")]
     fn submit_batch_via_io_uring(
-        &self, write_plan: &[(Block, u64, usize)], batch: &[&[u8]], revert_info: &mut BatchRevertInfo, cur_offset: &mut u64, planning_offset: u64,
-        total_bytes: usize,
+        &self, write_plan: &[(Block, u64, usize)], batch: &[&[u8]], cur_offset: &mut u64, planning_offset: u64, total_bytes: usize,
     ) -> std::io::Result<()> {
         let ring_size = (write_plan.len() + 64).min(4096) as u32; // Cap at 4096, convert to u32
         let mut ring = io_uring::IoUring::new(ring_size).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("io_uring init failed: {}", e)))?;
@@ -256,6 +237,9 @@ impl Writer {
             let meta_bytes = rkyv::to_bytes::<_, 256>(&new_meta)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("serialize metadata failed: {:?}", e)))?;
 
+            if meta_bytes.len() > PREFIX_META_SIZE - 2 {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "metadata too large"));
+            }
             let mut meta_buffer = vec![0u8; PREFIX_META_SIZE];
             meta_buffer[0] = (meta_bytes.len() & 0xFF) as u8;
             meta_buffer[1] = ((meta_bytes.len() >> 8) & 0xFF) as u8;
@@ -271,11 +255,6 @@ impl Writer {
             let fd = if let Some(fd_backend) = mmap.storage().as_fd() {
                 io_uring::types::Fd(fd_backend.file().as_raw_fd())
             } else {
-                // Rollback and fail
-                *cur_offset = revert_info.original_offset;
-                for block_id in revert_info.allocated_block_ids.iter() {
-                    FileStateTracker::set_block_unlocked(*block_id as usize);
-                }
                 return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "batch writes require FD backend"));
             };
 
@@ -326,11 +305,6 @@ impl Writer {
                         }
                     }
 
-                    // Rollback
-                    *cur_offset = revert_info.original_offset;
-                    for block_id in revert_info.allocated_block_ids.iter() {
-                        FileStateTracker::set_block_unlocked(*block_id as usize);
-                    }
                     return Err(std::io::Error::new(std::io::ErrorKind::Other, "batch write failed, rolled back"));
                 }
 
@@ -363,20 +337,10 @@ impl Writer {
                     }
                 }
 
-                // Rollback
-                *cur_offset = revert_info.original_offset;
-                for block_id in revert_info.allocated_block_ids.iter() {
-                    FileStateTracker::set_block_unlocked(*block_id as usize);
-                }
                 Err(e)
             }
         }
     }
-}
-
-struct BatchRevertInfo {
-    original_offset: u64,
-    allocated_block_ids: Vec<u64>,
 }
 
 impl Writer {
@@ -384,14 +348,14 @@ impl Writer {
     /// `need` bytes. Callers hold `current_block` and `current_offset`.
     fn seal_and_switch(&self, block: &mut Block, cur: &mut u64, need: u64) -> std::io::Result<()> {
         debug_print!("[writer] sealing: col={}, block_id={}, used={}, need={}, limit={}", self.col, block.id, *cur, need, block.limit);
-        FileStateTracker::set_block_unlocked(block.id as usize);
         let mut sealed = block.clone();
         sealed.used = *cur;
         sealed.flush()?;
-        let _ = self.reader.append_block_to_chain(&self.col, sealed);
-        // SAFETY: the caller holds both mutexes, so this writer exclusively owns the
-        // active block; the allocator's lock makes the handout unique.
-        *block = unsafe { self.allocator.alloc_block(need) }?;
+        // SAFETY: the caller holds both mutexes and the allocator hands out disjoint blocks.
+        let next = unsafe { self.allocator.alloc_block(need) }?;
+        self.reader.append_block_to_chain(&self.col, sealed)?;
+        FileStateTracker::unlock(block);
+        *block = next;
         *cur = 0;
         debug_print!("[writer] switched to new block: col={}, new_block_id={}", self.col, block.id);
         Ok(())

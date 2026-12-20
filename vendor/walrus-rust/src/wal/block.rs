@@ -21,6 +21,20 @@ pub(crate) struct Metadata {
     pub(crate) checksum: u64,
 }
 
+impl Metadata {
+    pub(crate) fn decode(header: &[u8]) -> std::io::Result<Option<Self>> {
+        let len = u16::from_le_bytes([header[0], header[1]]) as usize;
+        let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid WAL entry header");
+        if len == 0 {
+            return if header.iter().all(|b| *b == 0) { Ok(None) } else { Err(invalid()) };
+        }
+        let mut bytes = rkyv::AlignedVec::new();
+        bytes.extend_from_slice(header.get(2..2 + len).ok_or_else(invalid)?);
+        let meta = rkyv::from_bytes::<Metadata>(&bytes).map_err(|_| invalid())?;
+        Ok(Some(meta))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Block {
     pub(crate) id: u64,
@@ -65,39 +79,55 @@ impl Block {
         combined.extend_from_slice(data);
 
         let file_offset = self.offset + in_block_offset;
-        self.mmap()?.write(file_offset as usize, &combined);
+        self.mmap()?.write(file_offset as usize, &combined)
+    }
+
+    /// Recovered files are immutable. Pin the original inode before skipping
+    /// damage, so normal reclamation cannot destroy the evidence.
+    pub(crate) fn quarantine(&self, at: u64) -> std::io::Result<()> {
+        use std::{fs, os::unix::fs::MetadataExt, path::Path};
+        let path = Path::new(&self.file_path);
+        let root = path.parent().expect("segment belongs to a WAL directory");
+        let dir = root.join("quarantine").join("segments");
+        fs::create_dir_all(&dir)?;
+        let dest = dir.join(path.file_name().unwrap()).with_extension("bin");
+        if let Err(e) = fs::hard_link(path, &dest) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+            let identity = |m: fs::Metadata| (m.dev(), m.ino());
+            if identity(fs::metadata(path)?) != identity(fs::symlink_metadata(&dest)?) {
+                return Err(e);
+            }
+        }
+        for parent in dir.ancestors().take(3) {
+            fs::File::open(parent)?.sync_all()?;
+        }
+        eprintln!("WAL corruption at {} byte {}, preserved in {}", self.file_path, self.offset + at, dest.display());
         Ok(())
     }
 
+    pub(crate) fn metadata(&self, in_block_offset: u64) -> std::io::Result<Option<Metadata>> {
+        let Some(remaining) = self.limit.checked_sub(in_block_offset + PREFIX_META_SIZE as u64) else { return Ok(None) };
+        let mut header = [0; PREFIX_META_SIZE];
+        self.mmap()?.read((self.offset + in_block_offset) as usize, &mut header)?;
+        let Some(meta) = Metadata::decode(&header)? else { return Ok(None) };
+        if meta.read_size as u64 > remaining {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "WAL entry exceeds block"));
+        }
+        Ok(Some(meta))
+    }
+
     pub(crate) fn read(&self, in_block_offset: u64) -> std::io::Result<(Entry, usize)> {
-        let mut meta_buffer = vec![0; PREFIX_META_SIZE];
+        let meta = self.metadata(in_block_offset)?.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "empty WAL header"))?;
+        let actual_entry_size = meta.read_size;
         let file_offset = self.offset + in_block_offset;
         let mmap = self.mmap()?;
-        mmap.read(file_offset as usize, &mut meta_buffer);
-
-        // Read the actual metadata length from first 2 bytes
-        let meta_len = (meta_buffer[0] as usize) | ((meta_buffer[1] as usize) << 8);
-
-        if meta_len == 0 || meta_len > PREFIX_META_SIZE - 2 {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid metadata length: {}", meta_len)));
-        }
-
-        // Deserialize only the actual metadata bytes (skip the 2-byte length prefix)
-        let mut aligned = rkyv::AlignedVec::with_capacity(meta_len);
-        aligned.extend_from_slice(&meta_buffer[2..2 + meta_len]);
-
-        // SAFETY: `aligned` contains bytes we just read from our own file format.
-        // We bounded `meta_len` to PREFIX_META_SIZE and copy into an `AlignedVec`,
-        // which satisfies alignment requirements of rkyv.
-        let archived = unsafe { rkyv::archived_root::<Metadata>(&aligned[..]) };
-        let meta: Metadata =
-            archived.deserialize(&mut rkyv::Infallible).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "failed to deserialize metadata"))?;
-        let actual_entry_size = meta.read_size;
 
         // Read the actual data
         let new_offset = file_offset + PREFIX_META_SIZE as u64;
         let mut ret_buffer = vec![0; actual_entry_size];
-        mmap.read(new_offset as usize, &mut ret_buffer);
+        mmap.read(new_offset as usize, &mut ret_buffer)?;
 
         // Verify checksum
         let expected = meta.checksum;
@@ -119,7 +149,6 @@ impl Block {
         }
         let zeros = vec![0u8; len];
         let file_offset = self.offset + in_block_offset;
-        self.mmap()?.write(file_offset as usize, &zeros);
-        Ok(())
+        self.mmap()?.write(file_offset as usize, &zeros)
     }
 }

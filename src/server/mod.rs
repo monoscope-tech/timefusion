@@ -59,7 +59,7 @@ pub async fn bootstrap(cfg: Arc<AppConfig>) -> Result<Bootstrapped> {
     db.setup_session_udfs(&mut session_context)?;
     let registry: Arc<crate::read::functions::FnRegistry> = Arc::new(session_context.state());
 
-    crate::write::wal::boot_wal_gc(&cfg.core.wal_dir());
+    crate::write::wal::boot_wal_gc(&cfg.core.wal_dir())?;
 
     let t_layer = std::time::Instant::now();
     let mut layer = BufferedWriteLayer::with_config(Arc::clone(&cfg), registry)?.with_delta_writer(delta_write_callback);

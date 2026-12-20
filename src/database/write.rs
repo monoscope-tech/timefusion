@@ -1408,6 +1408,7 @@ impl Database {
             observability::TimedSection,
             write::wal::{FlushPublicationJournal, FlushPublicationState},
         };
+        use futures::{StreamExt, TryStreamExt, stream};
         let started = std::time::Instant::now();
         let _total = TimedSection::new("flush_recovery_total");
         layer.begin_publication_recovery(&[]);
@@ -1416,6 +1417,7 @@ impl Database {
             FlushPublicationJournal::paths(layer.wal().data_dir())?
         };
         let journals = paths.len();
+        let mut representatives = HashMap::new();
         let mut topics = HashSet::new();
         let (mut prepared, mut publishing, mut committed, mut aborted) = (0usize, 0usize, 0usize, 0usize);
         for path in &paths {
@@ -1429,15 +1431,33 @@ impl Database {
                 FlushPublicationState::Committed { .. } => committed += 1,
                 FlushPublicationState::Aborted => aborted += 1,
             }
-            if matches!(record.state, FlushPublicationState::Publishing { .. } | FlushPublicationState::Committed { .. }) {
-                topics.insert((record.project_id, record.table_name));
+            if let FlushPublicationState::Publishing { target, .. } | FlushPublicationState::Committed { target, .. } = record.state {
+                let topic = (record.project_id, record.table_name);
+                representatives.entry((target.table_uri, target.table_id)).or_insert_with(|| topic.clone());
+                topics.insert(topic);
             }
         }
         let topics = topics.into_iter().collect::<Vec<_>>();
         info!(journals, prepared, publishing, committed, aborted, topics = topics.len(), event = "flush_publication_recovery_started");
         layer.begin_publication_recovery(&topics);
+        // A cold open replays a Delta log and materializes its file list.
+        // Overlap at most two. Keep proof checks and resumption in journal order.
+        let resolve = async |project: &str, table: &str| {
+            let _timer = TimedSection::new("flush_recovery_resolve");
+            self.resolve_table(project, table).await
+        };
+        let physical_tables = representatives.len();
+        stream::iter(representatives.into_values())
+            .map(|(project, table)| async move {
+                let table_ref = resolve(&project, &table).await?;
+                let _timer = TimedSection::new("flush_recovery_refresh");
+                tokio::time::timeout(COMMIT_LOCK_OP_TIMEOUT, refresh_table_snapshot(&table_ref, self.incremental_snapshot())).await??;
+                Ok::<_, anyhow::Error>(())
+            })
+            .buffer_unordered(self.config.buffer.delta_scan_concurrency().min(2))
+            .try_collect::<()>()
+            .await?;
         let mut confirmed = 0;
-        let mut refreshed = HashSet::new();
         for path in paths {
             let (journal, record) = {
                 let _timer = TimedSection::new("flush_recovery_decode");
@@ -1450,14 +1470,7 @@ impl Database {
                 FlushPublicationState::Publishing { target, versions } => (target, versions.clone(), false),
                 FlushPublicationState::Committed { target, version } => (target, vec![*version], true),
             };
-            let table_ref = {
-                let _timer = TimedSection::new("flush_recovery_resolve");
-                self.resolve_table(&record.project_id, &record.table_name).await?
-            };
-            if refreshed.insert((target.table_uri.clone(), target.table_id.clone())) {
-                let _timer = TimedSection::new("flush_recovery_refresh");
-                tokio::time::timeout(COMMIT_LOCK_OP_TIMEOUT, refresh_table_snapshot(&table_ref, self.incremental_snapshot())).await??;
-            }
+            let table_ref = resolve(&record.project_id, &record.table_name).await?;
             let store = {
                 let table = table_ref.read().await;
                 anyhow::ensure!(
@@ -1535,7 +1548,7 @@ impl Database {
         info!(
             journals,
             topics = topics.len(),
-            physical_tables = refreshed.len(),
+            physical_tables,
             confirmed,
             elapsed_ms = started.elapsed().as_millis() as u64,
             event = "flush_publication_recovery_complete"

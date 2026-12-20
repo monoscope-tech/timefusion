@@ -58,9 +58,9 @@ pub(crate) const MAX_FILE_SIZE: u64 = DEFAULT_BLOCK_SIZE * BLOCKS_PER_FILE;
 pub(crate) const MAX_BATCH_ENTRIES: usize = 2000;
 pub(crate) const MAX_BATCH_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB total payload limit
 
-static LAST_MILLIS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static LAST_MILLIS: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn now_millis_str() -> String {
+pub(crate) fn next_segment_millis() -> u64 {
     let system_ms = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_else(|_| std::time::Duration::from_secs(0)).as_millis();
 
     let mut observed = LAST_MILLIS.load(Ordering::Relaxed);
@@ -69,7 +69,7 @@ pub(crate) fn now_millis_str() -> String {
         let candidate = if system_ms_u64 <= observed { observed.saturating_add(1) } else { system_ms_u64 };
 
         match LAST_MILLIS.compare_exchange(observed, candidate, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return candidate.to_string(),
+            Ok(_) => return candidate,
             Err(actual) => observed = actual,
         }
     }
