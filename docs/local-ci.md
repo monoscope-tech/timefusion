@@ -227,7 +227,8 @@ and smoke-test it before the existing handoff and readiness checks.
 ### Candidate signing
 
 A tag is a pointer anyone with package write access can move, and its labels say whatever the
-pusher wrote. So publishing signs the pushed digest with cosign, naming the input fingerprint
+pusher wrote. Publishing resolves the immutable pushed index to its Linux amd64 manifest and
+signs that digest with cosign, naming the input fingerprint
 (`io.timefusion.source-fingerprint`). `production-image.py resolve`, which both the master workflow
 and `make deploy` use, returns a candidate only when `cosign verify` passes against the committed
 public key `ci/cosign.pub` for the current inputs. An unsigned candidate, or one signed for other

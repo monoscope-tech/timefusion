@@ -18,6 +18,21 @@ def load():
 
 
 class CandidateSignatureTest(unittest.TestCase):
+    def test_publish_signs_the_runtime_inside_the_pushed_index(self):
+        image = load()
+        index, runtime = [image.REGISTRY + '@sha256:' + char * 64 for char in 'ab']
+        image.need_cosign = mock.Mock()
+        image.snapshot = lambda: ('tree', 'f' * 64)
+        image.signed_off = lambda: True
+        image.available = lambda ref: True
+        image.output = lambda *args: f'["{index}"]'
+        image.digest = mock.Mock(return_value=runtime)
+        image.run = mock.Mock()
+        with mock.patch.dict(os.environ):
+            image.publish()
+        image.digest.assert_called_once_with(index)
+        self.assertEqual(image.run.call_args.args[-1], runtime)
+
     # The input tag and its labels are whatever the last pusher wrote; only the publisher's
     # signature for these build inputs may promote the digest behind it.
     def test_resolve_promotes_only_a_candidate_signed_for_these_inputs(self):

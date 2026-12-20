@@ -104,23 +104,35 @@ async fn bloom_pruning_never_drops_updated_or_deleted_versions() -> Result<()> {
 #[tokio::test]
 async fn bloom_pruning_excludes_files_and_empty_needle_scans_zero_files() -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
+    use timefusion::{
+        database::scan_metric_names::PRUNED_FILES,
+        maintenance_coordinator::DAY_MICROS,
+        observability::{counter_value, init_local_metrics_for_test},
+    };
+    init_local_metrics_for_test();
     let (db, project_id) = setup("bloom_exclude").await?;
-    let ts = ts();
+    let ts = ts().div_euclid(DAY_MICROS) * DAY_MICROS;
 
-    // Two commits => two files, same project/date, disjoint trace_id sets.
+    // Two files on the boundary day, one a microsecond earlier and one in another tenant.
     insert(&db, &project_id, vec![row("a1", &project_id, ts, "trace-A")]).await?;
     insert(&db, &project_id, vec![row("b1", &project_id, ts, "trace-B")]).await?;
+    insert(&db, &project_id, vec![row("yesterday", &project_id, ts - 1, "trace-A")]).await?;
+    insert(&db, "other", vec![row("foreign", "other", ts, "trace-A")]).await?;
     db.bloom_sidecar_reconcile().await?;
+    let selected = counter_value(PRUNED_FILES);
 
     let reg = db.bloom_prune().expect("registry attached");
     let before = reg.stats.files_rejected.load(Relaxed);
-    assert_eq!(count_by_trace_id(&db, &project_id, "trace-A", ts).await?, 1);
+    assert_eq!(count_by_trace_id(&db, &project_id, "trace-A", ts + 3_600_000_000).await?, 1);
     assert!(reg.stats.files_rejected.load(Relaxed) > before, "querying a needle present in only one file must reject the other");
+    assert_eq!(counter_value(PRUNED_FILES) - selected, 1, "only the in-window file for this tenant should be selected");
 
     let before2 = reg.stats.files_rejected.load(Relaxed);
     // Needle in neither file: exercises the empty-include-selection path.
     assert_eq!(count_by_trace_id(&db, &project_id, "trace-nowhere", ts).await?, 0);
     assert!(reg.stats.files_rejected.load(Relaxed) >= before2 + 2, "an all-rejected needle must reject every in-window file");
+    assert_eq!(counter_value(PRUNED_FILES) - selected, 1, "a miss should select no additional files");
+    assert_eq!(count_by_trace_id(&db, &project_id, "trace-A", ts).await?, 2, "a window spanning midnight needs both days");
     Ok(())
 }
 

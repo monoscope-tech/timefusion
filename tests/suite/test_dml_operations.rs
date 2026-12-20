@@ -313,11 +313,16 @@ mod tests {
         format!("deleted={deleted} remaining={}", remaining.join(","))
     }
 
-    /// A source larger than the join-key IN-list bound (4096 rows) is split into
+    /// A source larger than the join-key IN-list bound is split into
     /// bounded scans and still updates exactly the matching rows.
     #[serial]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_update_from_source_beyond_key_pushdown_cap() -> Result<()> {
+        use timefusion::{
+            database::scan_metric_names::PRUNED_CALLS,
+            observability::{counter_value, init_local_metrics_for_test},
+        };
+        init_local_metrics_for_test();
         let (_db, ctx) = seeded(OTEL).await?;
 
         // 4100 keys: 4098 misses + Bob + Alice.
@@ -332,7 +337,9 @@ mod tests {
             names.join(","),
             tags.join(",")
         );
+        let before = counter_value(PRUNED_CALLS);
         assert_eq!(exec_dml(&ctx, &sql).await?, 2, "over-bound source chunks must still match exactly Bob and Alice");
+        assert!(counter_value(PRUNED_CALLS) > before, "name has no file stats, so its IN list should bypass kernel skipping");
         Ok(())
     }
 

@@ -406,6 +406,7 @@ pub mod scan_metric_names {
         DEDUP_WINNER_COMPACTION_ROWS_DROPPED = "timefusion.scan.dedup_winner_compaction_rows_dropped" as scan.dedup_winner_compaction_rows_dropped;
         MEM_PLAN_TOTAL = "timefusion.scan.mem_plan_total" as scan.mem_plan_total;
         PGWIRE_TOTAL = "timefusion.scan.pgwire_total" as pgwire.queries_total;
+        PGWIRE_FAILED_STATEMENT = "timefusion.pgwire.failed_statement" as pgwire.failed_statements_total;
         DECODE_BYTES_TOTAL = "timefusion.scan.decode_bytes_total" as scan_decode.bytes_total;
         DECODE_PRESSURE_THROTTLED = "timefusion.scan.decode_pressure_throttled" as scan_decode.pressure_throttled_total;
         // Heavy-query admission: a spilling-sort query admitted to the pool, one
@@ -4319,7 +4320,7 @@ impl Database {
             // only ones data-skipping and compaction prune on. Takes precedence over a
             // legacy `dataSkippingNumIndexedCols=-1` (delta-rs reads stats_columns first),
             // so that key is left alone rather than removed.
-            ("delta.dataSkippingStatsColumns".to_string(), stats_columns_for(schema_or_default(table_name))),
+            ("delta.dataSkippingStatsColumns".to_string(), stats_columns_for(schema_or_default(table_name)).join(",")),
         ]
         .into_iter()
         // Merge-on-read deletion vectors. Opt-in only; `ensure_table_properties` is
@@ -5437,7 +5438,7 @@ fn schema_optimize_sort_columns(schema: &crate::schema::TableSchema) -> Vec<delt
 /// (`delta.dataSkippingStatsColumns`). Deliberately narrow — stats over the
 /// whole wide schema cost a large share of process CPU parsing Add stats on
 /// every log replay. Partition columns are excluded: they're in the path.
-fn stats_columns_for(schema: &crate::schema::TableSchema) -> String {
+fn stats_columns_for(schema: &crate::schema::TableSchema) -> impl Iterator<Item = &str> {
     std::iter::once(schema.time_column_name())
         .chain(schema.sorting_columns.iter().map(|c| c.name.as_str()))
         .chain(schema.dedup_keys.iter().map(String::as_str))
@@ -5446,7 +5447,6 @@ fn stats_columns_for(schema: &crate::schema::TableSchema) -> String {
         .chain(schema.field_def(crate::write::INGESTED_AT).map(|_| crate::write::INGESTED_AT))
         .filter(|c| !schema.partitions.iter().any(|p| p == c))
         .unique()
-        .join(",")
 }
 
 /// **DECODED** bytes one repair slice may cover — the unit the sort allocates,
@@ -6433,6 +6433,10 @@ pub(crate) struct TailAdd {
 }
 
 impl TailAdd {
+    fn packable(&self, target: i64) -> bool {
+        self.size < target || self.strip
+    }
+
     /// Parse the raw Add stats JSON. The snapshot's parsed-stats column is not
     /// materialized on this path, so the kernel `stat_min_i64`/`stat_max_i64`
     /// accessors return `None` for every file and cannot be used here.
@@ -6523,22 +6527,16 @@ pub(crate) struct BinPolicy {
 /// that wedged one lane and not the other because they disagreed on `min_files`.
 /// Ordering still differs by design; the BUDGETS may not.
 pub(crate) fn select_bin(candidates: &[TailAdd], policy: BinPolicy) -> Vec<String> {
-    let has_unsorted = policy.level_unsorted_first && candidates.iter().any(|add| !add.is_sorted_run);
+    let has_unsorted = policy.level_unsorted_first && candidates.iter().any(|add| !add.is_sorted_run && add.packable(policy.target_size));
     // The pair floor applies to the limit the loop actually uses, not only to
     // the target: whichever budget wins, a bin that cannot hold two files
     // retires nothing and its cell re-enqueues forever.
-    let pair_floor = candidates.iter().map(|add| add.size).k_smallest(2).sum::<i64>();
+    // An oversized strip can make progress alone and must not raise the pair floor.
+    let pair_floor = candidates.iter().filter(|add| add.size < policy.target_size).map(|add| add.size).k_smallest(2).sum::<i64>();
     let limit = if has_unsorted { unsorted_bin_budget_bytes() } else { policy.target_size }.max(pair_floor);
 
-    let mut ordered: Vec<&TailAdd> = candidates
-        .iter()
-        // A file at or above target is converged and never packing's work,
-        // whatever its tags say — sortedness is Repair's job. EXCEPTION: a
-        // DV-bearing file is not converged at any size, it must be rewritten
-        // DV-free to restore parquet pushdown.
-        .filter(|add| add.size < policy.target_size || add.has_dv)
-        .filter(|add| !(has_unsorted && add.is_sorted_run))
-        .collect();
+    let mut ordered: Vec<&TailAdd> =
+        candidates.iter().filter(|add| add.packable(policy.target_size)).filter(|add| !(has_unsorted && add.is_sorted_run)).collect();
     match policy.order {
         BinOrder::SmallestFirst => ordered.sort_by_key(|add| add.size),
         BinOrder::EventTime => ordered.sort_by_key(|add| add.event_range.map_or(i64::MIN, |range| range.0)),
@@ -6605,9 +6603,10 @@ pub(crate) fn slice_bounds(covered: impl IntoIterator<Item = i64>, day_start: i6
 /// not. A cell whose every file carries a DV splits into one cell per file: a
 /// pack of them merge-sorts what 1:1 strips filter-copy, and it bypasses the
 /// strip budget. THE one grouping the planner and the packer share; no bounds is one cell.
-pub(crate) fn slice_cells(adds: impl IntoIterator<Item = TailAdd>, bounds: &[i64]) -> Vec<Vec<TailAdd>> {
+pub(crate) fn slice_cells(adds: impl IntoIterator<Item = TailAdd>, target: i64, bounds: &[i64]) -> Vec<Vec<TailAdd>> {
     let cell = |t: i64| bounds.partition_point(|bound| *bound <= t);
     adds.into_iter()
+        .filter(|add| add.packable(target))
         .enumerate()
         .filter_map(|(i, add)| match add.event_range {
             _ if bounds.is_empty() => Some((0, add)),
@@ -6626,8 +6625,7 @@ pub(crate) fn slice_cells(adds: impl IntoIterator<Item = TailAdd>, bounds: &[i64
 /// under-`target` files or an admitted DV file, each cut to those files. Empty
 /// means compliant. The packer bins exactly these through `select_cell_bin`.
 pub(crate) fn hygiene_debt(files: impl IntoIterator<Item = TailAdd>, target: i64, bounds: &[i64]) -> Vec<Vec<TailAdd>> {
-    let small = files.into_iter().filter(|add| add.size < target || add.strip).sorted_by_key(|add| add.size);
-    slice_cells(small, bounds).into_iter().filter(|cell| cell.len() >= 2 || cell.iter().any(|add| add.strip)).collect()
+    slice_cells(files, target, bounds).into_iter().filter(|cell| cell.len() >= 2 || cell.iter().any(|add| add.strip)).collect()
 }
 
 /// What the packer takes: the bin with the highest masked-row fraction, so
@@ -6660,8 +6658,7 @@ pub(crate) fn single_strip_selected(cells: &[Vec<TailAdd>], selected: &[String])
 /// choice, not a refusal — a masked strip outranks a clean pack by design.
 /// A selected lone strip is also useful work, even if it retires no file.
 pub(crate) fn refused_cells(cells: &[Vec<TailAdd>], policy: BinPolicy) -> usize {
-    let packable =
-        |cell: &Vec<TailAdd>| cell.iter().all(|add| add.is_sorted_run) && cell.iter().filter(|add| add.size < policy.target_size || add.has_dv).count() >= 2;
+    let packable = |cell: &Vec<TailAdd>| cell.len() >= 2 && cell.iter().all(|add| add.is_sorted_run);
     cells
         .iter()
         .filter(|cell| {

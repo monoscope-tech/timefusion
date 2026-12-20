@@ -308,6 +308,18 @@ SELECT variant_to_json(json_to_variant('{"system": {"device": "disk0"}}'))->'sys
 ----
 true
 
+# Native extraction must preserve the aggregate name used by the window's projection.
+query TIII
+SELECT bucket, COUNT(*) FILTER (WHERE variant_to_json(v)->>'signal' = 'active'),
+       COUNT(*) FILTER (WHERE variant_to_json(v)->>'signal' = 'missing'), COUNT(*) OVER ()
+FROM (VALUES ('a', json_to_variant('{"signal":"active"}')),
+             ('a', json_to_variant('{"signal":"missing"}')),
+             ('b', json_to_variant('{"signal":"missing"}'))) t(bucket, v)
+GROUP BY bucket ORDER BY bucket;
+----
+a 1 1 2
+b 0 1 2
+
 # === Arrow operators on JSON strings (via datafusion-functions-json) ===
 
 # Arrow operators on JSON strings
