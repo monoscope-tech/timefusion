@@ -540,6 +540,67 @@ async fn wait_for_manifest_entries(store: &dyn object_store::ObjectStore, projec
 
 #[serial]
 #[tokio::test(flavor = "multi_thread")]
+async fn replay_index_queue_retires_only_replaced_files_and_completed_builds() -> Result<()> {
+    use object_store::ObjectStoreExt;
+    use timefusion::{tantivy::search::parquet_rel_of_uri, write::DeferredTantivyFile};
+    let project = unique_project();
+    let dir = data_dir(&project);
+    std::fs::create_dir_all(&dir)?;
+    let table = Database::with_config(Arc::new(cfg(&project))).await?;
+    table.insert_records_batch(&project, TABLE, vec![make_batch(&project, &[("id1", "test", "ready")])], true, None).await?;
+    let live = table.list_file_uris(&project, TABLE).await?.pop().unwrap();
+    drop(table);
+    let stale = format!("{live}.retired.parquet");
+    let queue = dir.join("tantivy-recovery-pending.json");
+    let entry = |uri: &str| DeferredTantivyFile { project_id: project.clone(), table_name: TABLE.into(), uri: uri.to_owned() };
+    std::fs::write(&queue, serde_json::to_vec(&[entry(&stale), entry(&live)])?)?;
+    let (db, _, _) = build_db(&project, false).await?;
+    let svc = Arc::new(TantivyIndexService::new(Arc::new(object_store::memory::InMemory::new()), Arc::new(cfg(&project).tantivy), dir.join("scratch")));
+    let db = db.with_tantivy_indexer(svc.clone());
+    let layer = db.buffered_layer().unwrap();
+    assert_eq!(layer.deferred_tantivy_files().len(), 2);
+
+    // A missing object is not proof of replacement while Delta still references it.
+    let store = db.resolve_table(&project, TABLE).await?.read().await.log_store().object_store(None);
+    let path = object_store::path::Path::from(parquet_rel_of_uri(&live).unwrap());
+    let bytes = store.get(&path).await?.bytes().await?;
+    store.delete(&path).await?;
+    db.tantivy_reconcile_table(TABLE).await?;
+    assert_eq!(layer.deferred_tantivy_files(), [entry(&live)]);
+    store.put(&path, bytes.into()).await?;
+    db.tantivy_reconcile_table(TABLE).await?;
+    assert!(layer.deferred_tantivy_files().is_empty());
+    let pending: Vec<DeferredTantivyFile> = serde_json::from_slice(&std::fs::read(queue)?)?;
+    assert!(pending.is_empty());
+    let manifest = wait_for_manifest_entries(svc.object_store.as_ref(), &project, 1).await?;
+    assert!(manifest.entries.values().all(|e| !e.covered_files.contains(&stale)));
+    assert!(manifest.entries.values().any(|e| e.index.is_some() && e.covered_files.contains(&live)));
+
+    // A publish interrupted between the first shard and its root must leave
+    // both the indexed and the unindexed file visible until ordinary backfill.
+    db.insert_records_batch(&project, TABLE, vec![make_batch(&project, &[("id2", "test", "ready")])], true, None).await?;
+    svc.object_store.delete(&timefusion::tantivy::manifest_root_path(TABLE, &project)).await?;
+    assert!(timefusion::tantivy::load_manifest(svc.object_store.as_ref(), TABLE, &project).await?.entries.is_empty());
+    let search = Arc::new(TantivySearchService::new(svc.object_store.clone(), dir, svc.config.clone()));
+    svc.with_reader(&search);
+    let db = Arc::new(db.with_tantivy_search(search));
+    let mut ctx = db.clone().create_session_context();
+    db.setup_session_context(&mut ctx)?;
+    let sql = format!("SELECT id FROM {TABLE} WHERE project_id='{project}' AND text_match(status_message,'ready')");
+    assert_eq!(collect_ids(&ctx, &sql).await?, ["id1", "id2"]);
+    // This fixture's zero byte budget allows a single file per pass.
+    for expected in 1..=2 {
+        db.tantivy_reconcile_table(TABLE).await?;
+        let manifest = timefusion::tantivy::load_manifest(svc.object_store.as_ref(), TABLE, &project).await?;
+        assert_eq!(manifest.entries.values().filter(|e| e.is_complete()).count(), expected);
+        assert_eq!(collect_ids(&ctx, &sql).await?, ["id1", "id2"]);
+    }
+    db.shutdown().await?;
+    Ok(())
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread")]
 async fn delta_flushed_text_match_matches_baseline() -> Result<()> {
     let rows = [
         ("a", "auth", "user login successful"),
@@ -2256,8 +2317,10 @@ async fn verify_candidate_predicates(
 /// `body contains "x"` reaches TimeFusion as `body::text ~* 'x'`, planned as
 /// `variant_to_json(body)`; the JSON body index holds that same text, so the search routes
 /// and must equal the unindexed answer, MemBuffer rows and case variants included.
+#[test_case(40, false; "small index")]
+#[test_case(8192, true; "large index")]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_body_text_search_routes_through_the_json_index() -> Result<()> {
+async fn a_body_text_search_routes_through_the_json_index(fillers: i64, narrow: bool) -> Result<()> {
     use timefusion::{
         database::scan_metric_names::PREFILTER_USED,
         observability::{counter_value, init_local_metrics_for_test},
@@ -2267,7 +2330,7 @@ async fn a_body_text_search_routes_through_the_json_index() -> Result<()> {
     let (on, ctx, svc) = build_db(&format!("{id}-body-on"), true).await?;
     let (off, ctx_off, _) = build_db(&format!("{id}-body-off"), false).await?;
     let p = unique_project();
-    let now = chrono::Utc::now().timestamp_micros();
+    let now = chrono::Utc::now().date_naive().and_hms_opt(12, 0, 0).unwrap().and_utc().timestamp_micros();
     let batch = |rows: &[(i64, &str, &str)]| -> Result<RecordBatch> {
         let base = timed_batch(&p, &rows.iter().map(|(minutes, id, _)| (now - minutes * 60_000_000, id.to_string(), "INFO")).collect::<Vec<_>>());
         let at = base.schema().index_of("body")?;
@@ -2278,8 +2341,8 @@ async fn a_body_text_search_routes_through_the_json_index() -> Result<()> {
     };
     let mut flushed =
         vec![(1, "hit-upper", r#"{"msg":"upstream TIMEOUT","err":{"kind":"TIMEOUT","code":504}}"#), (2, "hit-nested", r#"{"err":{"kind":"timeout"}}"#)];
-    flushed.extend((0..40).map(|i| (3 + i, "", r#"{"msg":"ok"}"#)));
-    let ids: Vec<String> = (0..40).map(|i| format!("ok{i}")).collect();
+    flushed.extend((0..fillers).map(|i| (3 + i % 40, "", r#"{"msg":"ok"}"#)));
+    let ids: Vec<String> = (0..fillers).map(|i| format!("ok{i}")).collect();
     flushed.iter_mut().skip(2).zip(&ids).for_each(|(row, id)| row.1 = id);
     for db in [&on, &off] {
         db.insert_records_batch(&p, TABLE, vec![batch(&flushed)?], false, None).await?;
@@ -2327,6 +2390,16 @@ async fn a_body_text_search_routes_through_the_json_index() -> Result<()> {
         assert_eq!(counter_value(PREFILTER_USED), before + u64::from(routed), "{predicate}: routed must be {routed}");
         assert_eq!(ids, expected, "{predicate}");
         assert_eq!(ids, ordered_ids(&ctx_off, &sql).await?);
+    }
+
+    for (mins, routed) in [(5, false), (15, narrow), (59, narrow), (60, true)] {
+        let start = now - mins * 60_000_000i64;
+        let sql = format!(
+            "SELECT id FROM {TABLE} WHERE project_id='{p}' AND timestamp BETWEEN to_timestamp_micros({start}) AND to_timestamp_micros({now}) AND attributes->'err'->>'kind' = 'timeout' ORDER BY timestamp DESC LIMIT 5000"
+        );
+        let before = counter_value(PREFILTER_USED);
+        assert_eq!(ordered_ids(&ctx, &sql).await?, ordered_ids(&ctx_off, &sql).await?);
+        assert_eq!(counter_value(PREFILTER_USED) - before, u64::from(routed), "{mins} minute attribute window");
     }
 
     // Bind after optimization, as the pgwire plan cache does.

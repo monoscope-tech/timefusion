@@ -51,6 +51,8 @@ pub struct SearchStats {
     pub blob_fetch_bytes: AtomicU64,
     /// Ranged reads of bundles in place of whole-blob installs.
     pub range_reads: AtomicU64,
+    pub range_hedges: AtomicU64,
+    pub range_hedge_wins: AtomicU64,
     pub range_read_bytes: AtomicU64,
     /// Bundle ranges served by the disk cache instead of the object store.
     pub range_disk_hits: AtomicU64,
@@ -100,6 +102,41 @@ pub struct SearchStats {
 }
 
 impl SearchStats {
+    /// Race one extra copy of a stalled, small immutable GET. A failed
+    /// second attempt must never cancel a working first one.
+    async fn read_range(&self, store: &dyn ObjectStore, path: &ObjPath, range: std::ops::Range<u64>) -> std::io::Result<bytes::Bytes> {
+        static EXTRA: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let get = || async {
+            Self::add(&self.range_reads, 1);
+            Self::add(&self.range_read_bytes, range.end - range.start);
+            let bytes = store.get_range(path, range.clone()).await.map_err(std::io::Error::other)?;
+            if bytes.len() as u64 != range.end - range.start {
+                return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short index range"));
+            }
+            Ok(bytes)
+        };
+        let first = get();
+        tokio::pin!(first);
+        if range.end - range.start > 1 << 20 {
+            return first.await;
+        }
+        if let Ok(result) = tokio::time::timeout(Duration::from_millis(750), &mut first).await {
+            return result;
+        }
+        let Ok(_permit) = EXTRA.try_acquire() else { return first.await };
+        Self::add(&self.range_hedges, 1);
+        let second = get();
+        tokio::pin!(second);
+        tokio::select! {
+            biased;
+            result = &mut first => if result.is_ok() { result } else { second.await },
+            result = &mut second => if result.is_ok() {
+                Self::add(&self.range_hedge_wins, 1);
+                result
+            } else { first.await },
+        }
+    }
+
     fn add(c: &AtomicU64, n: u64) {
         c.fetch_add(n, Ordering::Relaxed);
     }
@@ -208,6 +245,7 @@ struct CachedRefusal {
     reason: &'static str,
 }
 
+const HIT_CAP: usize = 1_000_000;
 const MAX_CONCURRENT_INSTALLS: usize = 4;
 const MAX_CONCURRENT_WARMS: usize = 2;
 const MAX_QUEUED_WARMS: usize = 64;
@@ -225,6 +263,8 @@ const MAX_MERGED_DRIFT: u64 = 2;
 /// Source docs one remap merge may key: 16 bytes per source row plus 32 per output row, so
 /// ~190 MB at the cap, times the backfill's build concurrency (6 in prod).
 const MAX_REMAP_ROWS: u64 = 4_000_000;
+
+pub(crate) const PREFILTER_WINDOW_US: i64 = 3_600_000_000;
 
 fn window_width(time_range: Option<(i64, i64)>) -> u64 {
     time_range.map_or(u64::MAX, |(lo, hi)| hi.abs_diff(lo))
@@ -490,6 +530,14 @@ impl TantivySearchService {
             })
             .collect();
         if !wait_for_cold {
+            // On short attribute lookups, scanning small files costs less
+            // than opening their indexes and then scanning the survivors.
+            if time_range.is_some_and(|(lo, hi)| hi.saturating_sub(lo) < PREFILTER_WINDOW_US)
+                && !work.is_empty()
+                && work.iter().all(|(_, _, rows, ..)| *rows < 8192)
+            {
+                return Ok(Err("narrow_window"));
+            }
             let cold;
             (work, cold) = work.into_iter().partition(|(key, blob, .., bundle)| self.is_warm(table, project_id, key, blob, *bundle));
             if !cold.is_empty() {
@@ -513,6 +561,7 @@ impl TantivySearchService {
         // One count budget for the whole fan-out: once the in-flight counts pass the cap the
         // result is refused anyway, so no further index materializes hits.
         let counted = &Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fanout = work.len().min(self.config.search_concurrency());
         let mut tasks = futures::stream::iter(work.into_iter().map(|(key, blob_path, rows, entry_covered, ordinals_valid, window, bundle)| async move {
             let prepare_started = Instant::now();
             let opened = self.open_index(table, project_id, file_uuid(&key), &blob_path, bundle).await?;
@@ -534,36 +583,35 @@ impl TantivySearchService {
                     PredsQuery::Query(q) => {
                         let searcher = reader.searcher();
                         if bundled {
-                            super::hotcache::warm(&searcher, &*q).with_context(|| format!("warm index {uuid}"))?;
+                            super::hotcache::warm(&searcher, &*q, fanout).with_context(|| format!("warm index {uuid}"))?;
                         }
                         // Match and count only in-window docs: a sealed-day index spans the whole
                         // day, so its whole-index count overflows the cap for a few-hour fringe
                         // of a busy project. Sound for the zero-hit/row-selection sets because
                         // the window is a superset of the scan's own timestamp filter, and
                         // merge-on-read versions share their row's timestamp.
-                        let (q, rows): (Box<dyn Query>, u64) = match window {
-                            None => (q, rows),
-                            // No match in the whole index is no match in the window: skip the range
-                            // scorer, which opens the timestamp fast field per segment. The whole-index
-                            // row count only enlarges `indexed_rows`, which never hides a match.
-                            Some(_) if searcher.search(&*q, &tantivy::collector::Count).map_err(|e| anyhow!("count: {e}"))? == 0 => (q, rows),
+                        let count = |q: &dyn Query| searcher.search(q, &tantivy::collector::Count).context("count");
+                        let (q, rows, hits): (Box<dyn Query>, u64, usize) = match window {
+                            None => {
+                                let hits = count(&*q)?;
+                                (q, rows, hits)
+                            }
+                            // A whole-index miss needs neither the timestamp field nor another search.
+                            Some(_) if count(&*q)? == 0 => (q, rows, 0),
                             Some((lo, hi)) => {
                                 let range = ts_range(lo, hi);
-                                let in_window = searcher.search(&*range, &tantivy::collector::Count).map_err(|e| anyhow!("window count: {e}"))?;
-                                (Box::new(BooleanQuery::intersection(vec![q, range])), in_window as u64)
+                                let in_window = count(&*range)?;
+                                let q = BooleanQuery::intersection(vec![q, range]);
+                                let hits = count(&q)?;
+                                (Box::new(q), in_window as u64, hits)
                             }
                         };
-                        // Count-first: a per-index count over `max_hits` already
-                        // forces the abort, so establish it with the cheap Count
-                        // collector rather than materializing hits we'd discard.
-                        // `search()` passes usize::MAX, hence the saturating add.
-                        let count = searcher.search(&*q, &tantivy::collector::Count).map_err(|e| anyhow!("count: {e}"))?;
-                        if count > max_hits {
+                        if hits > max_hits.min(HIT_CAP) {
                             Err("delta_cap_exceeded_one_index")
-                        } else if counted.fetch_add(count, Ordering::Relaxed).saturating_add(count) > max_hits {
+                        } else if counted.fetch_add(hits, Ordering::Relaxed).saturating_add(hits) > max_hits {
                             Err("delta_cap_exceeded_combined")
                         } else {
-                            let hits = query_with_searcher(&searcher, &*q, Some(max_hits.saturating_add(1)))?;
+                            let hits = if hits == 0 { Vec::new() } else { query_with_searcher(&searcher, &*q, Some(hits))? };
                             SearchStats::add(&me.stats.hits_materialized, hits.len() as u64);
                             Ok((Some(hits), rows, entry_covered, ordinals_valid))
                         }
@@ -705,6 +753,7 @@ impl TantivySearchService {
                 Some((key.clone(), blob.to_string(), window, e.bundle_head, e.element_fields.clone(), e.covered_files.clone()))
             })
             .collect();
+        let fanout = work.len().min(self.config.search_concurrency());
         let found: Vec<(Vec<i64>, Vec<String>)> = futures::stream::iter(work.into_iter().map(|(key, blob, window, bundle, elements, covered)| {
             let query = query.clone();
             async move {
@@ -716,7 +765,7 @@ impl TantivySearchService {
                     let Some(q) = query(&index, &elements)? else { return Ok((Vec::new(), Vec::new())) };
                     let searcher = reader.searcher();
                     if bundled {
-                        super::hotcache::warm(&searcher, &*q)?;
+                        super::hotcache::warm(&searcher, &*q, fanout)?;
                     }
                     let q: Box<dyn Query> = match window {
                         None => q,
@@ -944,7 +993,11 @@ impl TantivySearchService {
         if let Some(v) = self.cached_reader(&key) {
             return Ok(v);
         }
-        let head = self.object_store.get_range(&ObjPath::from(blob_path), 0..head_len).await.with_context(|| format!("get head of {blob_path}"))?;
+        let head = self
+            .stats
+            .read_range(self.object_store.as_ref(), &ObjPath::from(blob_path), 0..head_len)
+            .await
+            .with_context(|| format!("get head of {blob_path}"))?;
         let index = super::open_index_in(self.bundle_directory(blob_path, head)?)?;
         let reader = super::immutable_reader(&index).map_err(|e| anyhow!("open bundle reader: {e}"))?;
         SearchStats::add(&self.stats.bundle_opens, 1);
@@ -1199,9 +1252,7 @@ impl StoreSource {
     }
 
     async fn fetch(&self, range: std::ops::Range<u64>) -> std::io::Result<bytes::Bytes> {
-        SearchStats::add(&self.stats.range_reads, 1);
-        SearchStats::add(&self.stats.range_read_bytes, range.end - range.start);
-        self.store.get_range(&self.path, range).await.map_err(std::io::Error::other)
+        self.stats.read_range(self.store.as_ref(), &self.path, range).await
     }
 
     async fn read_chunked(&self, range: std::ops::Range<u64>, cache: &crate::storage::SharedFoyerCache, len: u64) -> std::io::Result<bytes::Bytes> {
@@ -1257,6 +1308,7 @@ impl super::hotcache::BundleSource for StoreSource {
             })
         };
         match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(fetch),
             Ok(_) => std::thread::scope(|s| s.spawn(fetch).join()).map_err(|_| std::io::Error::other("bundle fetch panicked"))?,
             Err(_) => fetch(),
         }
@@ -1614,7 +1666,6 @@ pub fn query_with_searcher(searcher: &Searcher, query: &dyn Query, limit: Option
     let ts_field = schema.get_field(TS_FIELD).map_err(|e| anyhow!("missing _timestamp: {e}"))?;
     let id_field = schema.get_field(ID_FIELD).map_err(|e| anyhow!("missing _id: {e}"))?;
 
-    const HIT_CAP: usize = 1_000_000;
     // Clamp even explicit limits: `search()` passes usize::MAX through
     // max_hits, and tantivy's TopDocs multiplies the limit internally —
     // an unclamped huge limit overflows (debug panic).
@@ -1659,6 +1710,58 @@ pub fn query_with_searcher(searcher: &Searcher, query: &dyn Query, limit: Option
 #[cfg(test)]
 mod disk_chunk_tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_immutable_read_can_retry_without_delaying_a_healthy_read() -> anyhow::Result<()> {
+        use object_store::{
+            ObjectStoreExt,
+            memory::InMemory,
+            throttle::{ThrottleConfig, ThrottledStore},
+        };
+        let mem = InMemory::new();
+        let path = ObjPath::from("index/bundle");
+        mem.put(&path, bytes::Bytes::from_static(b"0123456789").into()).await?;
+        let store = Arc::new(ThrottledStore::new(mem, ThrottleConfig::default()));
+        let source = StoreSource::new(store.clone(), path, Default::default(), None);
+        let now = tokio::time::Instant::now();
+        assert_eq!(source.fetch(0..2).await?, b"01"[..]);
+        assert!(now.elapsed() < Duration::from_millis(5));
+        assert_eq!(source.stats.range_reads.load(Ordering::Relaxed), 1);
+        store.config_mut(|c| c.wait_get_per_call = Duration::from_secs(57));
+        let mut stalled = Box::pin(source.fetch(2..7));
+        assert!(futures::poll!(&mut stalled).is_pending());
+        store.config_mut(|c| c.wait_get_per_call = Duration::ZERO);
+        assert_eq!(stalled.await?, b"23456"[..]);
+        assert_eq!(source.stats.range_reads.load(Ordering::Relaxed), 3);
+        assert_eq!(source.stats.range_hedge_wins.load(Ordering::Relaxed), 1);
+        assert!(now.elapsed() < Duration::from_secs(2), "a healthy retry should win, took {:?}", now.elapsed());
+        assert_eq!(source.fetch(5..12).await.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_reads_share_a_fixed_retry_budget() -> anyhow::Result<()> {
+        use object_store::{
+            memory::InMemory,
+            throttle::{ThrottleConfig, ThrottledStore},
+        };
+        let mem = InMemory::new();
+        let path = ObjPath::from("index/bundle");
+        mem.put(&path, bytes::Bytes::from(vec![9; (1 << 20) + 1]).into()).await?;
+        let store = Arc::new(ThrottledStore::new(mem, ThrottleConfig { wait_get_per_call: Duration::from_secs(8), ..Default::default() }));
+        let source = StoreSource::new(store.clone(), path, Default::default(), None);
+        let mut stalled = Box::pin(futures::future::try_join_all((0..8).map(|_| source.fetch(2..7))));
+        assert!(futures::poll!(&mut stalled).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(futures::poll!(&mut stalled).is_pending());
+        assert_eq!(source.stats.range_hedges.load(Ordering::Relaxed), 4);
+        assert!(stalled.await?.iter().all(|result| result.as_ref() == [9; 5]));
+        assert_eq!(source.stats.range_reads.load(Ordering::Relaxed), 12);
+        assert_eq!(source.stats.range_hedge_wins.load(Ordering::Relaxed), 0);
+        source.fetch(0..(1 << 20) + 1).await?;
+        assert_eq!(source.stats.range_reads.load(Ordering::Relaxed), 13);
+        Ok(())
+    }
 
     /// A range the disk tier has never seen whole is still served from its aligned chunks:
     /// a partly evicted index asks for different runs than the read that filled the cache.

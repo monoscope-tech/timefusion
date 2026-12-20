@@ -1,4 +1,5 @@
 use super::*;
+use crate::tantivy::search::PREFILTER_WINDOW_US;
 
 #[derive(Debug, Clone)]
 pub struct ProjectRoutingTable {
@@ -952,12 +953,9 @@ impl ProjectRoutingTable {
         // drop valid rows); the MemBuffer side prefilters under its own bucket lock. The tree
         // comes from the unstripped filters: mutable predicates must be detected, and a Variant
         // column's `text_match` never reaches the legs.
-        let text_match_tree = crate::tantivy::udf::collect_text_match_tree(&self.apply_time_series_optimizations(routed_filters)).or_else(|| {
-            if !self.database.config.tantivy.route_equality() || mutable.is_none() {
-                return None;
-            }
-            routed_filters.iter().find_map(|f| crate::read::optimizers::variant_needle(&self.table_name, f))
-        });
+        let text = crate::tantivy::udf::collect_text_match_tree(&self.apply_time_series_optimizations(routed_filters));
+        let use_kv = text.is_none() && self.database.config.tantivy.route_equality() && mutable.is_some();
+        let text_match_tree = if use_kv { routed_filters.iter().find_map(|f| crate::read::optimizers::variant_needle(&self.table_name, f)) } else { text };
         // Query [lo,hi] timestamp window, shared by the tantivy prefilter and the skip-delta
         // watermark check below.
         let query_time_range = filters_time_range(&optimized_filters);
@@ -1009,7 +1007,9 @@ impl ProjectRoutingTable {
                 debug!("Tantivy prefilter skipped for {}/{}: {}", project_id, self.table_name, reason);
                 Default::default()
             };
-            if query_time_range.as_ref().is_some_and(|window| !prefilter_window(window)) {
+            // Attribute equality uses the trigram dictionary. Raw trace IDs
+            // still need the wider window to pay for their term dictionary.
+            if query_time_range.is_some_and(|(lo, hi)| hi.saturating_sub(lo) < if use_kv { 900_000_000 } else { PREFILTER_WINDOW_US }) {
                 skip("narrow_window")
             } else {
                 // ONE pass over the in-window index set: the predicate tree compiles to a single
@@ -2143,7 +2143,7 @@ mod stale_coverage_metric_tests {
 /// to a few row groups, while a term query loads the field's whole term dictionary per index
 /// (prod: 49-119 MB, 3.9-7.4 s for a ±5 min trace-id lookup that scans raw in 0.1-0.2 s).
 fn prefilter_window(&(lo, hi): &(i64, i64)) -> bool {
-    hi.saturating_sub(lo) >= 3_600_000_000
+    hi.saturating_sub(lo) >= PREFILTER_WINDOW_US
 }
 
 /// Past this many candidate timestamps a mutable predicate is common enough that the

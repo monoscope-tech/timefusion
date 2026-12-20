@@ -842,10 +842,13 @@ impl BufferedWriteLayer {
         self.deferred_tantivy_files.lock().unwrap().clone()
     }
 
-    pub fn complete_deferred_tantivy_file(&self, file: &DeferredTantivyFile) {
+    pub(crate) fn retain_deferred_tantivy_files(&self, keep: impl Fn(&DeferredTantivyFile) -> bool) {
         let mut files = self.deferred_tantivy_files.lock().unwrap();
-        files.retain(|f| f != file);
-        persist_deferred_tantivy_files(&self.deferred_tantivy_path, &files);
+        let count = files.len();
+        files.retain(keep);
+        if files.len() != count {
+            persist_deferred_tantivy_files(&self.deferred_tantivy_path, &files);
+        }
     }
 
     fn defer_tantivy_files(&self, project_id: &str, table_name: &str, uris: Vec<String>) {
@@ -2526,9 +2529,11 @@ impl BufferedWriteLayer {
         } else if let Some(cb) = self.tantivy_index_callback.clone() {
             let (pid, tname, bid, sem) = (bucket.project_id.clone(), bucket.table_name.clone(), bucket.bucket_id, self.tantivy_spawn_sem.clone());
             tokio::spawn(async move {
+                // The file indexer can drop the flushed Arrow buffers before queueing.
+                let build = cb(pid.clone(), tname.clone(), batches, added_files);
                 // semaphore closed — process is shutting down
                 let Ok(_permit) = sem.acquire_owned().await else { return };
-                if let Err(e) = cb(pid.clone(), tname.clone(), batches, added_files).await {
+                if let Err(e) = build.await {
                     crate::observability::record_tantivy_build_failure();
                     warn!("Tantivy index build failed (non-fatal): project={}, table={}, bucket_id={}: {:#}", pid, tname, bid, e);
                 }
@@ -3502,6 +3507,28 @@ mod tests {
 
     fn create_test_batch(project_id: &str) -> RecordBatch {
         json_to_batch(vec![test_span("test1", "span1", project_id), test_span("test2", "span2", project_id), test_span("test3", "span3", project_id)]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn waiting_for_an_index_slot_releases_committed_batches() {
+        let (_dir, cfg, project, table) = test_ids_env("index");
+        let captured = Arc::new(std::sync::OnceLock::new());
+        let seen = captured.clone();
+        let delta: DeltaWriteCallback = Arc::new(move |_, _, batches, _| {
+            seen.set(Arc::downgrade(batches[0].column(0))).unwrap();
+            Box::pin(async { Ok(vec!["part.parquet".into()]) })
+        });
+        let layer = Arc::new(
+            crate::support::test_helpers::test_layer(cfg)
+                .unwrap()
+                .with_delta_writer(delta)
+                .with_tantivy_indexer(Arc::new(|_, _, _, _| Box::pin(async { Ok(()) }))),
+        );
+        let _blocked = layer.tantivy_spawn_sem.acquire_many(layer.tantivy_spawn_sem.available_permits() as u32).await.unwrap();
+        layer.insert(&project, &table, vec![span_batch("i", "span", &project, sealed_ts())]).await.unwrap();
+        layer.flush_all_now().await.unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(captured.get().unwrap().strong_count(), 0);
     }
 
     /// Absurd client event timestamps must be dropped at admission, before the

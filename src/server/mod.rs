@@ -126,7 +126,6 @@ pub async fn bootstrap(cfg: Arc<AppConfig>) -> Result<Bootstrapped> {
     db.preload_tables();
     db.spawn_tantivy_backfill();
     db.spawn_tantivy_prefetch();
-    db.spawn_deferred_tantivy_reindex(Arc::clone(&buffered_layer));
 
     Ok(Bootstrapped { db, buffered_layer, session_ctx: Arc::new(session_context), shutdown: CancellationToken::new() })
 }
@@ -390,13 +389,9 @@ fn client_statement_timeout(client: &(impl ClientInfo + ?Sized)) -> Option<std::
     client.metadata().get("statement_timeout_ms").and_then(|value| value.parse::<u64>().ok()).map(std::time::Duration::from_millis)
 }
 
-/// Writes are exempt from the statement timeout: the deadline is enforced by
-/// DROPPING the in-flight future, and the DML path commits inside it, so
-/// cancelling would report failure for a write that is already partly durable.
-/// A write found only by the embedded-keyword fallback (`WITH ...`, `EXPLAIN ...`) is confirmed from the
-/// parsed statement, so keyword text inside identifiers or literals cannot exempt a read. A leading write
-/// keyword is trusted without parsing, keeping large ingest statements off the parser.
-fn statement_timeout_applies(query: &str) -> bool {
+// Confirm an embedded write keyword using the parsed SQL. A quoted name
+// containing "delete" must not disable the deadline on a read.
+fn parsed_read(query: &str) -> bool {
     use datafusion::sql::sqlparser::{
         ast::{Query, SetExpr, Statement},
         dialect::PostgreSqlDialect,
@@ -420,14 +415,7 @@ fn statement_timeout_applies(query: &str) -> bool {
             _ => None,
         }
     }
-    if !matches!(classify_query(query).0, QueryKind::Dml | QueryKind::Ddl) {
-        return true;
-    }
-    let q = normalized_query(query);
-    if QUERY_KINDS.iter().any(|(kw, ..)| q.starts_with(kw)) {
-        return false;
-    }
-    matches!(Parser::parse_sql(&PostgreSqlDialect {}, query).ok().as_deref(), Some([statement]) if read(statement) == Some(true))
+    Parser::parse_sql(&PostgreSqlDialect {}, query).is_ok_and(|statements| statements.iter().all(|s| read(s) == Some(true)))
 }
 
 async fn run_with_statement_timeout<T>(
@@ -441,30 +429,19 @@ async fn run_with_statement_timeout<T>(
     Ok((result, deadline))
 }
 
-#[derive(Clone)]
-struct StreamFailureContext {
+/// Shared by the row streams. Keep only the redacted template and record
+/// latency when the last stream ends, including rows produced after planning.
+struct StatementLatency {
+    metrics: Option<Arc<crate::database::ScanMetrics>>,
+    operation: &'static str,
     fingerprint: String,
     template: String,
     tables: String,
     project_id: String,
     protocol: &'static str,
-    deadline_ms: Option<u64>,
+    timeout: Option<std::time::Duration>,
     started_at: std::time::Instant,
-    latency: Option<Arc<StatementLatency>>,
-}
-
-/// Records a statement's latency when its last row stream ends or is dropped.
-/// `do_query` returns before any row is produced, so timing its return would
-/// miss all streamed execution.
-struct StatementLatency {
-    metrics: Option<Arc<crate::database::ScanMetrics>>,
-    query: String,
-    protocol: &'static str,
-    project_id: String,
-    started_at: std::time::Instant,
-    /// Until `do_query` returned: parse, plan and rollup routing.
-    planned_us: u64,
-    /// Until the first row: admission, scan permits and execution to the first batch.
+    planned_us: Option<u64>,
     first_row_us: std::sync::OnceLock<u64>,
     rows: std::sync::atomic::AtomicU64,
     stream_failed: std::sync::atomic::AtomicBool,
@@ -472,38 +449,44 @@ struct StatementLatency {
 
 impl Drop for StatementLatency {
     fn drop(&mut self) {
+        let Some(planned) = self.planned_us else { return };
         let duration_us = self.started_at.elapsed().as_micros() as u64;
-        // A failed stream already logged `pgwire.stream_failed` with its duration.
         if self.stream_failed.load(std::sync::atomic::Ordering::Relaxed) {
             self.metrics.iter().for_each(|m| m.record_pgwire_query(duration_us));
         } else {
-            let phases = (self.planned_us, self.first_row_us.get().copied().unwrap_or(duration_us));
-            record_statement_latency(
-                self.metrics.as_deref(),
-                &self.query,
-                (self.protocol, &self.project_id, "execute"),
-                duration_us,
-                *self.rows.get_mut(),
-                None,
-                Some(phases),
-            );
+            let phases = (planned, self.first_row_us.get().copied().unwrap_or(duration_us));
+            let rows = *self.rows.get_mut();
+            record_statement_latency(self, "execute", duration_us, rows, None, Some(phases));
         }
     }
 }
 
-impl StreamFailureContext {
-    /// `bound_project`: the project bound to a `project_id = $N` placeholder, when known.
+impl StatementLatency {
     fn new(query: &str, protocol: &'static str, timeout: Option<std::time::Duration>, started_at: std::time::Instant, bound_project: Option<String>) -> Self {
-        let (tables, project_id) = query_dimensions(query);
+        let (kind, operation, q) = classify_query(query);
+        let (tables, project_id) = query_dimensions(query, &q);
+        let timeout = timeout.filter(|_| kind.timed());
+        let fingerprint = format!("{:032x}", twox_hash::XxHash3_128::oneshot(q.as_bytes()));
+        let template = query_template(q);
+        let span = tracing::Span::current();
+        span.record("query.type", kind.as_str());
+        span.record("query.operation", operation);
+        span.record("db.operation", operation);
+        span.record("query.text", template.as_str());
         Self {
-            fingerprint: query_fingerprint(query),
-            template: query_template(query),
+            operation,
+            fingerprint,
+            template,
             tables,
             project_id: bound_project.unwrap_or_else(|| project_id.to_owned()),
             protocol,
-            deadline_ms: timeout.map(|timeout| timeout.as_millis().min(u128::from(u64::MAX)) as u64),
+            timeout,
             started_at,
-            latency: None,
+            metrics: None,
+            planned_us: None,
+            first_row_us: std::sync::OnceLock::new(),
+            rows: 0.into(),
+            stream_failed: false.into(),
         }
     }
 }
@@ -527,38 +510,36 @@ fn stream_failure_class(error: &PgWireError) -> &'static str {
     }
 }
 
-fn with_response_deadline(response: Response, deadline: Option<tokio::time::Instant>, context: StreamFailureContext) -> Response {
+fn with_response_deadline(response: Response, deadline: Option<tokio::time::Instant>, context: Arc<StatementLatency>) -> Response {
     match response {
         Response::Query(QueryResponse { command_tag, row_schema, data_rows, .. }) => {
             // do_query returns before rows are consumed. Keep its scrubbed query
             // context for failures raised during execution, including timeouts.
+            use std::task::Poll;
             let span = tracing::Span::current();
-            let data_rows = stream::unfold(Some(data_rows), move |rows| {
-                let span = span.clone();
-                let context = context.clone();
-                async move {
-                    let mut rows = rows?;
-                    let next = match deadline {
-                        Some(deadline) => match tokio::time::timeout_at(deadline, rows.next()).await {
-                            Ok(Some(row)) => Some((row, Some(rows))),
-                            Ok(None) => None,
-                            Err(_) => Some((Err(statement_timeout_error()), None)),
-                        },
-                        None => rows.next().await.map(|row| (row, Some(rows))),
-                    };
-                    if let (Some(latency), Some((row, _))) = (&context.latency, &next) {
-                        use std::sync::atomic::Ordering::Relaxed;
-                        match row {
-                            Ok(_) => {
-                                latency.first_row_us.get_or_init(|| latency.started_at.elapsed().as_micros() as u64);
-                                latency.rows.fetch_add(1, Relaxed);
-                            }
-                            Err(_) => latency.stream_failed.store(true, Relaxed),
-                        }
+            let mut rows = Some(data_rows);
+            let mut timeout = deadline.map(|at| Box::pin(tokio::time::sleep_until(at)));
+            let data_rows = stream::poll_fn(move |cx| {
+                use std::sync::atomic::Ordering::Relaxed;
+                let _entered = span.enter();
+                let Some(stream) = &mut rows else { return Poll::Ready(None) };
+                let row = match stream.poll_next_unpin(cx) {
+                    Poll::Ready(Some(row)) => row,
+                    Poll::Pending if timeout.as_mut().is_some_and(|timer| timer.as_mut().poll(cx).is_ready()) => {
+                        rows = None;
+                        Err(statement_timeout_error())
                     }
-                    if let Some((Err(error), _)) = &next {
+                    other => return other,
+                };
+                match &row {
+                    Ok(_) => {
+                        context.first_row_us.get_or_init(|| context.started_at.elapsed().as_micros() as u64);
+                        context.rows.fetch_add(1, Relaxed);
+                    }
+                    Err(error) => {
+                        context.stream_failed.store(true, Relaxed);
                         // `?` escapes multiline causes so line-based collectors keep the full error on one line.
-                        crate::observability::maintenance_stats().pgwire_stream_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        crate::observability::maintenance_stats().pgwire_stream_failed.fetch_add(1, Relaxed);
                         warn!(
                             event = "pgwire.stream_failed",
                             stage = "stream",
@@ -568,15 +549,14 @@ fn with_response_deadline(response: Response, deadline: Option<tokio::time::Inst
                             query.tables = %context.tables,
                             project.id = %context.project_id,
                             protocol = context.protocol,
-                            deadline_ms = ?context.deadline_ms,
+                            deadline_ms = ?context.timeout.map(|t|t.as_millis().min(u128::from(u64::MAX)) as u64),
                             duration_us = context.started_at.elapsed().as_micros() as u64,
                             error = ?error.to_string(),
                             "PostgreSQL row stream failed"
                         );
                     }
-                    next
                 }
-                .instrument(span)
+                Poll::Ready(Some(row))
             });
             let mut response = QueryResponse::new(row_schema, data_rows);
             response.set_command_tag(&command_tag);
@@ -589,43 +569,25 @@ fn with_response_deadline(response: Response, deadline: Option<tokio::time::Inst
 /// The shared tail of both protocol handlers: the giant-statement gate, the
 /// `datafusion.execute` span, the statement deadline, and the latency/failure
 /// events. `finish` applies the deadline to whatever shape of response the
-/// protocol returns, and its row streams carry the latency record to their end. Failures are logged from INSIDE the query span so the
-/// span's `query.text` lands on the same line as the error.
+/// protocol returns. Its row streams keep the latency record until they end.
 async fn run_statement<T, R>(
     scan_metrics: Option<Arc<crate::database::ScanMetrics>>, max_statement_secs: u64, client_timeout: Option<std::time::Duration>, query: &str,
     (protocol, bound_project): (&'static str, Option<String>), execute: impl std::future::Future<Output = PgWireResult<T>>,
-    finish: impl FnOnce(T, Option<tokio::time::Instant>, StreamFailureContext) -> R,
+    finish: impl FnOnce(T, Option<tokio::time::Instant>, Arc<StatementLatency>) -> R,
 ) -> PgWireResult<R> {
     let _giant = giant_stmt_permit(query.len()).await;
     let execute_span = tracing::trace_span!(parent: &tracing::Span::current(), "datafusion.execute");
     let t0 = std::time::Instant::now();
-    let timeout = effective_statement_timeout(client_timeout, max_statement_secs, batch_statement_secs()).filter(|_| statement_timeout_applies(query));
-    let context = StreamFailureContext::new(query, protocol, timeout, t0, bound_project);
-    match run_with_statement_timeout(timeout, execute.instrument(execute_span)).await {
+    let timeout = effective_statement_timeout(client_timeout, max_statement_secs, batch_statement_secs());
+    let mut context = StatementLatency::new(query, protocol, timeout, t0, bound_project);
+    context.metrics = scan_metrics;
+    match run_with_statement_timeout(context.timeout, execute.instrument(execute_span)).await {
         Ok((value, deadline)) => {
-            let latency = StatementLatency {
-                metrics: scan_metrics,
-                query: query.to_owned(),
-                protocol,
-                project_id: context.project_id.clone(),
-                started_at: t0,
-                planned_us: t0.elapsed().as_micros() as u64,
-                first_row_us: std::sync::OnceLock::new(),
-                rows: 0.into(),
-                stream_failed: false.into(),
-            };
-            Ok(finish(value, deadline, StreamFailureContext { latency: Some(Arc::new(latency)), ..context }))
+            context.planned_us = Some(t0.elapsed().as_micros() as u64);
+            Ok(finish(value, deadline, Arc::new(context)))
         }
         Err(error) => {
-            record_statement_latency(
-                scan_metrics.as_deref(),
-                query,
-                (protocol, &context.project_id, "execute"),
-                t0.elapsed().as_micros() as u64,
-                0,
-                Some(&error),
-                None,
-            );
+            record_statement_latency(&context, "execute", t0.elapsed().as_micros() as u64, 0, Some(&error), None);
             warn!(protocol, error = %error, "statement failed");
             Err(error)
         }
@@ -1171,6 +1133,11 @@ pub(crate) enum QueryKind {
 }
 
 impl QueryKind {
+    // Dropping a write at the deadline can report failure after a partial commit.
+    fn timed(self) -> bool {
+        matches!(self, Self::Select | Self::Other)
+    }
+
     /// The `query.type` span field.
     fn as_str(self) -> &'static str {
         match self {
@@ -1182,81 +1149,109 @@ impl QueryKind {
     }
 }
 
-/// (keyword, space-padded keyword, kind, operation).
-const QUERY_KINDS: [(&str, &str, QueryKind, &str); 7] = [
-    ("select", " select ", QueryKind::Select, "SELECT"),
-    ("update", " update ", QueryKind::Dml, "UPDATE"),
-    ("delete", " delete ", QueryKind::Dml, "DELETE"),
-    ("insert", " insert ", QueryKind::Dml, "INSERT"),
-    ("create", " create ", QueryKind::Ddl, "CREATE"),
-    ("drop", " drop ", QueryKind::Ddl, "DROP"),
-    ("alter", " alter ", QueryKind::Ddl, "ALTER"),
-];
-
-/// Leading keyword first, across ALL kinds, before any embedded-keyword fallback: the fallback
-/// exists for prefixed statements (`WITH ... SELECT`, `EXPLAIN SELECT`), and scanning it in table
-/// order let `select` win on `INSERT ... SELECT` — handing a write the read-only statement timeout.
-/// In the fallback pass a write outranks a read for the same reason.
-fn classify_query(query: &str) -> (QueryKind, &'static str) {
-    // Classify on the normalized text (string literals and comments stripped), so a keyword
-    // inside a literal cannot drive the decision — e.g. `WITH a AS (...) SELECT ... WHERE x
-    // <> ' delete '` is a read, not DML, and must not escape the read-only statement timeout.
+// A CTE can end directly against the next keyword. Scan whole words
+// only until we know the operation, including writes after a first read.
+fn classify_query(query: &str) -> (QueryKind, &'static str, String) {
     let q = normalized_query(query);
-    let embedded = || QUERY_KINDS.iter().filter(|(_, _, kind, _)| *kind != QueryKind::Select).chain(QUERY_KINDS.iter());
-    QUERY_KINDS
-        .iter()
-        .find(|(kw, ..)| q.starts_with(kw))
-        .or_else(|| embedded().find(|(_, padded, ..)| q.contains(padded)))
-        .map_or((QueryKind::Other, "UNKNOWN"), |&(.., kind, operation)| (kind, operation))
+    let mut result = (QueryKind::Other, "UNKNOWN");
+    for (i, word) in q.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$')).enumerate() {
+        result = match word {
+            "select" => (QueryKind::Select, "SELECT"),
+            "insert" => (QueryKind::Dml, "INSERT"),
+            "update" => (QueryKind::Dml, "UPDATE"),
+            "delete" => (QueryKind::Dml, "DELETE"),
+            "merge" => (QueryKind::Dml, "MERGE"),
+            "create" => (QueryKind::Ddl, "CREATE"),
+            "drop" => (QueryKind::Ddl, "DROP"),
+            "alter" => (QueryKind::Ddl, "ALTER"),
+            _ => continue,
+        };
+        if !result.0.timed() {
+            if i > 0 && parsed_read(query) {
+                result = (QueryKind::Select, "SELECT");
+            }
+            break;
+        }
+        if i == 0 && !q.trim_end_matches(';').contains(';') {
+            break;
+        }
+    }
+    (result.0, result.1, q)
 }
 
-/// Redact literal values and comments so the result can safely be indexed and
-/// used as a stable query fingerprint.
+/// Keep comment delimiters inside literals and escaped quotes inside their
+/// tokens. Partial parses cannot safely contribute text to diagnostics.
 fn normalized_query(query: &str) -> String {
-    static BLOCK_COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/").unwrap());
-    static LINE_COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"--[^\r\n]*").unwrap());
-    static DOLLAR_STRING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)\$[A-Za-z_0-9]*\$.*?\$[A-Za-z_0-9]*\$").unwrap());
+    use datafusion::sql::sqlparser::{
+        dialect::PostgreSqlDialect,
+        tokenizer::{Token::*, Tokenizer},
+    };
+    use std::fmt::Write as _;
+    // A vector of tokens for a VALUES batch can dwarf the input. Strip
+    // ordinary literals first, using the lexer for ambiguous quoting.
     static STRING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)(?:e|u&)?'(?:''|[^'])*'").unwrap());
+    static SPECIAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"--|/\*|['"]|\$[\w]*\$"#).unwrap());
     static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\b").unwrap());
     static WHITESPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
-
-    let query = BLOCK_COMMENT.replace_all(query, " ");
-    let query = LINE_COMMENT.replace_all(&query, " ");
-    let query = DOLLAR_STRING.replace_all(&query, "?");
-    let query = STRING.replace_all(&query, "?");
-    let query = NUMBER.replace_all(&query, "?");
-    WHITESPACE.replace_all(&query, " ").trim().to_ascii_lowercase()
+    if !query.contains("\\'") {
+        let stripped = STRING.replace_all(query, "?");
+        if !SPECIAL.is_match(&stripped) {
+            let q = NUMBER.replace_all(&stripped, "?");
+            return WHITESPACE.replace_all(&q, " ").trim().to_ascii_lowercase();
+        }
+    }
+    if query.len() >= GIANT_STMT_BYTES && query.split_ascii_whitespace().next().is_some_and(|s| s.eq_ignore_ascii_case("insert")) {
+        return "insert ...".to_owned();
+    }
+    let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, query).tokenize_with_location() else { return String::new() };
+    let mut q = String::with_capacity(query.len().min(4096));
+    for token in tokens {
+        match token.token {
+            Whitespace(_) => {
+                if !q.is_empty() && !q.ends_with(' ') {
+                    q.push(' ')
+                }
+            }
+            Number(..)
+            | SingleQuotedString(_)
+            | DoubleQuotedString(_)
+            | DollarQuotedString(_)
+            | NationalStringLiteral(_)
+            | EscapedStringLiteral(_)
+            | UnicodeStringLiteral(_)
+            | HexStringLiteral(_)
+            | SingleQuotedByteStringLiteral(_)
+            | DoubleQuotedByteStringLiteral(_)
+            | QuoteDelimitedStringLiteral(_)
+            | NationalQuoteDelimitedStringLiteral(_)
+            | SingleQuotedRawStringLiteral(_)
+            | DoubleQuotedRawStringLiteral(_)
+            | TripleSingleQuotedString(_)
+            | TripleDoubleQuotedString(_)
+            | TripleSingleQuotedByteStringLiteral(_)
+            | TripleDoubleQuotedByteStringLiteral(_)
+            | TripleSingleQuotedRawStringLiteral(_)
+            | TripleDoubleQuotedRawStringLiteral(_) => q.push('?'),
+            Placeholder(name) if name.starts_with('$') => q.push_str("$?"),
+            other => write!(q, "{other}").unwrap(),
+        }
+    }
+    q.truncate(q.trim_end().len());
+    q.make_ascii_lowercase();
+    q
 }
 
-fn query_template(query: &str) -> String {
-    const MAX_CHARS: usize = 512;
-    let query = normalized_query(query);
-    if query.chars().count() <= MAX_CHARS { query } else { query.chars().take(MAX_CHARS).chain(['.'; 3]).collect() }
-}
-
-/// Identity of a normalized query, for tracing and metrics only — never
-/// persisted and never a security boundary, hence non-cryptographic XXH3.
-fn query_fingerprint(query: &str) -> String {
-    format!("{:032x}", twox_hash::XxHash3_128::oneshot(normalized_query(query).as_bytes()))
-}
-
-/// Classify `query` and stamp the standard query/db tracing fields onto `span`.
-fn record_query_span(span: &tracing::Span, query: &str) {
-    let (query_type, operation) = classify_query(query);
-    span.record("query.type", query_type.as_str());
-    span.record("query.operation", operation);
-    span.record("db.operation", operation);
-    span.record("query.text", query_template(query));
+fn query_template(query: String) -> String {
+    if let Some((end, _)) = query.char_indices().nth(512) { format!("{}...", &query[..end]) } else { query }
 }
 
 /// Emit one bounded event for statements slow enough to affect the tail. Table
 /// and project dimensions are extracted only for diagnosis; raw SQL is never
 /// included in this event.
 fn record_statement_latency(
-    metrics: Option<&crate::database::ScanMetrics>, query: &str, (protocol, project_id, stage): (&'static str, &str, &'static str), duration_us: u64,
-    rows: u64, failure: Option<&PgWireError>, phases: Option<(u64, u64)>,
+    context: &StatementLatency, stage: &'static str, duration_us: u64, rows: u64, failure: Option<&PgWireError>, phases: Option<(u64, u64)>,
 ) {
-    if let Some(metrics) = metrics {
+    if let Some(metrics) = &context.metrics {
         metrics.record_pgwire_query(duration_us);
     }
     // Emitted here, inside the query span, so a failure names the query that
@@ -1268,9 +1263,7 @@ fn record_statement_latency(
     if success && !slow {
         return;
     }
-    let (_, operation) = classify_query(query);
-    let (tables, _) = query_dimensions(query);
-    let (fingerprint, template) = (query_fingerprint(query), query_template(query));
+    let StatementLatency { fingerprint, template, tables, operation, project_id, protocol, .. } = context;
     macro_rules! statement_event {
         ($emit:ident, $event:literal, $message:literal $(, $field:ident = $value:expr)*) => {
             $emit!(
@@ -1330,8 +1323,8 @@ fn client_application_name(client: &impl ClientInfo) -> String {
     fields(client.application_name = %client_application_name(client), client.address = %client.socket_addr(), client.pid = client.pid_and_secret_key().0)
 )]
 fn record_extended_failure(client: &impl ClientInfo, query: &str, stage: &'static str, started: Instant, error: &PgWireError) {
-    let (_, project_id) = query_dimensions(query);
-    record_statement_latency(None, query, ("extended", project_id, stage), started.elapsed().as_micros() as u64, 0, Some(error), None);
+    let context = StatementLatency::new(query, "extended", None, started, None);
+    record_statement_latency(&context, stage, started.elapsed().as_micros() as u64, 0, Some(error), None);
 }
 
 /// The value bound to `project_id = $N` (optionally `$N::type`) in an extended-protocol
@@ -1343,10 +1336,10 @@ fn bound_project_id(query: &str, parameters: &[Option<bytes::Bytes>]) -> Option<
     (!value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)).then(|| value.to_owned())
 }
 
-fn query_dimensions(query: &str) -> (String, &str) {
+fn query_dimensions<'a>(query: &'a str, shape: &str) -> (String, &'a str) {
     static TABLES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\b(?:from|join|into|update|table)\s+([\w.\"]+)"#).unwrap());
     static PROJECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\bproject_id\s*=\s*'([^']{1,128})'"#).unwrap());
-    let tables = TABLES.captures_iter(query).filter_map(|captures| Some(captures.get(1)?.as_str())).take(3).collect::<Vec<_>>().join(",");
+    let tables = TABLES.captures_iter(shape).filter_map(|captures| Some(captures.get(1)?.as_str())).take(3).collect::<Vec<_>>().join(",");
     (tables, PROJECT.captures(query).and_then(|captures| captures.get(1)).map_or("", |m| m.as_str()))
 }
 
@@ -1395,7 +1388,6 @@ impl SimpleQueryHandler for LoggingSimpleQueryHandler {
         admin!(parse_flush, run_flush);
         admin!(parse_handoff, run_handoff);
 
-        record_query_span(&tracing::Span::current(), query);
         let client_timeout = client_statement_timeout(client);
         run_statement(
             self.scan_metrics.clone(),
@@ -1521,7 +1513,6 @@ impl ExtendedQueryHandler for LoggingExtendedQueryHandler {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let query = &portal.statement.statement.0;
-        record_query_span(&tracing::Span::current(), query);
         let client_timeout = client_statement_timeout(client);
         run_statement(
             self.scan_metrics.clone(),
@@ -1577,8 +1568,8 @@ pub async fn serve_with_listener(
 #[cfg(test)]
 mod pgwire_handlers_tests {
     use super::{
-        StreamFailureContext, is_client_sql_error, parse_delta_actions, parse_delta_history, parse_delta_recovery_audit, parse_flush, parse_handoff,
-        parse_optimize, parse_vacuum, query_dimensions, query_fingerprint, query_template, rewrite_pg_synonyms, with_response_deadline,
+        StatementLatency, is_client_sql_error, normalized_query, parse_delta_actions, parse_delta_history, parse_delta_recovery_audit, parse_flush,
+        parse_handoff, parse_optimize, parse_vacuum, query_dimensions, rewrite_pg_synonyms, with_response_deadline,
     };
     use datafusion_postgres::pgwire::{
         api::results::{QueryResponse, Response},
@@ -1603,18 +1594,23 @@ mod pgwire_handlers_tests {
         is_client_sql_error(message)
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn query_stream_observes_the_server_deadline() {
-        let rows = futures::stream::once(async {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            Err::<DataRow, _>(crate::server::pg_compat::statement_timeout_error())
+        let delay = Duration::from_secs(2);
+        let rows = futures::stream::iter(0..3).then(move |_| async move {
+            tokio::time::sleep(delay).await;
+            Ok(DataRow::new(bytes::BytesMut::new(), 0))
         });
-        let deadline = Some(tokio::time::Instant::now() + Duration::from_millis(1));
-        let context = StreamFailureContext::new("SELECT pg_sleep(1)", "simple", Some(Duration::from_millis(1)), std::time::Instant::now(), None);
-        let Response::Query(mut response) = with_response_deadline(Response::Query(QueryResponse::new(Arc::new(vec![]), rows)), deadline, context) else {
+        let budget = Duration::from_secs(3);
+        let deadline = tokio::time::Instant::now() + budget;
+        let context = Arc::new(StatementLatency::new("SELECT 1", "simple", Some(budget), std::time::Instant::now(), None));
+        let Response::Query(mut response) = with_response_deadline(Response::Query(QueryResponse::new(Arc::new(vec![]), rows)), Some(deadline), context) else {
             panic!("expected query response");
         };
+        assert!(matches!(response.data_rows.next().await, Some(Ok(_))));
         assert!(matches!(response.data_rows.next().await, Some(Err(PgWireError::UserError(_)))));
+        assert_eq!(tokio::time::Instant::now(), deadline);
+        assert!(response.data_rows.next().await.is_none());
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -1652,10 +1648,9 @@ mod pgwire_handlers_tests {
                 };
                 let span = tracing::info_span!("query_context", case, query.text = tracing::field::Empty);
                 let query = "SELECT 'private-literal-canary' AS value FROM otel_logs_and_spans";
-                super::record_query_span(&span, query);
                 let timeout = deadline.then_some(Duration::from_secs(1));
-                let context = StreamFailureContext::new(query, "extended", timeout, std::time::Instant::now(), None);
                 let response = span.in_scope(|| {
+                    let context = Arc::new(StatementLatency::new(query, "extended", timeout, std::time::Instant::now(), None));
                     with_response_deadline(
                         Response::Query(QueryResponse::new(Arc::new(vec![]), rows)),
                         timeout.map(|timeout| tokio::time::Instant::now() + timeout),
@@ -1669,9 +1664,8 @@ mod pgwire_handlers_tests {
             }
             let failure = crate::server::pg_compat::statement_timeout_error();
             super::record_statement_latency(
-                None,
-                "SELECT 'private-literal-canary' FROM otel_logs_and_spans",
-                ("simple", "", "execute"),
+                &StatementLatency::new("SELECT 'private-literal-canary' FROM otel_logs_and_spans", "simple", None, std::time::Instant::now(), None),
+                "execute",
                 10,
                 0,
                 Some(&failure),
@@ -1876,6 +1870,19 @@ mod pgwire_handlers_tests {
         Ok(())
     }
 
+    #[test_case("SELECT 'service--private' AS value FROM logs WHERE id = 'private'")]
+    #[test_case("SELECT E'prefix\\'private' AS value FROM logs WHERE id = 'private'")]
+    #[test_case("SELECT $tag$nested $$private$$$tag$ AS value FROM logs WHERE id = 'private'")]
+    #[test_case("SELECT /* nested /* comment */ private */ 'secret' AS value FROM logs WHERE id = 'private'")]
+    #[test_case("SELECT 'prefix -- private' AS value FROM logs WHERE id = 'private'")]
+    #[test_case("SELECT E'prefix\\'private\\'more' AS value FROM logs WHERE id = 'private'")]
+    #[test_case("SELECT '-- FROM private' AS value FROM logs WHERE id = 'private'")]
+    fn literals_cannot_supply_table_names(sql: &str) {
+        let normalized = normalized_query(sql);
+        assert_eq!(normalized, "select ? as value from logs where id = ?");
+        assert_eq!(query_dimensions(sql, &normalized).0, "logs");
+    }
+
     /// Latency must cover the rows' streaming, not just `do_query` returning: users
     /// waited 15 s on streamed results while `pgwire|lat_p99` read milliseconds.
     #[tokio::test(flavor = "current_thread")]
@@ -1927,8 +1934,13 @@ mod pgwire_handlers_tests {
     #[test_case("INSERT INTO otel_logs_and_spans SELECT * FROM staging" => false ; "INSERT ... SELECT is a write, not the SELECT its first keyword table-order match found")]
     #[test_case("WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x" => false ; "a data-modifying CTE is a write")]
     #[test_case("EXPLAIN SELECT 1" => true ; "a prefixed read still reaches the embedded-keyword fallback")]
+    #[test_case("WITH x AS (SELECT 'example--one' AS s) INSERT INTO t SELECT * FROM x" => false ; "comment marker in a literal")]
+    #[test_case("WITH x AS (SELECT 1)INSERT INTO t SELECT * FROM x" => false ; "no space before an insert")]
+    #[test_case("WITH x AS (DELETE FROM t RETURNING a)SELECT * FROM x" => false ; "write inside a CTE")]
+    #[test_case("SELECT 1; UPDATE t SET n = 2" => false ; "write after a read")]
+    #[test_case("SELECT 1; SELECT 1 AS \" delete \"" => true ; "two reads with a misleading name")]
     fn the_statement_timeout_never_applies_to_a_write(query: &str) -> bool {
-        super::statement_timeout_applies(query)
+        super::classify_query(query).0.timed()
     }
 
     /// Pins a LIMITATION: the deadline is cooperative (`timeout_at` only fires on a `Pending` poll), which is why long-running operators
@@ -2165,7 +2177,8 @@ mod pgwire_handlers_tests {
 
     #[test]
     fn slow_query_dimensions_are_bounded_and_sql_free() {
-        let (tables, project_id) = query_dimensions("SELECT * FROM logs JOIN traces ON true WHERE project_id = 'project-123' AND body = 'secret'");
+        let sql = "SELECT * FROM logs JOIN traces ON true WHERE project_id = 'project-123' AND body = 'secret'";
+        let (tables, project_id) = query_dimensions(sql, &normalized_query(sql));
         assert_eq!(tables, "logs,traces");
         assert_eq!(project_id, "project-123");
         assert!(!tables.contains("secret"));
@@ -2175,10 +2188,12 @@ mod pgwire_handlers_tests {
     fn query_template_redacts_literals_and_has_a_stable_fingerprint() {
         let first = "SELECT * FROM logs WHERE project_id = 'project-123' AND body = 'secret' AND n = 42 -- do not log";
         let second = "select * from logs where project_id = 'project-456' and body = 'other' and n = 7";
-        let first_template = query_template(first);
+        let describe = |sql| StatementLatency::new(sql, "simple", None, std::time::Instant::now(), None);
+        let (first, second) = (describe(first), describe(second));
+        let first_template = first.template.as_str();
         assert_eq!(first_template, "select * from logs where project_id = ? and body = ? and n = ?");
-        assert_eq!(first_template, query_template(second));
-        assert_eq!(query_fingerprint(first), query_fingerprint(second));
+        assert_eq!(first_template, second.template);
+        assert_eq!(first.fingerprint, second.fingerprint);
         assert!(!first_template.contains("secret"));
         assert!(!first_template.contains("project-123"));
     }
@@ -2653,7 +2668,7 @@ mod streaming_tests {
 
 #[cfg(test)]
 mod timeout_classification_tests {
-    use super::{QueryKind, classify_query, statement_timeout_applies};
+    use super::{QueryKind, classify_query};
     use test_case::test_case;
 
     // Reads whose string literals or comments contain a write keyword must classify as reads
@@ -2671,9 +2686,9 @@ mod timeout_classification_tests {
     #[test_case("WITH x AS (SELECT 1) INSERT INTO t SELECT 1", QueryKind::Dml ; "data-modifying CTE is a write")]
     #[test_case("CREATE TABLE t (a int)", QueryKind::Ddl ; "create is ddl")]
     fn classifies_on_normalized_sql(query: &str, expected: QueryKind) {
-        assert_eq!(classify_query(query).0, expected);
-        // A read keeps the timeout; a write is exempt.
-        assert_eq!(statement_timeout_applies(query), expected == QueryKind::Select);
+        let kind = classify_query(query).0;
+        assert_eq!(kind, expected);
+        assert_eq!(kind.timed(), expected == QueryKind::Select);
     }
 
     // The exemption is decided from the parsed statement: keyword text the lexical normalizer
@@ -2681,7 +2696,7 @@ mod timeout_classification_tests {
     #[test_case("WITH a AS (SELECT 1) SELECT 1 AS \" delete \" FROM a" ; "double-quoted identifier keyword")]
     #[test_case("WITH a AS (SELECT 1) SELECT * FROM a WHERE x <> E'\\' delete '" ; "backslash-escaped quote in escape string")]
     fn statement_timeout_applies_to_a_read_hiding_a_write_keyword(query: &str) {
-        assert!(statement_timeout_applies(query));
+        assert!(classify_query(query).0.timed());
     }
 }
 
