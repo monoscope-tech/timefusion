@@ -2339,8 +2339,10 @@ async fn a_body_text_search_routes_through_the_json_index(fillers: i64, narrow: 
         columns[base.schema().index_of("attributes")?] = columns[at].clone();
         Ok(RecordBatch::try_new(base.schema(), columns)?)
     };
-    let mut flushed =
-        vec![(1, "hit-upper", r#"{"msg":"upstream TIMEOUT","err":{"kind":"TIMEOUT","code":504}}"#), (2, "hit-nested", r#"{"err":{"kind":"timeout"}}"#)];
+    let mut flushed = vec![
+        (1, "hit-upper", r#"{"msg":"upstream TIMEOUT","detail":"FAILED: job retry","err":{"kind":"TIMEOUT","code":504}}"#),
+        (2, "hit-nested", r#"{"detail":"retry failed: job","err":{"kind":"timeout"}}"#),
+    ];
     flushed.extend((0..fillers).map(|i| (3 + i % 40, "", r#"{"msg":"ok"}"#)));
     let ids: Vec<String> = (0..fillers).map(|i| format!("ok{i}")).collect();
     flushed.iter_mut().skip(2).zip(&ids).for_each(|(row, id)| row.1 = id);
@@ -2354,14 +2356,20 @@ async fn a_body_text_search_routes_through_the_json_index(fillers: i64, narrow: 
         anyhow::ensure!(tokio::time::Instant::now() < deadline, "the flushed body must be indexed");
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
+    let buffered = [(0, "hit-buffered", r#"{"msg":"read timeout","detail":"failed: job retry","err":{"kind":"timeout"}}"#)];
     for db in [&on, &off] {
-        db.insert_records_batch(&p, TABLE, vec![batch(&[(0, "hit-buffered", r#"{"msg":"read timeout","err":{"kind":"timeout"}}"#)])?], false, None).await?;
+        db.insert_records_batch(&p, TABLE, vec![batch(&buffered)?], false, None).await?;
     }
     for (predicate, expected, routed) in [
         ("body::text ~* 'timeout'", &["hit-buffered", "hit-upper", "hit-nested"][..], true),
+        ("body::text ~* 'failed: job retry'", &["hit-buffered", "hit-upper"], true),
+        ("body::text ~ 'failed: job retry'", &["hit-buffered"], true),
         ("body::text ILIKE '%timeout%'", &["hit-buffered", "hit-upper", "hit-nested"], true),
         ("attributes->'err'->>'kind' = 'timeout'", &["hit-buffered", "hit-nested"], true),
         ("'TIMEOUT' = attributes->'err'->>'kind'", &["hit-upper"], true),
+        ("attributes->'err'->>'kind' IN ('TIMEOUT', 'timeout', 'absent')", &["hit-buffered", "hit-upper", "hit-nested"], narrow),
+        ("attributes->'err'->>'kind' NOT IN ('TIMEOUT', 'absent')", &["hit-buffered", "hit-nested"], false),
+        ("attributes->'err'->>'code' IN ('absent', 'timeout', '504')", &["hit-upper"], false),
         ("attributes->'err'->>'code' = '504'", &["hit-upper"], false),
         ("attributes->>'msg' = 'upstream TIMEOUT'", &["hit-upper"], false),
         ("attributes->>'msg' = 'timeout'", &[], true),
@@ -2405,6 +2413,17 @@ async fn a_body_text_search_routes_through_the_json_index(fillers: i64, narrow: 
     // Bind after optimization, as the pgwire plan cache does.
     let sql = format!("SELECT id FROM {TABLE} WHERE project_id='{p}' AND timestamp <= to_timestamp_micros({now}) AND attributes->$1->>$2 = $3");
     let state = ctx.state();
+    let search = format!("SELECT count(*) FROM {TABLE} WHERE project_id='{p}' AND timestamp <= to_timestamp_micros({now}) AND body::text ~* $1");
+    let search = ctx.sql(&search).await?.into_optimized_plan()?;
+    for (term, expected, routed) in [("failed: job retry", 2, true), ("failed.*job", 3, false), ("absent: job", 0, true)] {
+        let value = datafusion::common::ScalarValue::from(term);
+        let bound = search.clone().replace_params_with_values(&datafusion::common::ParamValues::List(vec![value.into()]))?;
+        let before = counter_value(PREFILTER_USED);
+        let plan = state.query_planner().create_physical_plan(&bound, &state).await?;
+        let rows = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+        assert_eq!(rows[0].column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0), expected, "{term}");
+        assert_eq!(counter_value(PREFILTER_USED) - before, u64::from(routed), "{term}");
+    }
     let template = ctx.sql(&sql).await?.into_optimized_plan()?;
     for (field, term, routed) in [("kind", "TIMEOUT", true), ("code", "504", false)] {
         let params = ["err", field, term].map(|s| datafusion::common::ScalarValue::from(s).into());

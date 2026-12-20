@@ -997,8 +997,14 @@ impl ProjectRoutingTable {
             && let Some(svc) = self.database.tantivy_search()
         {
             let tcfg = &self.database.config().tantivy;
-            let max_hits = tcfg.prefilter_max_hits();
-            let min_sel_pct = tcfg.prefilter_min_selectivity_pct() as u64;
+            let mut max_hits = tcfg.prefilter_max_hits();
+            let mut min_sel_pct = tcfg.prefilter_min_selectivity_pct() as u64;
+            // Dense attribute lists cost more to materialize than reading a
+            // recent page directly. Reuse the refusal cache for wider windows.
+            if use_kv && matches!(tree, crate::tantivy::udf::PredNode::Or(_)) {
+                max_hits = max_hits.min(1024);
+                min_sel_pct = min_sel_pct.min(1);
+            }
             crate::observability::record_tantivy_prefilter_attempt();
             metrics::counter!(scan_metric_names::PREFILTER_ATTEMPTS).increment(1);
 
@@ -2386,7 +2392,7 @@ impl TableProvider for ProjectRoutingTable {
     fn supports_filters_pushdown(&self, filter: &[&Expr]) -> DFResult<Vec<TableProviderFilterPushDown>> {
         // The delta-kernel scan cannot evaluate predicates on Variant columns, so mark those
         // filters `Unsupported` and let DataFusion apply them in a FilterExec above the scan —
-        // except Variant equalities and filters carrying a routable text_match tree (a bare hint, or monoscope's free
+        // except Variant equalities, IN lists and filters carrying a routable text_match tree (a bare hint, or monoscope's free
         // text OR over body/name/status_message), which scan() routes only to the index.
         let mutable = Self::version_mutable_columns(&self.table_name);
         Ok(filter
@@ -2397,7 +2403,7 @@ impl TableProvider for ProjectRoutingTable {
                 } else if matches!(f, Expr::ScalarFunction(sf) if crate::tantivy::udf::is_search_predicate(sf.name())) {
                     TableProviderFilterPushDown::Inexact
                 } else if self.references_variant(f)
-                    && crate::read::optimizers::variant_equality(f).is_none()
+                    && crate::read::optimizers::variant_values(f).is_none()
                     && crate::tantivy::udf::collect_text_match_tree(std::slice::from_ref(*f)).is_none()
                 {
                     TableProviderFilterPushDown::Unsupported

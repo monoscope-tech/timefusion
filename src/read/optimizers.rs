@@ -1107,21 +1107,30 @@ fn match_indexed_predicate(expr: &Expr, indexed_columns: &IndexedCols, allow_eq:
         // set is a superset of both. Only PLAIN substrings route.
         Expr::BinaryExpr(BinaryExpr { left, op: Operator::RegexMatch | Operator::RegexIMatch, right }) => {
             let (c, tok) = indexed_text(left, indexed_columns)?;
-            let Expr::Literal(s, _) = right.as_ref() else { return None };
-            (tok == NGRAM3_TOKENIZER)
-                .then(|| regex_required_words(utf8_scalar(s)?).filter(|q| q.chars().count() >= NGRAM_MIN_QUERY_LEN))
-                .flatten()
-                .map(|q| (c.name.clone(), Route::Ready(q)))
+            if tok != NGRAM3_TOKENIZER {
+                return None;
+            }
+            let route = match right.as_ref() {
+                Expr::Literal(s, _) => Route::Ready(regex_required_words(utf8_scalar(s)?)?),
+                Expr::Placeholder(_) => Route::Deferred { rhs: right.as_ref().clone(), kind: "regex".into() },
+                _ => return None,
+            };
+            Some((c.name.clone(), route))
         }
         _ => None,
     }
 }
 
 /// A direct Variant ->> lookup. Leave casts and computed values to the residual.
-pub(crate) fn variant_equality(expr: &Expr) -> Option<(&str, &Expr)> {
-    let Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) = expr else { return None };
-    let (lookup, value) = match (&**left, &**right) {
-        (lookup, value @ (Expr::Literal(..) | Expr::Placeholder(_))) | (value @ (Expr::Literal(..) | Expr::Placeholder(_)), lookup) => (lookup, value),
+pub(crate) fn variant_values(expr: &Expr) -> Option<(&str, &[Expr])> {
+    let (lookup, values): (&Expr, &[Expr]) = match expr {
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) => match (&**left, &**right) {
+            (lookup, value @ (Expr::Literal(..) | Expr::Placeholder(_))) | (value @ (Expr::Literal(..) | Expr::Placeholder(_)), lookup) => {
+                (lookup, std::slice::from_ref(value))
+            }
+            _ => return None,
+        },
+        Expr::InList(InList { expr, list, negated: false }) if (1..=MAX_ROUTED_IN_LIST).contains(&list.len()) => (expr, list),
         _ => return None,
     };
     let [json] = call(lookup, "json_to_pg_text")?.args.as_slice() else { return None };
@@ -1129,7 +1138,7 @@ pub(crate) fn variant_equality(expr: &Expr) -> Option<(&str, &Expr)> {
     loop {
         let [base, _] = call(leaf, "variant_get").or_else(|| call(leaf, "variant_get_step"))?.args.as_slice() else { return None };
         if let Expr::Column(c) = peel_alias(base) {
-            return Some((&c.name, value));
+            return Some((&c.name, values));
         }
         leaf = base;
     }
@@ -1139,14 +1148,24 @@ pub(crate) fn variant_equality(expr: &Expr) -> Option<(&str, &Expr)> {
 /// can add candidates. The original SQL checks the path and case.
 pub(crate) fn variant_needle(table: &str, expr: &Expr) -> Option<crate::tantivy::udf::PredNode> {
     use crate::tantivy::udf::{PredNode, TextMatchPred};
-    let (column, Expr::Literal(value, _)) = variant_equality(expr)? else { return None };
-    let query = utf8_scalar(value)?;
+    let (column, values) = variant_values(expr)?;
     let &(NGRAM3_TOKENIZER, Stored::VariantKv) = indexed_columns_for(table)?.get(column)? else { return None };
-    // Exclude JSON containers and numbers, whose rendering can change during flattening.
-    ((NGRAM_MIN_QUERY_LEN..=128).contains(&query.len())
-        && query.parse::<f64>().is_err()
-        && query.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/')))
-    .then(|| PredNode::Leaf(TextMatchPred { column: column.into(), query: query.clone() }))
+    // Keep the same gram budget across the whole IN list. If any value
+    // (including a number whose rendering can change) is unsafe, skip it all.
+    let mut budget = 128usize;
+    let mut needle = |value: &Expr| {
+        let Expr::Literal(value, _) = value else { return None };
+        let query = utf8_scalar(value)?;
+        budget = budget.checked_sub(query.len())?;
+        (query.len() >= NGRAM_MIN_QUERY_LEN
+            && query.parse::<f64>().is_err()
+            && query.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/')))
+        .then(|| PredNode::Leaf(TextMatchPred { column: column.into(), query: query.clone() }))
+    };
+    match values {
+        [v] => needle(v),
+        _ => Some(PredNode::Or(values.iter().map(needle).collect::<Option<_>>()?)),
+    }
 }
 
 /// The indexed column `e` reads as exactly the text its index holds, with its tokenizer:

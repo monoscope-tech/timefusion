@@ -137,23 +137,42 @@ pub fn block_cache(bytes: usize) -> BlockCache {
 thread_local! { static PREFETCH: std::cell::Cell<bool> = const {std::cell::Cell::new(false)}; }
 /// Cold postings wait on storage. Reuse a bounded pool across terms, indexes
 /// and queries, outside the blocking threads already driving each search.
-pub fn warm(searcher: &tantivy::Searcher, query: &dyn tantivy::query::Query, fanout: usize) -> io::Result<()> {
+/// Return false only if no document contains all the required terms.
+pub fn warm(searcher: &tantivy::Searcher, query: &dyn tantivy::query::Query, fanout: usize, local_postings: bool) -> anyhow::Result<bool> {
     use futures::{
         executor::{ThreadPool, block_on},
         stream::{self, TryStreamExt},
         task::SpawnExt,
     };
-    use tantivy::schema::IndexRecordOption;
+    use tantivy::{
+        query::{BooleanQuery, EnableScoring, Occur, PhraseQuery, Query, TermQuery},
+        schema::IndexRecordOption,
+    };
+    fn conjunction(q: &dyn Query) -> bool {
+        q.is::<TermQuery>()
+            || q.is::<PhraseQuery>()
+            || q.downcast_ref::<BooleanQuery>().is_some_and(|b| b.clauses().iter().all(|(o, q)| *o == Occur::Must && conjunction(&**q)))
+    }
     const LIMIT: usize = 128;
     static POOL: std::sync::LazyLock<io::Result<ThreadPool>> =
         std::sync::LazyLock::new(|| ThreadPool::builder().pool_size(LIMIT).name_prefix("tf-prefetch-").after_start(|_| PREFETCH.set(true)).create());
-    let Ok(pool) = &*POOL else { return Ok(()) };
+    let Ok(pool) = &*POOL else { return Ok(true) };
     let mut terms = HashMap::<_, bool>::new();
     query.query_terms(&mut |term, positions| {
         if terms.len() < LIMIT {
             *terms.entry(term.clone()).or_default() |= positions;
         }
     });
+    // Positions live in object storage even on installed indexes. A subset of
+    // mandatory postings suffices to prove a miss. Never intersect OR branches.
+    if local_postings && terms.values().any(|&p| p) && conjunction(query) {
+        let required = terms.keys().cloned().map(|t| Box::new(TermQuery::new(t, IndexRecordOption::Basic)) as Box<dyn Query>);
+        let weight = BooleanQuery::intersection(required.collect()).weight(EnableScoring::disabled_from_searcher(searcher))?;
+        let scorers = searcher.segment_readers().iter().map(|s| weight.scorer(s, 1.0));
+        if !itertools::process_results(scorers, |mut docs| docs.any(|d| d.doc() != tantivy::TERMINATED))? {
+            return Ok(false);
+        }
+    }
     // Give each index a share of the pool so one large query cannot queue all its terms ahead of the others.
     let per_index = (LIMIT / fanout.max(1)).max(4);
     let work = searcher.segment_readers().iter().cartesian_product(&terms).take(LIMIT);
@@ -169,7 +188,8 @@ pub fn warm(searcher: &tantivy::Searcher, query: &dyn tantivy::query::Query, fan
         })
         .map_err(io::Error::other)?
         .await
-    }))
+    }))?;
+    Ok(true)
 }
 
 /// The merged byte ranges that opening `dir` and creating a searcher read.
@@ -706,16 +726,24 @@ mod tests {
         let hybrid = super::super::open_index_in(LocalFirst { local: tantivy::directory::MmapDirectory::open(part_dir.path())?, remote })?;
         let whole = super::super::open_index(whole_dir.path())?;
         assert_eq!(source.1.lock().0, 0, "opening reads nothing remote");
-        let count = |index: &tantivy::Index, query: &str| -> anyhow::Result<usize> {
-            let PredsQuery::Query(q) = build_node_query(index, &PredNode::Leaf(TextMatchPred { column: "body".into(), query: query.into() }))? else {
-                anyhow::bail!("body is indexed")
-            };
-            Ok(index.reader()?.searcher().search(&*q, &tantivy::collector::Count)?)
+        let count = |index: &tantivy::Index, query: &PredNode, installed: bool| -> anyhow::Result<usize> {
+            let PredsQuery::Query(q) = build_node_query(index, query)? else { anyhow::bail!("body is indexed") };
+            let searcher = index.reader()?.searcher();
+            if installed && !warm(&searcher, &*q, 1, true)? {
+                return Ok(0);
+            }
+            Ok(searcher.search(&*q, &tantivy::collector::Count)?)
         };
-        for (query, expected, phrase) in [("deadlock", 1000, true), ("timeout", 1000, true), ("loc", 2000, false)] {
+        let text = |query: &str| PredNode::Leaf(TextMatchPred { column: "body".into(), query: query.into() });
+        for (query, expected, positions) in [
+            (text("read deadlock"), 0, false),
+            (text("deadlock"), 1000, true),
+            (PredNode::Or(vec![text("missing"), text("timeout")]), 1000, true),
+            (text("loc"), 2000, false),
+        ] {
             let before = source.1.lock().1;
-            assert_eq!((count(&hybrid, query)?, count(&whole, query)?), (expected, expected), "{query}");
-            assert_eq!(source.1.lock().1 > before, phrase, "{query}: only a phrase reads positions");
+            assert_eq!((count(&hybrid, &query, true)?, count(&whole, &query, false)?), (expected, expected), "{query:?}");
+            assert_eq!(source.1.lock().1 > before, positions, "{query:?}");
         }
         Ok(())
     }
@@ -772,7 +800,7 @@ mod tests {
             ));
             let q: Box<dyn tantivy::query::Query> =
                 Box::new(tantivy::query::BooleanQuery::new(vec![(tantivy::query::Occur::Must, q), (tantivy::query::Occur::Must, range.box_clone())]));
-            warm(&searcher, &*q, 1)?;
+            warm(&searcher, &*q, 1, false)?;
             phase("warm");
             searcher.search(&*range, &tantivy::collector::Count)?;
             phase("window count");

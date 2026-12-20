@@ -492,7 +492,8 @@ impl StatementLatency {
 }
 
 fn stream_failure_class(error: &PgWireError) -> &'static str {
-    let error = error.to_string().to_ascii_lowercase();
+    let message = error.to_string();
+    let error = message.to_ascii_lowercase();
     if error.contains("statement timeout") || error.contains("statement_timeout") {
         "statement_timeout"
     } else if error.contains("canceling statement") || error.contains("cancelled") || error.contains("canceled") {
@@ -505,6 +506,10 @@ fn stream_failure_class(error: &PgWireError) -> &'static str {
         || error.contains("spill limit")
     {
         "resource"
+    } else if message.contains(crate::write::DRAINING) {
+        "draining"
+    } else if is_client_sql_error(&message) {
+        "client_sql"
     } else {
         "other"
     }
@@ -1592,6 +1597,14 @@ mod pgwire_handlers_tests {
     #[test_case("Resources exhausted: Failed to allocate additional 1.0 GB" => false ; "pool exhausted")]
     fn client_sql_errors_are_not_server_faults(message: &str) -> bool {
         is_client_sql_error(message)
+    }
+
+    #[test_case(crate::write::DRAINING => "draining")]
+    #[test_case("Schema error: No field named nope." => "client_sql")]
+    #[test_case("Error during planning: Resources exhausted" => "resource")]
+    #[test_case("Execution error: storage unavailable" => "other")]
+    fn classify_statement_failure(message: &str) -> &'static str {
+        super::stream_failure_class(&super::admin_err(message))
     }
 
     #[tokio::test(start_paused = true)]
