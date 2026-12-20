@@ -372,7 +372,13 @@ impl WalManager {
 
     /// Human-readable topic identifier for metadata/logging
     fn make_topic(project_id: &str, table_name: &str) -> String {
-        format!("{}:{}", project_id, table_name)
+        // A legacy project may contain colons. Keep its last delimiter,
+        // encoding only names the line-oriented catalog cannot represent.
+        if project_id.starts_with('[') || project_id.contains(['\r', '\n']) || table_name.contains([':', '\r', '\n']) {
+            serde_json::to_string(&(project_id, table_name)).expect("string pair")
+        } else {
+            format!("{project_id}:{table_name}")
+        }
     }
 
     /// Short hash for the walrus topic key, scoped to a shard. Walrus's
@@ -407,7 +413,12 @@ impl WalManager {
     }
 
     fn parse_topic(topic: &str) -> Option<(String, String)> {
-        topic.split_once(':').map(|(p, t)| (p.to_string(), t.to_string()))
+        if topic.starts_with('[')
+            && let Ok(pair) = serde_json::from_str(topic)
+        {
+            return Some(pair);
+        }
+        topic.rsplit_once(':').map(|(p, t)| (p.to_string(), t.to_string()))
     }
 
     /// Acquire the append lock for a walrus collection so concurrent appends
@@ -2283,6 +2294,9 @@ mod tests {
     #[test_case(("a", ""), ("", "a") ; "empty and non empty swap")]
     #[test_case(("aa", ""), ("a", "a") ; "boundary slide with empty")]
     fn walrus_topic_key_no_collisions(a: (&str, &str), b: (&str, &str)) {
+        for (project, table) in [a, b] {
+            assert_eq!(WalManager::parse_topic(&WalManager::make_topic(project, table)), Some((project.into(), table.into())));
+        }
         assert_ne!(WalManager::walrus_topic_key(a.0, a.1, 0), WalManager::walrus_topic_key(b.0, b.1, 0), "{a:?} and {b:?} collide");
     }
 
@@ -2394,20 +2408,37 @@ mod tests {
         assert!(!wal.is_fully_consumed().unwrap(), "a late accepted write must invalidate the zero-replay proof");
     }
 
-    #[test]
-    fn replay_rediscovers_an_acknowledged_topic_missing_from_the_catalog() -> Result<(), WalError> {
+    #[test_case("proj", false; "missing catalog")]
+    #[test_case("org:prod", false; "missing catalog with separator")]
+    #[test_case("org:prod", true; "legacy catalog with separator")]
+    #[test_case("org\nprod", false; "line break")]
+    fn replay_rediscovers_an_acknowledged_topic(project: &str, legacy: bool) -> Result<(), WalError> {
         let (dir, wal, table) = sync_fixture("missing");
         for _ in 0..5 {
-            wal.append("proj", &table, &create_test_batch())?;
+            wal.append(project, &table, &create_test_batch())?;
         }
         drop(wal);
         let catalog = meta_path(dir.path(), "topics");
-        std::fs::remove_file(&catalog)?;
+        if legacy {
+            std::fs::write(&catalog, format!("{project}:{table}\n"))?;
+        } else {
+            std::fs::remove_file(&catalog)?;
+        }
         let wal = sync_wal(&dir);
         assert!(!wal.is_fully_consumed()?);
-        assert_eq!(wal.known_topic_count(), 1);
+        assert_eq!(wal.list_topic_pairs(), [(project.to_string(), table.clone())]);
         assert_eq!(std::fs::read_to_string(catalog)?.lines().count(), 1);
-        assert_eq!(read_all(&wal, &table).len(), 5);
+        wal.write_recovery_rewind_marker()?;
+        drop(wal);
+        let wal = sync_wal(&dir);
+        assert!(wal.apply_recovery_rewind_marker()?);
+        let mut replay = wal.replay_iter()?;
+        for _ in 0..5 {
+            let (entry, ..) = replay.next_entry()?.unwrap();
+            assert_eq!(entry.project_id, project);
+            assert_eq!(entry.table_name, table);
+        }
+        assert!(replay.next_entry()?.is_none());
         Ok(())
     }
 
@@ -2958,7 +2989,7 @@ mod tests {
         wal.write_cursor_snapshot(true, true).unwrap();
         drop(wal);
         let snap = cursor_snapshot_path_in(dir.path());
-        std::fs::set_permissions(&snap, std::fs::Permissions::from_mode(0))?;
+        std::fs::set_permissions(&snap, std::fs::Permissions::from_mode(0o000))?;
         boot_wal_gc(dir.path())?;
         let acknowledged = touch(dir.path(), "1780000000000", 10);
         if snap.exists() {
