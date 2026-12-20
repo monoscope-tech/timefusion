@@ -2,20 +2,12 @@
 //! work. Lets callers snapshot the current write tail per topic and later
 //! set the persisted-read cursor directly to that position, atomically.
 //!
-//! Walrus's internal cursor format `(cur_block_idx, cur_block_offset)` uses a
-//! TAIL_FLAG bit to distinguish "chain index" from "active tail block id".
-//! `WalPosition` always carries the persistent block id; on read, walrus's
-//! existing fold logic in `read_next` rebases tail-form positions to
-//! chain-index form if the target block has since been sealed.
+//! Persist a segment and slot in both the sealed and active cases. A chain
+//! index counts reclaimed blocks and is therefore only meaningful in memory.
 
-use std::io;
+use std::{collections::HashMap, io};
 
-use super::{
-    Walrus,
-    allocator::{BlockStateTracker, FileStateTracker},
-};
-
-const TAIL_FLAG: u64 = 1u64 << 63;
+use super::{Walrus, allocator::FileStateTracker};
 
 /// A position in the WAL for a single topic — `block_id` is the persistent
 /// block identifier, `offset` is bytes consumed within that block.
@@ -71,92 +63,58 @@ impl Walrus {
         Ok(WalPosition::ORIGIN)
     }
 
-    /// Read the persisted read cursor for `col_name` without consuming.
-    /// Returns `None` when no cursor has been persisted yet (column never
-    /// read) or when the persisted state can't be mapped back to a public
-    /// position (e.g. an internal chain index pointing past current chain).
-    /// `Some(WalPosition::ORIGIN)` means "cursor at start of log".
     pub fn persisted_read_position(&self, col_name: &str) -> io::Result<Option<WalPosition>> {
-        let idx_guard = self.read_offset_index.read().map_err(|_| io::Error::new(io::ErrorKind::Other, "index lock poisoned"))?;
-        let Some(pos) = idx_guard.get(col_name) else {
-            return Ok(None);
-        };
-        if (pos.cur_block_idx & TAIL_FLAG) != 0 {
-            let block_id = pos.cur_block_idx & (!TAIL_FLAG);
-            return Ok(Some(WalPosition { block_id, offset: pos.cur_block_offset }));
-        }
-        // Chain-index form — resolve to a persistent block_id via the reader's chain.
-        drop(idx_guard);
-        let map = self.reader.data.read().ok();
-        let Some(map) = map else {
-            return Ok(None);
-        };
-        let info_arc = match map.get(col_name) {
-            Some(a) => a.clone(),
-            None => return Ok(Some(WalPosition::ORIGIN)),
-        };
-        drop(map);
-        let info = info_arc.read().map_err(|_| io::Error::new(io::ErrorKind::Other, "col info lock poisoned"))?;
-        let idx = self.read_offset_index.read().map_err(|_| io::Error::new(io::ErrorKind::Other, "index lock poisoned"))?;
-        let Some(pos) = idx.get(col_name) else {
-            return Ok(None);
-        };
-        let chain_idx = pos.cur_block_idx as usize;
-        if chain_idx < info.chain.len() {
-            Ok(Some(WalPosition { block_id: info.chain[chain_idx].id, offset: pos.cur_block_offset }))
-        } else if chain_idx == info.chain.len() && !info.chain.is_empty() {
-            // Past the last sealed block; use the last block's tail.
-            let last = info.chain.last().unwrap();
-            Ok(Some(WalPosition { block_id: last.id, offset: last.used }))
-        } else {
-            Ok(None)
-        }
+        let index = self.read_offset_index.read().map_err(|_| io::Error::other("index lock poisoned"))?;
+        Ok(index.get(col_name).map(|pos| WalPosition { block_id: pos.cur_block_idx, offset: pos.cur_block_offset }))
     }
 
-    /// Set the persisted-read cursor for `col_name` to `pos`. Atomic fsync
-    /// (via `WalIndex::set`).
-    ///
-    /// Writes the position in tail-flag form unless we recognise `block_id`
-    /// as a sealed block in the in-memory chain, in which case we write the
-    /// chain-index form directly to avoid the rebase round-trip on the next
-    /// read. Either form is correct; `read_next` handles both.
-    ///
-    /// Invalidates the in-memory `hydrated_from_index` flag so the next
-    /// `read_next` rereads the on-disk index instead of using a stale
-    /// in-memory cursor.
-    pub fn set_persisted_read_position(&self, col_name: &str, pos: WalPosition) -> io::Result<()> {
+    pub(super) fn persist_position(&self, col_name: &str, id: u64, offset: u64) -> io::Result<()> {
+        self.read_offset_index.write().map_err(|_| io::Error::other("index lock poisoned"))?.set(col_name.to_owned(), id, offset)
+    }
+
+    // A snapshot or Delta watermark can outlive its segment. Only a
+    // position on this topic may authorize reclaiming the sealed prefix.
+    fn known_position(&self, col: &str, pos: WalPosition) -> io::Result<bool> {
         if pos.is_origin() {
-            let mut idx_guard = self.read_offset_index.write().map_err(|_| io::Error::new(io::ErrorKind::Other, "index lock poisoned"))?;
-            idx_guard.set(col_name.to_string(), 0, 0)?;
-            self.invalidate_hydration(col_name);
-            return Ok(());
+            return Ok(true);
         }
-
-        // Try chain form first.
-        let chain_form = self.find_chain_position(col_name, pos);
-
-        let mut idx_guard = self.read_offset_index.write().map_err(|_| io::Error::new(io::ErrorKind::Other, "index lock poisoned"))?;
-        match chain_form {
-            Some((idx, off)) => idx_guard.set(col_name.to_string(), idx, off)?,
-            None => idx_guard.set(col_name.to_string(), pos.block_id | TAIL_FLAG, pos.offset)?,
+        let tail = self.current_position(col)?;
+        if tail.is_origin() {
+            return Ok(true);
         }
-        drop(idx_guard);
+        if pos.block_id == tail.block_id {
+            return Ok(pos.offset <= tail.offset);
+        }
+        let reader = self.reader.info(col)?;
+        let info = reader.read().map_err(|_| io::Error::other("column lock poisoned"))?;
+        Ok(info.sealed_index(pos.block_id).is_some_and(|i| pos.offset <= info.chain[i].used))
+    }
 
-        // Mark every sealed block strictly before `pos` as checkpointed. The
-        // normal advance path (`read_next`) does this lazily as the cursor
-        // walks past each block; a Delta-derived fast-forward (TimeFusion's
-        // `derive_wal_cursor_for_table`) bypasses `read_next` entirely, so
-        // without this loop the skipped-over blocks stay uncheckpointed
-        // forever and their containing files never become eligible for
-        // deletion (`flush_check` requires `checkpointed >= total`).
-        //
-        // We checkpoint a block when its id is strictly less than the target
-        // block_id, OR equal-id with the cursor having consumed past the
-        // block's `used` bytes (the same condition `read_next` uses).
-        self.checkpoint_blocks_before(col_name, pos);
+    pub fn set_persisted_read_position(&self, col_name: &str, pos: WalPosition) -> io::Result<()> {
+        self.set_read_positions(HashMap::from([(col_name.to_owned(), pos)]), true).map(drop)
+    }
 
-        self.invalidate_hydration(col_name);
-        Ok(())
+    /// Save a flush or rewind in one atomic index replacement. Compare and
+    /// advance under the same lock so concurrent flushes cannot undo progress.
+    pub fn set_read_positions(&self, mut updates: HashMap<String, WalPosition>, allow_rewind: bool) -> io::Result<usize> {
+        for (col, pos) in &mut updates {
+            if !self.known_position(col, *pos)? {
+                *pos = WalPosition::ORIGIN;
+            }
+        }
+        let mut index = self.read_offset_index.write().map_err(|_| io::Error::other("index lock poisoned"))?;
+        if !allow_rewind {
+            updates.retain(|col, pos| index.get(col).map_or(!pos.is_origin(), |p| (p.cur_block_idx, p.cur_block_offset) < (pos.block_id, pos.offset)));
+        }
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        index.set_many(updates.iter().map(|(key, pos)| (key.clone(), pos.block_id, pos.offset)))?;
+        drop(index);
+        for (col, pos) in &updates {
+            self.reset_reader(col, *pos);
+        }
+        Ok(updates.len())
     }
 
     /// Re-evaluate every tracked file's delete-eligibility and ask the
@@ -203,60 +161,28 @@ impl Walrus {
     // can probe file-level checkpoint counts after fast-forward.
     #[doc(hidden)]
     pub fn block_file_checkpoint_state(block_id: u64) -> Option<(u16, u16)> {
-        let path = BlockStateTracker::get_file_path_for_block(block_id as usize)?;
+        let path = FileStateTracker::path_for_block(block_id)?;
         FileStateTracker::get_state_snapshot(&path).map(|(_l, c, t, _f)| (c, t))
     }
 
-    fn checkpoint_blocks_before(&self, col_name: &str, pos: WalPosition) {
-        // Lock sequence: (1) reader.data read → clone info_arc → drop,
-        // (2) info_arc read held while iterating chain,
-        // (3) per-block: BlockStateTracker::map read inside set_checkpointed_true,
-        //     then a channel send via flush_check. All three are distinct locks
-        //     so the nested acquisition order is fixed → no deadlock potential.
+    /// Rehydrate on the next read. A fast-forward bypasses normal read-side
+    /// checkpointing. Only visit newly passed sealed blocks, after index sync.
+    fn reset_reader(&self, col_name: &str, pos: WalPosition) {
         let Ok(map) = self.reader.data.read() else { return };
         let Some(info_arc) = map.get(col_name).cloned() else { return };
         drop(map);
-        let Ok(info) = info_arc.read() else { return };
-        for block in info.chain.iter() {
-            // Matches read_next's "past block" predicate. If pos lands exactly
-            // at the active head (block.id == pos.block_id, pos.offset == used)
-            // the block is sealed as far as the cursor is concerned — the
-            // writer can still append, but those future bytes belong to the
-            // *next* logical chunk for this reader. A concurrent append only
-            // grows `block.used`; it never invalidates an already-observed
-            // (id, used) tuple, so no race with appends.
-            let past_block = block.id < pos.block_id || (block.id == pos.block_id && pos.offset >= block.used);
-            if past_block {
-                BlockStateTracker::set_checkpointed_true(block.id as usize);
+        let Ok(mut info) = info_arc.write() else { return };
+        while let Some(block) = info.chain.get(info.checkpointed) {
+            if block.id > pos.block_id || (block.id == pos.block_id && pos.offset < block.used) {
+                break;
             }
+            FileStateTracker::checkpoint(block);
+            info.checkpointed += 1;
         }
-    }
-
-    fn find_chain_position(&self, col_name: &str, pos: WalPosition) -> Option<(u64, u64)> {
-        let map = self.reader.data.read().ok()?;
-        let info_arc = map.get(col_name)?.clone();
-        drop(map);
-        let info = info_arc.read().ok()?;
-        let (idx, block) = info.chain.iter().enumerate().find(|(_, b)| b.id == pos.block_id)?;
-        // Past the block's used? Normalise to next chain index, offset 0.
-        Some(if pos.offset >= block.used { (idx as u64 + 1, 0) } else { (idx as u64, pos.offset) })
-    }
-
-    /// Resets the in-memory cursor and re-arms `hydrated_from_index` so the next
-    /// `read_next` re-reads the on-disk index. Without resetting the cursor we'd
-    /// leak state from prior reads that's now inconsistent with the freshly-set
-    /// position.
-    fn invalidate_hydration(&self, col_name: &str) {
-        if let Ok(map) = self.reader.data.read() {
-            if let Some(info_arc) = map.get(col_name) {
-                if let Ok(mut info) = info_arc.write() {
-                    info.hydrated_from_index = false;
-                    info.cur_block_idx = 0;
-                    info.cur_block_offset = 0;
-                    info.tail_block_id = 0;
-                    info.tail_offset = 0;
-                }
-            }
-        }
+        info.hydrated_from_index = false;
+        info.cur_block_idx = 0;
+        info.cur_block_offset = 0;
+        info.tail_block_id = 0;
+        info.tail_offset = 0;
     }
 }

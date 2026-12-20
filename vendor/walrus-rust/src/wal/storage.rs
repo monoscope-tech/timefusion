@@ -38,16 +38,16 @@ impl FdBackend {
         Ok(Self { file, len })
     }
 
-    pub(crate) fn write(&self, offset: usize, data: &[u8]) {
+    pub(crate) fn write(&self, offset: usize, data: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::FileExt;
         // pwrite doesn't move the file cursor
-        let _ = self.file.write_at(data, offset as u64);
+        self.file.write_all_at(data, offset as u64)
     }
 
-    pub(crate) fn read(&self, offset: usize, dest: &mut [u8]) {
+    pub(crate) fn read(&self, offset: usize, dest: &mut [u8]) -> std::io::Result<()> {
         use std::os::unix::fs::FileExt;
         // pread doesn't move the file cursor
-        let _ = self.file.read_at(dest, offset as u64);
+        self.file.read_exact_at(dest, offset as u64)
     }
 
     pub(crate) fn flush(&self) -> std::io::Result<()> {
@@ -70,7 +70,7 @@ pub(crate) enum StorageImpl {
 }
 
 impl StorageImpl {
-    pub(crate) fn write(&self, offset: usize, data: &[u8]) {
+    pub(crate) fn write(&self, offset: usize, data: &[u8]) -> std::io::Result<()> {
         match self {
             StorageImpl::Mmap(mmap) => {
                 debug_assert!(offset <= mmap.len());
@@ -79,17 +79,19 @@ impl StorageImpl {
                     let ptr = mmap.as_ptr() as *mut u8;
                     std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.add(offset), data.len());
                 }
+                Ok(())
             }
             StorageImpl::Fd(fd) => fd.write(offset, data),
         }
     }
 
-    pub(crate) fn read(&self, offset: usize, dest: &mut [u8]) {
+    pub(crate) fn read(&self, offset: usize, dest: &mut [u8]) -> std::io::Result<()> {
         match self {
             StorageImpl::Mmap(mmap) => {
                 debug_assert!(offset + dest.len() <= mmap.len());
                 let src = &mmap[offset..offset + dest.len()];
                 dest.copy_from_slice(src);
+                Ok(())
             }
             StorageImpl::Fd(fd) => fd.read(offset, dest),
         }
@@ -155,20 +157,21 @@ impl SharedMmap {
         Ok(Arc::new(Self { storage, last_touched_at: AtomicU64::new(now_ms) }))
     }
 
-    pub(crate) fn write(&self, offset: usize, data: &[u8]) {
+    pub(crate) fn write(&self, offset: usize, data: &[u8]) -> std::io::Result<()> {
         // Bounds check before raw copy to maintain memory safety
         debug_assert!(offset <= self.storage.len());
         debug_assert!(self.storage.len() - offset >= data.len());
 
-        self.storage.write(offset, data);
+        self.storage.write(offset, data)?;
 
         let now_ms = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_else(|_| std::time::Duration::from_secs(0)).as_millis() as u64;
         self.last_touched_at.store(now_ms, Ordering::Relaxed);
+        Ok(())
     }
 
-    pub(crate) fn read(&self, offset: usize, dest: &mut [u8]) {
+    pub(crate) fn read(&self, offset: usize, dest: &mut [u8]) -> std::io::Result<()> {
         debug_assert!(offset + dest.len() <= self.storage.len());
-        self.storage.read(offset, dest);
+        self.storage.read(offset, dest)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -220,6 +223,7 @@ impl SharedMmapKeeper {
 /// racing the release then fails to re-open the missing path instead of
 /// caching a fresh handle to a file that is about to disappear.
 pub fn release_file(path: &Path) {
+    super::runtime::forget_file(path);
     if let Ok(mut map) = SharedMmapKeeper::map().write() {
         map.remove(path);
     }
@@ -231,4 +235,11 @@ pub(crate) fn set_fsync_schedule(schedule: FsyncSchedule) {
 
 pub(crate) fn fsync_schedule() -> Option<FsyncSchedule> {
     GLOBAL_FSYNC_SCHEDULE.get().copied()
+}
+
+#[test]
+fn short_reads_and_unwritable_descriptors_are_errors() {
+    let fd = FdBackend { file: std::fs::File::open("/dev/null").unwrap(), len: 8 };
+    assert!(fd.read(0, &mut [1; 8]).is_err());
+    assert!(fd.write(0, b"ack").is_err());
 }

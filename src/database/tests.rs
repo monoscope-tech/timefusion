@@ -3968,6 +3968,27 @@ fn only_declared_and_version_bearing_columns_are_mutable() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn shutdown_keeps_inflight_preload_resolves_tracked_and_starts_no_more() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut db = Database::with_config(test_config_with("preload-drain", |cfg| cfg.maintenance.timefusion_warm_concurrency = 1)).await?;
+    db.default_s3_bucket = None;
+    let db = Arc::new(db);
+    db.maintenance_executor.set(tokio::runtime::Handle::current()).unwrap();
+    let loading = db.unified_tables.write().await;
+    db.preload_tables();
+    tokio::task::yield_now().await;
+    assert!(db.preload_tables_total.load(Relaxed) > 1);
+    db.cancel_maintenance();
+    let tasks = &db.maintenance_tasks_tracker;
+    tasks.close();
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(1), tasks.wait()).await.is_err(), "Delta still owns a blocking reader");
+    drop(loading);
+    tasks.wait().await;
+    assert_eq!(db.preload_tables_done.load(Relaxed), 1);
+    Ok(())
+}
+
 /// Maintenance must not be hostage to the boot cache preload.
 ///
 /// The gate is set ONLY when every table has been replayed; it is abandoned
@@ -9737,16 +9758,20 @@ async fn startup_flush_publication_preserves_wal_until_proven(other_table: bool)
     Ok(())
 }
 
-/// Retained receipts across tenants share a physical Delta log. Reconciliation
-/// must share its explicit refresh, allowing the resolver's initial probe too.
-#[test_case(1; "one shared physical table")]
-#[test_case(2; "two independent physical tables")]
+/// Retained receipts share a log refresh across tenants. Two independent
+/// cold loads overlap, including each resolver's initial probe.
+#[test_case(1, 2; "one shared physical table")]
+#[test_case(2, 2; "two independent physical tables")]
+#[test_case(2, 1; "serial boot budget")]
 #[serial]
 #[tokio::test(start_paused = true)]
-async fn startup_flush_publication_refreshes_each_physical_table_once(table_count: usize) -> Result<()> {
+async fn startup_flush_publication_refreshes_each_physical_table_once(table_count: usize, concurrency: usize) -> Result<()> {
     use object_store::throttle::{ThrottleConfig, ThrottledStore};
     let dir = tempfile::tempdir()?;
-    let cfg = test_config_with("startup-flush-grouping", |cfg| cfg.core.timefusion_data_dir = dir.path().to_path_buf());
+    let cfg = test_config_with("startup-flush-grouping", |cfg| {
+        cfg.core.timefusion_data_dir = dir.path().to_path_buf();
+        cfg.buffer.timefusion_delta_scan_concurrency = concurrency;
+    });
     let db = Database::with_config(cfg.clone()).await?;
     db.cancel_maintenance();
     let layer = test_layer(cfg)?.with_delta_writer(crate::server::delta_write_callback(&db));
@@ -9775,7 +9800,8 @@ async fn startup_flush_publication_refreshes_each_physical_table_once(table_coun
     }
     let started = tokio::time::Instant::now();
     assert_eq!(db.reconcile_flush_publications(&layer).await?, table_count * 8);
-    assert!(started.elapsed() <= wait * u32::try_from(table_count * 2)?, "remote refresh cost must depend on physical tables, not retained receipts");
+    let waves = u32::try_from(table_count.div_ceil(concurrency))?;
+    assert_eq!(started.elapsed(), wait * 2 * waves);
     assert_eq!(layer.snapshot_stats().airborne_topics, 0);
     Ok(())
 }

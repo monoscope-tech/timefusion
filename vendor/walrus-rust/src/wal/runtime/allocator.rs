@@ -1,9 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::{
-        Arc, Mutex, MutexGuard, OnceLock, RwLock,
-        atomic::{AtomicBool, AtomicU16, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock},
 };
 
 use super::DELETION_TX;
@@ -33,11 +30,11 @@ impl Drop for BlockAllocator {
 
 impl BlockAllocator {
     pub(super) fn new(paths: Arc<WalPathManager>) -> std::io::Result<Self> {
-        let file1 = paths.create_new_file()?;
+        let (id, file1) = paths.create_new_file()?;
         SharedMmapKeeper::get_mmap_arc(&file1)?;
         allocating_files().insert(file1.clone());
         debug_print!("[alloc] init: created file={}, max_file_size={}B, block_size={}B", file1, MAX_FILE_SIZE, DEFAULT_BLOCK_SIZE);
-        Ok(BlockAllocator { next_block: Mutex::new(Block { id: 1, offset: 0, limit: DEFAULT_BLOCK_SIZE, file_path: file1, used: 0 }), paths })
+        Ok(BlockAllocator { next_block: Mutex::new(Block { id, offset: 0, limit: DEFAULT_BLOCK_SIZE, file_path: file1, used: 0 }), paths })
     }
 
     /// Allocator state, recovering from poisoning.
@@ -53,10 +50,10 @@ impl BlockAllocator {
 
     /// Switch allocation to a fresh file and mark the previous one fully allocated.
     fn roll_over(&self, data: &mut Block) -> std::io::Result<()> {
-        let file = self.paths.create_new_file()?;
+        let (id, file) = self.paths.create_new_file()?;
         SharedMmapKeeper::get_mmap_arc(&file)?;
         let prev = std::mem::replace(&mut data.file_path, file.clone());
-        (data.offset, data.used) = (0, 0);
+        (data.id, data.offset, data.used) = (id, 0, 0);
         let mut live = allocating_files();
         live.insert(file);
         live.remove(&prev);
@@ -71,33 +68,18 @@ impl BlockAllocator {
     /// block would race on its mmap. The allocator itself hands out disjoint
     /// (id, offset) ranges under the state mutex.
     pub(super) unsafe fn get_next_available_block(&self) -> std::io::Result<Block> {
-        let mut guard = self.state();
-        let data = &mut *guard;
-        if data.offset >= MAX_FILE_SIZE {
-            self.roll_over(data)?;
-        }
-
-        // set the cur block as locked
-        BlockStateTracker::register_block(data.id as usize, &data.file_path);
-        FileStateTracker::register_file_if_absent(&data.file_path);
-        FileStateTracker::add_block_to_file_state(&data.file_path);
-        FileStateTracker::set_block_locked(data.id as usize);
-        let ret = data.clone();
-        data.offset += DEFAULT_BLOCK_SIZE;
-        data.id += 1;
-        drop(guard);
-        debug_print!("[alloc] handout: block_id={}, file={}, offset={}, limit={}", ret.id, ret.file_path, ret.offset, ret.limit);
-        Ok(ret)
+        // SAFETY: the caller assumes exclusive ownership of the returned block.
+        unsafe { self.alloc_block(DEFAULT_BLOCK_SIZE) }
     }
 
     /// SAFETY: Caller must ensure the resulting `Block` remains uniquely used
     /// by one writer and not read concurrently while being written. The state
     /// mutex only guarantees the handed-out ranges are disjoint.
     pub(super) unsafe fn alloc_block(&self, want_bytes: u64) -> std::io::Result<Block> {
-        if want_bytes == 0 || want_bytes > MAX_ALLOC {
+        if want_bytes == 0 || want_bytes > MAX_ALLOC.min(MAX_FILE_SIZE) {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid allocation size, a single entry can't be more than 1gb"));
         }
-        let alloc_units = (want_bytes + DEFAULT_BLOCK_SIZE - 1) / DEFAULT_BLOCK_SIZE;
+        let alloc_units = want_bytes.div_ceil(DEFAULT_BLOCK_SIZE);
         let alloc_size = alloc_units * DEFAULT_BLOCK_SIZE;
         debug_print!("[alloc] alloc_block: want_bytes={}, units={}, size={}", want_bytes, alloc_units, alloc_size);
 
@@ -107,13 +89,9 @@ impl BlockAllocator {
             self.roll_over(data)?;
         }
         let ret = Block { id: data.id, file_path: data.file_path.clone(), offset: data.offset, limit: alloc_size, used: 0 };
-        // register the new block before handing it out
-        BlockStateTracker::register_block(ret.id as usize, &ret.file_path);
-        FileStateTracker::register_file_if_absent(&ret.file_path);
-        FileStateTracker::add_block_to_file_state(&ret.file_path);
-        FileStateTracker::set_block_locked(ret.id as usize);
+        FileStateTracker::register(&ret, true);
         data.offset += alloc_size;
-        data.id += 1;
+        data.id += alloc_units;
         drop(guard);
         debug_print!("[alloc] handout(sized): block_id={}, file={}, offset={}, limit={}", ret.id, ret.file_path, ret.offset, ret.limit);
         Ok(ret)
@@ -121,7 +99,6 @@ impl BlockAllocator {
 }
 
 pub(super) fn flush_check(file_path: String) {
-    // readiness check fast path; hook actual reclamation later
     if let Some((locked, checkpointed, total, fully_allocated)) = FileStateTracker::get_state_snapshot(&file_path) {
         let ready_to_delete = fully_allocated && locked == 0 && total > 0 && checkpointed >= total;
         if ready_to_delete {
@@ -130,11 +107,6 @@ pub(super) fn flush_check(file_path: String) {
             }
         }
     }
-}
-
-struct BlockState {
-    is_checkpointed: AtomicBool,
-    file_path: String,
 }
 
 /// Files an allocator still hands blocks out of: the next block it allocates lands there.
@@ -151,163 +123,72 @@ pub fn is_file_live(path: &std::path::Path) -> bool {
     allocating_files().contains(path.as_ref()) || FileStateTracker::get_state_snapshot(&path).is_some_and(|(locked, ..)| locked > 0)
 }
 
-pub(super) struct BlockStateTracker {}
-
-impl BlockStateTracker {
-    fn map() -> &'static RwLock<HashMap<usize, BlockState>> {
-        static MAP: OnceLock<RwLock<HashMap<usize, BlockState>>> = OnceLock::new();
-        MAP.get_or_init(|| RwLock::new(HashMap::new()))
-    }
-
-    pub(super) fn register_block(block_id: usize, file_path: &str) {
-        let map = Self::map();
-        if let Ok(mut w) = map.write() {
-            w.entry(block_id).or_insert_with(|| BlockState { is_checkpointed: AtomicBool::new(false), file_path: file_path.to_string() });
-        }
-    }
-
-    pub(super) fn get_file_path_for_block(block_id: usize) -> Option<String> {
-        let map = Self::map();
-        let r = map.read().ok()?;
-        r.get(&block_id).map(|b| b.file_path.clone())
-    }
-
-    pub(super) fn set_checkpointed_true(block_id: usize) {
-        // Idempotent: only increment the file's checkpoint counter on the
-        // false→true transition. Prior to this, repeated calls would
-        // double-increment `checkpoint_block_ctr` (cursor rebases across
-        // chain resets, or the new fast-forward path in
-        // `set_persisted_read_position`), potentially overshooting `total`
-        // without ever clearing — and on the other side of the comparison,
-        // legitimately-checkpointed blocks could fail the `>= total` check
-        // if a parallel duplicate consumed the increment "budget" earlier.
-        let (path_opt, transitioned) = {
-            let map = Self::map();
-            if let Ok(r) = map.read() {
-                if let Some(b) = r.get(&block_id) {
-                    let prev = b.is_checkpointed.swap(true, Ordering::AcqRel);
-                    (Some(b.file_path.clone()), !prev)
-                } else {
-                    (None, false)
-                }
-            } else {
-                (None, false)
-            }
-        };
-
-        if let Some(path) = path_opt {
-            if transitioned {
-                FileStateTracker::inc_checkpoint_for_file(&path);
-            }
-            // Deliberate: call flush_check even when no transition happened.
-            // It acts as a retry for files whose previous checkpoint observation
-            // raced `set_fully_allocated` and didn't reclaim — replays of the
-            // same block_id can still close out the file. Tradeoff: a slightly
-            // hotter DELETION_TX channel (one extra send per duplicate call)
-            // in exchange for correctness against racing observers.
-            flush_check(path);
-        }
-    }
+struct BlockState {
+    locked: bool,
+    checkpointed: bool,
 }
 
+#[derive(Default)]
 struct FileState {
-    locked_block_ctr: AtomicU16,
-    checkpoint_block_ctr: AtomicU16,
-    total_blocks: AtomicU16,
-    is_fully_allocated: AtomicBool,
+    blocks: HashMap<u64, BlockState>,
+    fully_allocated: bool,
 }
 
-pub(super) struct FileStateTracker {}
+pub(super) struct FileStateTracker;
+
+pub(crate) fn forget_file(path: &std::path::Path) {
+    FileStateTracker::map().write().unwrap().remove(path.to_string_lossy().as_ref());
+}
 
 impl FileStateTracker {
     fn map() -> &'static RwLock<HashMap<String, FileState>> {
         static MAP: OnceLock<RwLock<HashMap<String, FileState>>> = OnceLock::new();
-        MAP.get_or_init(|| RwLock::new(HashMap::new()))
+        MAP.get_or_init(Default::default)
     }
 
-    /// Snapshot of all tracked file paths — lets a reclaim sweep re-run
-    /// `flush_check` across every file, closing the window where a
-    /// checkpoint-time eligibility check raced `set_fully_allocated` /
-    /// block-unlock and nothing ever retried (the in-line retry relies on a
-    /// FUTURE `set_checkpointed_true` for the same file, which never comes
-    /// after a final cursor fast-forward).
     pub(super) fn all_paths() -> Vec<String> {
-        Self::map().read().map(|r| r.keys().cloned().collect()).unwrap_or_default()
+        Self::map().read().unwrap().keys().cloned().collect()
     }
 
-    pub(super) fn register_file_if_absent(file_path: &str) {
-        let map = Self::map();
-        let mut w = map.write().expect("file state map write lock poisoned");
-        w.entry(file_path.to_string()).or_insert_with(|| FileState {
-            locked_block_ctr: AtomicU16::new(0),
-            checkpoint_block_ctr: AtomicU16::new(0),
-            total_blocks: AtomicU16::new(0),
-            is_fully_allocated: AtomicBool::new(false),
-        });
-    }
-
-    pub(super) fn add_block_to_file_state(file_path: &str) {
-        Self::register_file_if_absent(file_path);
-        let map = Self::map();
-        if let Ok(r) = map.read() {
-            if let Some(st) = r.get(file_path) {
-                st.total_blocks.fetch_add(1, Ordering::AcqRel);
-            }
-        }
+    // Block IDs are local to a WAL. A segment owns at most BLOCKS_PER_FILE blocks.
+    pub(super) fn register(block: &Block, locked: bool) {
+        let mut files = Self::map().write().unwrap();
+        files.entry(block.file_path.clone()).or_default().blocks.insert(block.id, BlockState { locked, checkpointed: false });
     }
 
     pub(super) fn set_fully_allocated(file_path: String) {
-        Self::register_file_if_absent(&file_path);
-        let map = Self::map();
-        if let Ok(r) = map.read() {
-            if let Some(st) = r.get(&file_path) {
-                st.is_fully_allocated.store(true, Ordering::Release);
-            }
+        if let Some(file) = Self::map().write().unwrap().get_mut(&file_path) {
+            file.fully_allocated = true;
         }
         flush_check(file_path);
     }
 
-    pub(super) fn set_block_locked(block_id: usize) {
-        if let Some(path) = BlockStateTracker::get_file_path_for_block(block_id) {
-            let map = Self::map();
-            if let Ok(r) = map.read() {
-                if let Some(st) = r.get(&path) {
-                    st.locked_block_ctr.fetch_add(1, Ordering::AcqRel);
-                }
-            }
-        }
+    pub(super) fn unlock(block: &Block) {
+        Self::update(block, |state| state.locked = false);
     }
 
-    pub(super) fn set_block_unlocked(block_id: usize) {
-        if let Some(path) = BlockStateTracker::get_file_path_for_block(block_id) {
-            let map = Self::map();
-            if let Ok(r) = map.read() {
-                if let Some(st) = r.get(&path) {
-                    st.locked_block_ctr.fetch_sub(1, Ordering::AcqRel);
-                }
-            }
-            flush_check(path);
-        }
+    pub(super) fn checkpoint(block: &Block) {
+        Self::update(block, |state| state.checkpointed = true);
     }
 
-    pub(super) fn inc_checkpoint_for_file(file_path: &str) {
-        let map = Self::map();
-        if let Ok(r) = map.read() {
-            if let Some(st) = r.get(file_path) {
-                st.checkpoint_block_ctr.fetch_add(1, Ordering::AcqRel);
-            }
-        }
+    fn update(block: &Block, change: impl FnOnce(&mut BlockState)) {
+        let mut files = Self::map().write().unwrap();
+        let Some(state) = files.get_mut(&block.file_path).and_then(|f| f.blocks.get_mut(&block.id)) else { return };
+        change(state);
+        drop(files);
+        flush_check(block.file_path.clone());
     }
 
     pub(super) fn get_state_snapshot(file_path: &str) -> Option<(u16, u16, u16, bool)> {
-        let map = Self::map();
-        let r = map.read().ok()?;
-        let st = r.get(file_path)?;
-        let locked = st.locked_block_ctr.load(Ordering::Acquire);
-        let checkpointed = st.checkpoint_block_ctr.load(Ordering::Acquire);
-        let total = st.total_blocks.load(Ordering::Acquire);
-        let fully = st.is_fully_allocated.load(Ordering::Acquire);
-        Some((locked, checkpointed, total, fully))
+        let files = Self::map().read().unwrap();
+        let file = files.get(file_path)?;
+        let locked = file.blocks.values().filter(|b| b.locked).count();
+        let checkpointed = file.blocks.values().filter(|b| b.checkpointed).count();
+        Some((locked as u16, checkpointed as u16, file.blocks.len() as u16, file.fully_allocated))
+    }
+
+    pub(super) fn path_for_block(id: u64) -> Option<String> {
+        Self::map().read().unwrap().iter().find(|(_, f)| f.blocks.contains_key(&id)).map(|(p, _)| p.clone())
     }
 }
 

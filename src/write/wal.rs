@@ -87,7 +87,8 @@ const BINCODE_CONFIG: bincode::config::Configuration = bincode::config::standard
 /// On-disk format version for `cursor_snapshot.json`. Bump on any breaking
 /// schema change so older readers fall back to the Delta scan instead of
 /// silently misinterpreting the file.
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
+const LEGACY_SNAPSHOT_VERSION: u32 = 1;
 
 /// `WalPosition` serialized as `(block_id, offset)`.
 type SnapPos = (u64, u64);
@@ -273,8 +274,7 @@ impl WalManager {
         let _ = std::fs::remove_file(meta_dir.join("cursor_snapshot.json.tmp"));
 
         let shards_per_topic = shards_per_topic.max(1);
-        info!("WAL initialized at {:?}, known topics: {}, shards/topic: {}", data_dir, known_topics.len(), shards_per_topic);
-        Ok(Self {
+        let manager = Self {
             wal,
             data_dir,
             known_topics,
@@ -282,7 +282,39 @@ impl WalManager {
             shards_per_topic,
             append_locks: (0..WAL_APPEND_LOCK_STRIPES).map(|_| std::sync::Mutex::new(())).collect(),
             ack_fsync: false,
-        })
+        };
+        manager.recover_missing_topics()?;
+        info!("WAL initialized at {:?}, known topics: {}, shards/topic: {}", manager.data_dir, manager.known_topics.len(), shards_per_topic);
+        Ok(manager)
+    }
+
+    // The catalog append can be lost independently of the synced WAL. Recover
+    // missing names from their first unread frame without advancing any cursor.
+    fn recover_missing_topics(&self) -> Result<(), WalError> {
+        let mut missing = self.wal.reader_topics()?;
+        if missing.is_empty() {
+            return Ok(());
+        }
+        for (project, table) in self.list_topic_pairs() {
+            for shard in 0..self.shards_per_topic {
+                missing.remove(&Self::walrus_topic_key(&project, &table, shard));
+            }
+        }
+        let mut restore = HashMap::with_capacity(missing.len());
+        for key in missing {
+            let Some((entry, _)) = self.next_from_shard_timed(&key, true, false, &mut 0, &mut 0, &mut 0)? else { continue };
+            if !(0..self.shards_per_topic).any(|s| Self::walrus_topic_key(&entry.project_id, &entry.table_name, s) == key) {
+                return Err(WalError::Internal(format!("WAL shard {key} cannot be routed with {} shards per topic", self.shards_per_topic)));
+            }
+            let pos = self.wal.persisted_read_position(&key)?.unwrap_or_default();
+            restore.insert(key, pos);
+            self.persist_topic(&Self::make_topic(&entry.project_id, &entry.table_name));
+        }
+        if !restore.is_empty() {
+            warn!(shards = restore.len(), "Recovered missing WAL topics from unread frames");
+            self.wal.set_read_positions(restore, true)?;
+        }
+        Ok(())
     }
 
     /// Refuse to open a WAL directory written by an incompatible binary.
@@ -318,7 +350,7 @@ impl WalManager {
                 Err(WalError::UnsupportedVersion { version: 0, expected: WAL_VERSION })
             }
             Err(_) => {
-                std::fs::write(&stamp_path, WAL_VERSION.to_string())?;
+                write_json_atomic(&stamp_path, &WAL_VERSION, true, "WAL version stamp")?;
                 info!("WAL initialized fresh at v{}", WAL_VERSION);
                 Ok(())
             }
@@ -546,9 +578,12 @@ impl WalManager {
         // shard's reader reborrows `error_count` mutably (borrow checker).
         for shard in 0..self.shards_per_topic {
             let walrus_key = Self::walrus_topic_key(project_id, table_name, shard);
-            while let Some((entry, _)) = Self::next_from_shard_timed(&self.wal, &walrus_key, checkpoint, true, &mut error_count, &mut 0, &mut 0) {
+            while let Some((entry, _)) = self.next_from_shard_timed(&walrus_key, checkpoint, true, &mut error_count, &mut 0, &mut 0)? {
                 if entry.timestamp_micros >= cutoff {
                     results.push(entry);
+                }
+                if !checkpoint {
+                    break;
                 }
             }
         }
@@ -593,39 +628,36 @@ impl WalManager {
     /// of stream. Attributes wall clock to the walrus read and the envelope
     /// decode separately.
     fn next_from_shard_timed(
-        wal: &Walrus, key: &str, checkpoint: bool, persist_checkpoint: bool, errors: &mut usize, read_nanos: &mut u128, envelope_nanos: &mut u128,
-    ) -> Option<(WalEntry, WalPosition)> {
+        &self, key: &str, checkpoint: bool, persist_checkpoint: bool, errors: &mut usize, read_nanos: &mut u128, envelope_nanos: &mut u128,
+    ) -> Result<Option<(WalEntry, WalPosition)>, WalError> {
         loop {
             let t_read = Instant::now();
-            let next = if checkpoint && !persist_checkpoint { wal.read_next_volatile_with_position(key) } else { wal.read_next_with_position(key, checkpoint) };
+            let next = if checkpoint && !persist_checkpoint {
+                self.wal.read_next_volatile_with_position(key)
+            } else {
+                self.wal.read_next_with_position(key, checkpoint)
+            };
             *read_nanos += t_read.elapsed().as_nanos();
-            match next {
-                Ok(Some((d, pos))) => {
-                    let t_env = Instant::now();
-                    let decoded = deserialize_wal_entry(&d.data);
-                    *envelope_nanos += t_env.elapsed().as_nanos();
-                    match decoded {
-                        Ok(entry) => return Some((entry, pos)),
-                        Err(e @ WalError::UnsupportedVersion { .. }) => {
-                            error!(
-                                "WAL on-disk version mismatch on shard {} ({e}); IN-FLIGHT DATA WILL BE LOST. \
-                             Wipe ${{TIMEFUSION_DATA_DIR}}/wal to start fresh, or roll back to a binary \
-                             that wrote the existing entries.",
-                                key
-                            );
-                            *errors += 1;
-                        }
-                        Err(e) => {
-                            error!("WAL CORRUPTION on shard {}: undeserializable entry: {}", key, e);
-                            *errors += 1;
-                        }
-                    }
-                }
-                Ok(None) => return None,
+            let Some((frame, pos)) = next? else { return Ok(None) };
+            let t_env = Instant::now();
+            let decoded = deserialize_wal_entry(&frame.data);
+            *envelope_nanos += t_env.elapsed().as_nanos();
+            match decoded {
+                Ok(entry) => return Ok(Some((entry, pos))),
                 Err(e) => {
-                    error!("I/O error reading WAL shard {}: {}", key, e);
+                    let dir = self.data_dir.join(QUARANTINE_DIR_NAME).join("envelopes");
+                    std::fs::create_dir_all(&dir)?;
+                    let path = dir.join(format!("{}-{}.bin", pos.block_id, pos.offset));
+                    super::write_owner_only(&path, &frame.data)?;
+                    for parent in dir.ancestors().take(3) {
+                        std::fs::File::open(parent)?.sync_all()?;
+                    }
+                    error!("WAL CORRUPTION on shard {key}: {e}, preserved at {path:?}");
+                    crate::observability::record_wal_corruption();
                     *errors += 1;
-                    return None;
+                    if !checkpoint {
+                        return Ok(None);
+                    }
                 }
             }
         }
@@ -644,14 +676,16 @@ impl WalManager {
     /// `None` shards are left untouched.
     pub fn set_positions_allow_rewind(&self, project_id: &str, table_name: &str, positions: &[Option<WalPosition>]) -> Result<(), WalError> {
         self.check_shard_len("set_positions_allow_rewind", positions.len())?;
-        self.apply_positions(project_id, table_name, positions.iter().copied())
+        self.apply_positions(project_id, table_name, positions.iter().copied(), true).map(drop)
     }
 
     /// Write `positions[shard]` (skipping `None`) to each shard's persisted read cursor.
-    fn apply_positions(&self, project_id: &str, table_name: &str, positions: impl IntoIterator<Item = Option<WalPosition>>) -> Result<(), WalError> {
-        positions.into_iter().enumerate().filter_map(|(shard, pos)| pos.map(|p| (shard, p))).try_for_each(|(shard, pos)| {
-            self.wal.set_persisted_read_position(&Self::walrus_topic_key(project_id, table_name, shard), pos).map_err(WalError::Io)
-        })
+    fn apply_positions(
+        &self, project_id: &str, table_name: &str, positions: impl IntoIterator<Item = Option<WalPosition>>, allow_rewind: bool,
+    ) -> Result<usize, WalError> {
+        let updates =
+            positions.into_iter().enumerate().filter_map(|(shard, pos)| pos.map(|p| (Self::walrus_topic_key(project_id, table_name, shard), p))).collect();
+        Ok(self.wal.set_read_positions(updates, allow_rewind)?)
     }
 
     fn for_each_shard<T>(&self, project_id: &str, table_name: &str, mut f: impl FnMut(&str) -> std::io::Result<T>) -> Result<Vec<T>, WalError> {
@@ -697,7 +731,7 @@ impl WalManager {
         Ok(tails.into_iter().zip(cursors).all(|(tail, cursor)| cursor.unwrap_or(WalPosition::ORIGIN) == tail))
     }
 
-    /// Cursor positions are renumbered on restart. Retain publication proof
+    /// Retain publication proof, including for legacy chain-index cursors,
     /// until every payload file present before publication has been reclaimed.
     /// Older records without a file inventory are conservatively retained.
     pub(crate) fn retire_flush_publications(&self) -> Result<(), WalError> {
@@ -725,7 +759,7 @@ impl WalManager {
                 // The cursor index (and its atomic replacement) contains only
                 // positions and survives payload-segment reclamation.
                 && files.iter().all(|file| {
-                    matches!(file.to_str(), Some("read_offset_idx_index.db" | "read_offset_idx_index.db.tmp")) || !present.contains(file)
+                    matches!(file.to_str(), Some("position_index.db" | "position_index.db.tmp" | "read_offset_idx_index.db" | "read_offset_idx_index.db.tmp")) || !present.contains(file)
                 })
             {
                 remove_if_exists(&journal.path)?;
@@ -748,7 +782,7 @@ impl WalManager {
     /// locally-fsynced walrus state.
     pub fn set_persisted_positions(&self, project_id: &str, table_name: &str, positions: &[WalPosition]) -> Result<(), WalError> {
         self.check_shard_len("set_persisted_positions", positions.len())?;
-        self.apply_positions(project_id, table_name, positions.iter().copied().map(Some))
+        self.apply_positions(project_id, table_name, positions.iter().copied().map(Some), true).map(drop)
     }
 
     /// Trigger walrus's file reclaim worker immediately. Returns an epoch to
@@ -815,7 +849,8 @@ impl WalManager {
             })
             .collect();
         let snap = CursorSnapshot {
-            version: SNAPSHOT_VERSION,
+            // A drained handoff can cross versions. Boot clears all offsets before use.
+            version: if clean_shutdown && drained { LEGACY_SNAPSHOT_VERSION } else { SNAPSHOT_VERSION },
             written_at_micros: crate::support::now_micros(),
             shards_per_topic: self.shards_per_topic,
             clean_shutdown,
@@ -824,13 +859,13 @@ impl WalManager {
         };
         // Deliberately not fsynced: a lost snapshot only costs the next boot's
         // fast path, and drained=true reverting to absent is the safe direction.
-        write_json_atomic(&cursor_snapshot_path_in(&self.data_dir), &snap, false, "cursor snapshot")
+        write_cursor_file(&cursor_snapshot_path_in(&self.data_dir), &snap, false)
     }
 
     /// Remove the on-disk cursor snapshot so the next boot doesn't trust stale
     /// state. NotFound is silently ignored.
     pub fn delete_cursor_snapshot(&self) -> Result<(), WalError> {
-        Ok(remove_if_exists(&cursor_snapshot_path_in(&self.data_dir))?)
+        Ok(discard_cursor_snapshot(&self.data_dir)?)
     }
 
     fn recovery_rewind_path(&self) -> PathBuf {
@@ -872,7 +907,7 @@ impl WalManager {
         let entries: SnapEntries =
             positions.iter().map(|((p, t), shards)| (Self::make_topic(p, t), shards.iter().map(|s| s.map(pos_to_snap)).collect())).collect();
         // Must be as durable as walrus's own cursor fsync (sync file + dir).
-        write_json_atomic(&self.recovery_rewind_path(), &entries, true, "rewind marker")
+        write_cursor_file(&self.recovery_rewind_path(), &entries, true)
     }
 
     /// Apply a leftover rewind marker (see `write_recovery_rewind_marker`).
@@ -882,7 +917,7 @@ impl WalManager {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             read => read?,
         };
-        let entries: SnapEntries = serde_json::from_slice(&bytes).map_err(|e| WalError::Internal(format!("rewind marker decode: {}", e)))?;
+        let entries = read_cursor_file::<SnapEntries>(&bytes)?.value;
         entries.iter().try_for_each(|(topic, positions)| {
             let Some((project_id, table_name)) = Self::parse_topic(topic) else {
                 // Skipping would let recovery overwrite the marker with the
@@ -899,6 +934,7 @@ impl WalManager {
                     self.shards_per_topic
                 )));
             }
+            self.persist_topic(topic);
             // None = never persisted pre-recovery; the crashed replay may have
             // persisted progress since, so rewind explicitly to ORIGIN.
             let positions: Vec<Option<WalPosition>> = positions.iter().map(|p| Some(p.map_or(WalPosition::ORIGIN, snap_to_pos))).collect();
@@ -968,16 +1004,7 @@ impl WalManager {
         if candidate.len() != self.shards_per_topic {
             return Ok(0);
         }
-        let local = self.persisted_read_positions(project_id, table_name).unwrap_or_else(|_| vec![None; self.shards_per_topic]);
-        // Per shard: Some(pos) when the candidate is strictly ahead, else None.
-        let moved: Vec<Option<WalPosition>> =
-            local.iter().zip(candidate).map(|(&local, &cand)| cand.filter(|c| local.map_or(!c.is_origin(), |l| *c > l))).collect();
-        let advanced = moved.iter().flatten().count();
-        if advanced > 0 {
-            let to_set: Vec<WalPosition> = moved.iter().zip(&local).map(|(m, l)| m.or(*l).unwrap_or(WalPosition::ORIGIN)).collect();
-            self.set_persisted_positions(project_id, table_name, &to_set)?;
-        }
-        Ok(advanced)
+        self.apply_positions(project_id, table_name, candidate.iter().copied(), false)
     }
 
     /// Configured number of walrus collections per logical topic.
@@ -1413,37 +1440,32 @@ impl WalReplayIter<'_> {
 
     /// Prefetch the shard's next entry into `pending[shard]` + the heap,
     /// preserving the one-in-flight-entry-per-shard invariant.
-    fn prime(&mut self, shard: usize) {
+    fn prime(&mut self, shard: usize) -> Result<(), WalError> {
         // Non-persisting checkpoint: recovery's durable rewind marker already
         // covers a crash, so persisting per prefetched entry is one wasted fsync.
-        if let Some(next) = WalManager::next_from_shard_timed(
-            &self.wal.wal,
-            &self.shard_keys[shard],
-            true,
-            false,
-            &mut self.errors,
-            &mut self.read_nanos,
-            &mut self.envelope_nanos,
-        ) {
+        if let Some(next) =
+            self.wal.next_from_shard_timed(&self.shard_keys[shard], true, false, &mut self.errors, &mut self.read_nanos, &mut self.envelope_nanos)?
+        {
             self.heap.push(std::cmp::Reverse((next.0.timestamp_micros, shard)));
             self.pending[shard] = Some(next);
         }
+        Ok(())
     }
 
     /// Yields `(entry, shard, position)` — `position` is the entry's WAL
     /// position on its `shard`, so recovery can pin the buffered bucket exactly.
-    pub fn next_entry(&mut self) -> Option<(WalEntry, usize, WalPosition)> {
+    pub fn next_entry(&mut self) -> Result<Option<(WalEntry, usize, WalPosition)>, WalError> {
         use std::cmp::Reverse;
         loop {
             if let Some(Reverse((_, shard))) = self.heap.pop() {
                 let (entry, pos) = self.pending[shard].take().expect("heap and pending out of sync");
                 self.total += 1;
-                self.prime(shard);
-                return Some((entry, shard, pos));
+                self.prime(shard)?;
+                return Ok(Some((entry, shard, pos)));
             }
             // Current topic exhausted — prime the next parseable topic.
             let (project_id, table_name) = loop {
-                let topic = self.topics.get(self.topic_idx)?;
+                let Some(topic) = self.topics.get(self.topic_idx) else { return Ok(None) };
                 self.topic_idx += 1;
                 if let Some(pair) = WalManager::parse_topic(topic) {
                     break pair;
@@ -1453,7 +1475,7 @@ impl WalReplayIter<'_> {
             self.shard_keys = (0..shards).map(|s| WalManager::walrus_topic_key(&project_id, &table_name, s)).collect();
             self.cur_topic = Some((project_id, table_name));
             self.pending = (0..shards).map(|_| None).collect();
-            (0..shards).for_each(|shard| self.prime(shard));
+            (0..shards).try_for_each(|shard| self.prime(shard))?;
         }
     }
 }
@@ -1497,18 +1519,48 @@ pub(crate) fn write_atomic_with(target: &Path, durable: bool, write: impl FnOnce
     })
 }
 
-/// Read + parse + version-check the cursor snapshot.
-/// `WalManager::load_cursor_snapshot` adds shard-count and staleness checks.
+// A flipped digit can still parse as a valid later offset. Both cursor
+// formats use sorted maps so their serialized checksums survive a restart.
+#[derive(Serialize, Deserialize)]
+struct CheckedCursor<T> {
+    #[serde(flatten)]
+    value: T,
+    checksum: Option<u64>,
+}
+
+fn cursor_checksum(value: &impl Serialize) -> Result<u64, WalError> {
+    Ok(twox_hash::XxHash64::oneshot(0, &serde_json::to_vec(value)?))
+}
+
+fn write_cursor_file(target: &Path, value: &impl Serialize, durable: bool) -> Result<(), WalError> {
+    let checked = CheckedCursor { value, checksum: Some(cursor_checksum(value)?) };
+    write_json_atomic(target, &checked, durable, "WAL cursor")
+}
+
+fn read_cursor_file<T: Serialize + serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<CheckedCursor<T>, WalError> {
+    let checked: CheckedCursor<T> = serde_json::from_slice(bytes).map_err(|e| WalError::Internal(format!("WAL cursor decode: {e}")))?;
+    if let Some(checksum) = checked.checksum
+        && cursor_checksum(&checked.value)? != checksum
+    {
+        return Err(WalError::Internal("WAL cursor checksum mismatch".into()));
+    }
+    Ok(checked)
+}
+
 fn read_cursor_snapshot(wal_dir: &Path) -> Option<CursorSnapshot> {
     let path = cursor_snapshot_path_in(wal_dir);
     let bytes = std::fs::read(&path).ok()?;
-    let snap: CursorSnapshot =
-        serde_json::from_slice(&bytes).inspect_err(|e| warn!("cursor snapshot at {:?} unreadable, falling back to Delta scan: {}", path, e)).ok()?;
-    if snap.version != SNAPSHOT_VERSION {
-        warn!("cursor snapshot version {} != {} — ignoring", snap.version, SNAPSHOT_VERSION);
-        return None;
+    let CheckedCursor { value: snap, checksum } = read_cursor_file::<CursorSnapshot>(&bytes)
+        .inspect_err(|e| warn!("cursor snapshot at {:?} unreadable, falling back to Delta scan: {}", path, e))
+        .ok()?;
+    match snap.version {
+        SNAPSHOT_VERSION if checksum.is_some() => Some(snap),
+        LEGACY_SNAPSHOT_VERSION if snap.clean_shutdown && snap.drained => Some(snap),
+        _ => {
+            warn!("ignoring incompatible WAL cursor snapshot version {}", snap.version);
+            None
+        }
     }
-    Some(snap)
 }
 
 /// Process-lifetime exclusive lock on the WAL directory.
@@ -1603,6 +1655,14 @@ pub fn clear_takeover_request(wal_dir: &Path) {
     }
 }
 
+fn discard_cursor_snapshot(wal_dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(cursor_snapshot_path_in(wal_dir)) {
+        Ok(()) => std::fs::File::open(wal_dir.join(META_DIR))?.sync_all(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Pre-walrus boot WAL GC: deletes dead files before walrus enumerates the dir.
 ///
 /// A complete sweep is sound ONLY when the previous life's shutdown flush fully
@@ -1610,40 +1670,39 @@ pub fn clear_takeover_request(wal_dir: &Path) {
 /// un-flushed backlog. The claim is consumed (rewritten false) so it cannot
 /// authorize a later boot's sweep. Undrained boot: skip — the floor-aware
 /// runtime sweep reclaims instead.
-pub fn boot_wal_gc(wal_dir: &Path) {
+pub fn boot_wal_gc(wal_dir: &Path) -> std::io::Result<()> {
     let t = Instant::now();
-    let Some(mut snap) = read_cursor_snapshot(wal_dir).filter(|s| s.clean_shutdown && s.drained) else {
-        info!("bootstrap.phase=wal_gc skipped=not_drained (runtime sweep reclaims post-replay)");
-        return;
+    let Some(mut snap) = read_cursor_snapshot(wal_dir) else {
+        // A temporarily unreadable drained claim must not reappear after
+        // new writes and authorize deleting them on the next boot.
+        info!("bootstrap.phase=wal_gc skipped=no_valid_snapshot");
+        return discard_cursor_snapshot(wal_dir);
     };
+    if !snap.clean_shutdown || !snap.drained {
+        info!("bootstrap.phase=wal_gc skipped=not_drained (runtime sweep reclaims post-replay)");
+        return Ok(());
+    }
     // Consume the drained claim FIRST and DURABLY: sweep-then-consume fails
     // open, since a power loss reverting the un-fsynced rewrite would resurrect
     // drained=true after this boot's deletions already persisted.
+    snap.version = SNAPSHOT_VERSION;
     snap.drained = false;
     // The sweep removes every WAL segment, so old block/offset pairs have no
     // meaning in the fresh Walrus generation and could make a new block look
     // consumed. Empty positions mean origin, matching the empty WAL.
     snap.entries.clear();
     let target = cursor_snapshot_path_in(wal_dir);
-    if let Err(e) = write_json_atomic(&target, &snap, true, "cursor snapshot") {
+    if let Err(e) = write_cursor_file(&target, &snap, true) {
         // Fail closed: without a durable consume the authorization must not be
         // used; remove the stale claim entirely instead.
         warn!("bootstrap.phase=wal_gc could not consume drained flag ({e}) — skipping sweep, deleting snapshot");
-        if let Err(rm) = remove_if_exists(&target) {
-            error!(
-                "bootstrap.phase=wal_gc stale drained=true snapshot could not be removed ({rm}) — \
-                 delete {:?} manually before the next restart or the boot sweep may delete un-flushed WAL",
-                target
-            );
-        }
-        return;
+        return discard_cursor_snapshot(wal_dir);
     }
-    // `drained=true` means all WAL-backed data is already in Delta, so even
-    // recent segments go — Walrus startup stays independent of prior WAL size.
     match gc_wal_files(wal_dir, Duration::ZERO, None) {
         Ok((deleted, bytes_freed)) => info!("bootstrap.phase=wal_gc deleted={deleted} bytes_freed={bytes_freed} elapsed_ms={}", t.elapsed().as_millis()),
         Err(e) => warn!("bootstrap.phase=wal_gc error={e} elapsed_ms={}", t.elapsed().as_millis()),
     }
+    Ok(())
 }
 
 /// Slack subtracted from the durability floor before it bounds GC: covers
@@ -1929,7 +1988,7 @@ mod tests {
         let identity = WalBatchIdentity::from_batch(&batch).unwrap();
         wal.append("proj", &table, &batch).unwrap();
         wal.set_persisted_positions("proj", &table, &[WalPosition::ORIGIN]).unwrap();
-        let index = dir.path().join("read_offset_idx_index.db");
+        let index = dir.path().join("position_index.db");
         assert!(index.exists(), "later publication intents see the persistent cursor index");
         let index_tmp = index.with_extension("db.tmp");
         std::fs::copy(&index, &index_tmp).unwrap();
@@ -2335,6 +2394,196 @@ mod tests {
         assert!(!wal.is_fully_consumed().unwrap(), "a late accepted write must invalidate the zero-replay proof");
     }
 
+    #[test]
+    fn replay_rediscovers_an_acknowledged_topic_missing_from_the_catalog() -> Result<(), WalError> {
+        let (dir, wal, table) = sync_fixture("missing");
+        for _ in 0..5 {
+            wal.append("proj", &table, &create_test_batch())?;
+        }
+        drop(wal);
+        let catalog = meta_path(dir.path(), "topics");
+        std::fs::remove_file(&catalog)?;
+        let wal = sync_wal(&dir);
+        assert!(!wal.is_fully_consumed()?);
+        assert_eq!(wal.known_topic_count(), 1);
+        assert_eq!(std::fs::read_to_string(catalog)?.lines().count(), 1);
+        assert_eq!(read_all(&wal, &table).len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn only_durable_shard_advances_are_visible() {
+        let (dir, wal, table) = sync_fixture("advance");
+        let cursors = || wal.persisted_read_positions("proj", &table).unwrap();
+        for _ in 0..4 {
+            wal.append("proj", &table, &create_test_batch()).unwrap();
+        }
+        let tails = wal.current_position("proj", &table).unwrap();
+        let advance = |a, b| wal.merge_persisted_positions("proj", &table, &[a, None, b, None]);
+        let before = cursors();
+        let tmp = dir.path().join("position_index.db.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(advance(Some(tails[0]), Some(tails[2])).is_err());
+        assert_eq!(cursors(), before);
+        std::fs::remove_dir(tmp).unwrap();
+        assert_eq!(advance(Some(tails[0]), Some(tails[2])).unwrap(), 2);
+        assert_eq!(advance(Some(WalPosition::ORIGIN), Some(tails[2])).unwrap(), 0);
+        assert_eq!(cursors(), [Some(tails[0]), None, Some(tails[2]), None]);
+        drop(wal);
+        let reopened = sync_wal(&dir);
+        assert_eq!(read_all(&reopened, &table).len(), 2);
+    }
+
+    fn segments(dir: &tempfile::TempDir) -> std::io::Result<Walrus> {
+        Walrus::with_root(dir.path(), ReadConsistency::StrictlyAtOnce, FsyncSchedule::SyncEach)
+    }
+
+    #[test_case(false; "active")]
+    #[test_case(true; "sealed")]
+    fn failed_checkpoint_retries_the_same_frame(reopen: bool) -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut wal = segments(&dir)?;
+        wal.append_for_topic("t", b"first")?;
+        wal.append_for_topic("t", b"retry")?;
+        if reopen {
+            drop(wal);
+            wal = segments(&dir)?;
+        }
+        assert_eq!(wal.read_next("t", true)?.unwrap().data, b"first");
+        let tmp = dir.path().join("position_index.db.tmp");
+        std::fs::create_dir(&tmp)?;
+        assert!(wal.read_next("t", true).is_err());
+        assert!(wal.batch_read_for_topic("t", 1024, true).is_err());
+        std::fs::remove_dir(tmp)?;
+        assert_eq!(wal.read_next("t", true)?.unwrap().data, b"retry");
+        assert!(wal.read_next("t", true)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn restart_after_reclaim_keeps_the_unread_suffix() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        segments(&dir)?.append_for_topic("t", b"old")?;
+        let first = std::fs::read_dir(dir.path())?.next().unwrap()?.path();
+        let wal = segments(&dir)?;
+        wal.append_for_topic("t", b"checkpoint")?;
+        let checkpoint = wal.current_position("t")?;
+        wal.set_persisted_read_position("t", checkpoint)?;
+        wal.append_for_topic("t", b"unread")?;
+        assert_eq!(wal.read_next("t", false)?.unwrap().data, b"unread");
+        drop(wal);
+        std::fs::remove_file(&first)?;
+        walrus_rust::release_file(&first);
+        let wal = segments(&dir)?;
+        wal.append_for_topic("t", b"new")?;
+        assert!(wal.current_position("t")? > checkpoint);
+        for expected in [b"unread".as_slice(), b"new"] {
+            assert_eq!(wal.read_next("t", true)?.unwrap().data, expected);
+        }
+        assert!(wal.read_next("t", true)?.is_none());
+        Ok(())
+    }
+
+    #[test_case(false; "snapshot")]
+    #[test_case(true; "rewind marker")]
+    fn corrupted_json_offsets_cannot_fast_forward_unread_records(rewind: bool) -> Result<(), WalError> {
+        let (dir, wal, table) = sync_fixture("bad-cursor");
+        let key = WalManager::walrus_topic_key("p", &table, 0);
+        wal.persist_topic(&WalManager::make_topic("p", &table));
+        wal.wal.append_for_topic(&key, &[1; 64])?;
+        let pos = wal.wal.current_position(&key)?;
+        wal.wal.set_persisted_read_position(&key, pos)?;
+        wal.wal.append_for_topic(&key, &[2; 136])?;
+        assert_eq!((pos.offset, wal.wal.current_position(&key)?.offset), (128, 328));
+
+        let path = if rewind {
+            wal.write_recovery_rewind_marker()?;
+            wal.recovery_rewind_path()
+        } else {
+            wal.write_cursor_snapshot(false, false)?;
+            cursor_snapshot_path_in(dir.path())
+        };
+        let mut bytes = std::fs::read(&path)?;
+        let at = bytes.windows(5).position(|w| w == b",128]").unwrap();
+        bytes[at + 1] ^= 2; // '1' → '3'. The damaged offset is exactly the write tail.
+        std::fs::write(path, bytes)?;
+        if rewind {
+            assert!(wal.apply_recovery_rewind_marker().is_err());
+        } else if let Some(snapshot) = wal.load_cursor_snapshot() {
+            wal.restore_cursor_snapshot(&snapshot)?;
+        }
+        assert_eq!(wal.wal.read_next(&key, true)?.unwrap().data, [2; 136]);
+        Ok(())
+    }
+
+    #[test_case(false; "torn index")]
+    #[test_case(true; "one bit advances the cursor")]
+    fn recovery_crosses_empty_and_oversized_blocks_with_a_bad_index(bit_flip: bool) -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let wal = segments(&dir)?;
+        let big = vec![3; 11 << 20];
+        wal.append_for_topic("large", &big)?;
+        wal.append_for_topic("small", &[1; 64])?;
+        let pos = wal.current_position("small")?;
+        wal.set_persisted_read_position("small", pos)?;
+        wal.append_for_topic("small", &[2; 192])?;
+        let end = wal.current_position("small")?.offset;
+        drop(wal);
+        let path = dir.path().join("position_index.db");
+        let mut bytes = std::fs::read(&path)?;
+        if bit_flip {
+            assert_eq!((pos.offset ^ end).count_ones(), 1);
+            let at = bytes.windows(8).position(|w| w == pos.offset.to_ne_bytes()).unwrap();
+            bytes[at..at + 8].copy_from_slice(&end.to_ne_bytes());
+        } else {
+            bytes.truncate(3);
+        }
+        std::fs::write(path, bytes)?;
+        let wal = segments(&dir)?;
+        assert_eq!(wal.read_next("large", true)?.unwrap().data, big);
+        assert_eq!(wal.read_next("small", true)?.unwrap().data, [1; 64]);
+        assert_eq!(wal.read_next("small", true)?.unwrap().data, [2; 192]);
+        Ok(())
+    }
+
+    #[test_case(false,false; "bad checksum")]
+    #[test_case(true,false; "torn tail")]
+    #[test_case(false,true; "zeroed length in header")]
+    fn recovery_preserves_the_original_and_replays_intact_frames(truncate: bool, header: bool) -> std::io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        let dir = tempfile::tempdir()?;
+        let wal = segments(&dir)?;
+        wal.append_for_topic("t", b"first")?;
+        let start = wal.current_position("t")?.offset;
+        wal.append_for_topic("t", b"damage")?;
+        let end = wal.current_position("t")?.offset;
+        if header {
+            wal.roll_writers_in(|_| true)?;
+        }
+        wal.append_for_topic("t", b"survivor")?;
+        drop(wal);
+        let path = std::fs::read_dir(dir.path())?.next().unwrap()?.path();
+        walrus_rust::release_file(&path);
+        let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+        if truncate {
+            file.set_len(end - 1)?;
+        } else if header {
+            file.write_all_at(&[0, 0], start)?;
+        } else {
+            file.write_all_at(b"x", end - 1)?;
+        }
+        let wal = segments(&dir)?;
+        assert_eq!(wal.read_next("t", true)?.unwrap().data, b"first");
+        if !truncate {
+            assert_eq!(wal.read_next("t", true)?.unwrap().data, b"survivor");
+        }
+        assert!(wal.read_next("t", true)?.is_none());
+        drop(wal);
+        gc_wal_files(dir.path(), Duration::ZERO, None)?;
+        assert_eq!(quarantine_stats(dir.path()).0, 1);
+        Ok(())
+    }
+
     /// Round-trip cursor snapshot: the on-disk file alone must seed walrus's
     /// known_topics on a fresh process without touching Delta. Exercises the
     /// *idempotent* path (restore advances nothing); the rescue path is
@@ -2379,6 +2628,13 @@ mod tests {
         )
         .unwrap();
         assert!(wal.load_cursor_snapshot().is_none(), "version mismatch must be rejected");
+
+        std::fs::write(
+            dir.path().join(".timefusion_meta/cursor_snapshot.json"),
+            br#"{"version":1,"written_at_micros":0,"shards_per_topic":4,"clean_shutdown":true,"drained":false,"entries":{"proj:t":[[1,68],null,null,null]}}"#,
+        )
+        .unwrap();
+        assert!(wal.load_cursor_snapshot().is_none(), "legacy cursors are not physical addresses");
 
         // Shard-count mismatch: write a 4-shard snapshot, re-open with 8.
         let dir = tempfile::tempdir().unwrap();
@@ -2442,6 +2698,7 @@ mod tests {
         assert!(wal.write_cursor_snapshot(false, false).is_err(), "write into RO dir must fail");
         assert!(wal.delete_cursor_snapshot().is_err(), "unlink under RO parent must fail");
         assert!(target.exists(), "stale snapshot survives both failures");
+        assert!(boot_wal_gc(dir.path()).is_err(), "the next boot cannot admit writes under a stale cleanup claim");
 
         // Restore so tempdir teardown can clean up.
         std::fs::set_permissions(&meta, original).unwrap();
@@ -2575,6 +2832,7 @@ mod tests {
         let (deleted, _) = gc_wal_files(tmp.path(), Duration::ZERO, None).unwrap();
         assert!(deleted > 0);
         assert!(segment_fds(tmp.path()) < held, "every deleted segment's handle must be closed");
+        assert!(Walrus::file_reclaim_states().iter().all(|(p, ..)| !Path::new(p).starts_with(tmp.path()) || Path::new(p).exists()));
     }
 
     /// Regression (2026-10-08): GC deleted the segment holding an idle topic's
@@ -2692,6 +2950,25 @@ mod tests {
     /// Boot GC gating: `clean_shutdown=true` is NOT a drain claim (shutdown
     /// writes it even after a partial flush), so only `drained=true` authorizes
     /// the sweep — and it must be CONSUMED by the boot that uses it.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_drained_snapshot_cannot_sweep_later_writes() -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, wal, _) = sync_fixture("unreadable");
+        wal.write_cursor_snapshot(true, true).unwrap();
+        drop(wal);
+        let snap = cursor_snapshot_path_in(dir.path());
+        std::fs::set_permissions(&snap, std::fs::Permissions::from_mode(0))?;
+        boot_wal_gc(dir.path())?;
+        let acknowledged = touch(dir.path(), "1780000000000", 10);
+        if snap.exists() {
+            std::fs::set_permissions(&snap, std::fs::Permissions::from_mode(0o600))?;
+        }
+        boot_wal_gc(dir.path())?;
+        assert!(acknowledged.exists());
+        Ok(())
+    }
+
     #[test]
     fn boot_wal_gc_requires_drained_and_consumes_it() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2708,27 +2985,19 @@ mod tests {
             f.set_times(std::fs::FileTimes::new().set_modified(old)).unwrap();
         };
         let write_snap = |clean: bool, drained: bool, version: u32| {
-            let bytes = serde_json::to_vec(&CursorSnapshot {
-                version,
-                written_at_micros: 0,
-                shards_per_topic: 4,
-                clean_shutdown: clean,
-                drained,
-                entries: Default::default(),
-            })
-            .unwrap();
-            std::fs::write(&snap_path, bytes).unwrap();
+            let snap = CursorSnapshot { version, written_at_micros: 0, shards_per_topic: 4, clean_shutdown: clean, drained, entries: Default::default() };
+            write_cursor_file(&snap_path, &snap, false).unwrap();
         };
         make_old_file();
-        boot_wal_gc(root); // missing snapshot → skip
+        boot_wal_gc(root).unwrap(); // missing snapshot → skip
         std::fs::write(&snap_path, b"not json").unwrap();
-        boot_wal_gc(root); // unreadable → skip
+        boot_wal_gc(root).unwrap(); // unreadable → skip
         write_snap(true, false, SNAPSHOT_VERSION);
-        boot_wal_gc(root); // clean but NOT drained (partial flush) → skip
+        boot_wal_gc(root).unwrap(); // clean but NOT drained (partial flush) → skip
         write_snap(false, true, SNAPSHOT_VERSION);
-        boot_wal_gc(root); // inconsistent dirty+drained claim → fail closed
+        boot_wal_gc(root).unwrap(); // inconsistent dirty+drained claim → fail closed
         write_snap(true, true, 999);
-        boot_wal_gc(root); // version mismatch → skip
+        boot_wal_gc(root).unwrap(); // version mismatch → skip
         assert!(old_file.exists(), "un-drained/unreadable snapshots must never authorize the mtime sweep");
 
         // drained=true authorizes exactly one complete generation sweep —
@@ -2736,7 +3005,7 @@ mod tests {
         let recent_file = touch(root, "1780000000000", 6);
         let read_index = touch(root, "read_offset_idx_index.db", 9);
         write_snap(true, true, SNAPSHOT_VERSION);
-        boot_wal_gc(root);
+        boot_wal_gc(root).unwrap();
         assert!(!old_file.exists(), "drained snapshot must run the sweep");
         assert!(!recent_file.exists(), "drained sweep must remove recent WAL segments");
         assert!(!read_index.exists(), "drained sweep must remove positions for the deleted WAL generation");
@@ -2745,14 +3014,14 @@ mod tests {
         assert!(reread.clean_shutdown, "consuming drained must not clobber the cursor-restore flag");
         assert!(reread.entries.is_empty(), "positions from deleted WAL generations must not be restored");
         make_old_file();
-        boot_wal_gc(root);
+        boot_wal_gc(root).unwrap();
         assert!(old_file.exists(), "second boot must not reuse the consumed drained claim");
 
         // Fail closed: if the drained flag cannot be durably consumed, the
         // sweep must NOT run.
         write_snap(true, true, SNAPSHOT_VERSION);
         std::fs::create_dir_all(meta.join("cursor_snapshot.json.tmp")).unwrap(); // blocks File::create(tmp)
-        boot_wal_gc(root);
+        boot_wal_gc(root).unwrap();
         assert!(old_file.exists(), "sweep must be skipped when the drained consume fails");
         assert!(!snap_path.exists(), "unconsumable drained snapshot must be deleted (fail closed)");
     }

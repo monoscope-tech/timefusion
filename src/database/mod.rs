@@ -1815,8 +1815,8 @@ where
     spawn_cron_job(name, schedule, cancel, None, move || job(Arc::clone(&db)));
 }
 
-/// `commitInfo.info` key for the WAL watermark.
-const WAL_WATERMARK_KEY: &str = "timefusion.wal_watermark";
+/// Keep physical positions separate from legacy per-boot block numbers in both upgrade directions.
+const WAL_WATERMARK_KEY: &str = "timefusion.wal_watermark_v2";
 
 /// `commitInfo.info` marker on a wave commit composed ENTIRELY of in-place DV-dedup bins: it adds
 /// no rows, so reconcile skips re-minting Dedup. A commit WITHOUT the marker fails toward minting.
@@ -4817,44 +4817,43 @@ impl Database {
         let preload = async move {
             let tables = crate::schema::registry().list_tables();
             db.preload_tables_total.store(tables.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            let preload_all = futures::stream::iter(tables).for_each_concurrent(concurrency, |table_name| {
-                let db = Arc::clone(&db);
-                async move {
-                    let t = std::time::Instant::now();
-                    let resolved = db.resolve_table("default", &table_name).await;
-                    // Counted even on failure: one unresolvable table must not
-                    // hold the maintenance gate shut for the whole budget.
-                    db.mark_table_replayed();
-                    match resolved {
-                        Ok(table_ref) => {
-                            let (uris, store, table_uri) = {
-                                let table = table_ref.read().await;
-                                let uris: Vec<String> = file_uris(&table);
-                                (uris, table.log_store().object_store(None), table.table_url().to_string())
-                            };
-                            info!("bootstrap.phase=table_preload table={table_name} files={} elapsed_ms={}", uris.len(), t.elapsed().as_millis());
-                            // Bodies warm too, but paced and skip-if-cached; 0
-                            // restores footer-only.
-                            let bodies = db.config.maintenance.timefusion_warm_body_boot_files_per_sec > 0;
-                            db.warm_cache_for_uris(store, table_uri, uris, None, bodies).await;
+            // Cancelling a Delta resolve detaches its blocking reader, which
+            // panics when the tracked runtime stops. Finish only active resolves.
+            let tables = tables.into_iter().take_while(|_| !shutdown.is_cancelled());
+            futures::stream::iter(tables)
+                .for_each_concurrent(concurrency, |table_name| {
+                    let db = Arc::clone(&db);
+                    async move {
+                        let t = std::time::Instant::now();
+                        let resolved = db.resolve_table("default", &table_name).await;
+                        // Counted even on failure: one unresolvable table must not
+                        // hold the maintenance gate shut for the whole budget.
+                        db.mark_table_replayed();
+                        if db.is_maintenance_cancelled() {
+                            return;
                         }
-                        Err(e) => warn!("bootstrap.phase=table_preload table={table_name} skipped: {e}"),
+                        match resolved {
+                            Ok(table_ref) => {
+                                let (uris, store, table_uri) = {
+                                    let table = table_ref.read().await;
+                                    let uris: Vec<String> = file_uris(&table);
+                                    (uris, table.log_store().object_store(None), table.table_url().to_string())
+                                };
+                                info!("bootstrap.phase=table_preload table={table_name} files={} elapsed_ms={}", uris.len(), t.elapsed().as_millis());
+                                // Bodies warm too, but paced and skip-if-cached; 0
+                                // restores footer-only.
+                                let bodies = db.config.maintenance.timefusion_warm_body_boot_files_per_sec > 0;
+                                db.maintenance_shutdown.run_until_cancelled(db.warm_cache_for_uris(store, table_uri, uris, None, bodies)).await;
+                            }
+                            Err(e) => warn!("bootstrap.phase=table_preload table={table_name} skipped: {e}"),
+                        }
                     }
-                }
-            });
-            // Abandon warming on shutdown so in-flight S3 calls can't slow a restart.
-            let completed = tokio::select! {
-                _ = shutdown.cancelled() => false,
-                _ = preload_all => true,
-            };
-            if completed {
-                // The only thing that releases the gate when the registry is empty.
+                })
+                .await;
+            if !shutdown.is_cancelled() {
                 db.mark_replay_complete();
                 info!(event = "table_preload_complete");
-                tokio::select! {
-                    _ = shutdown.cancelled() => {}
-                    _ = db.preload_hot_bodies() => {}
-                }
+                shutdown.run_until_cancelled(db.preload_hot_bodies()).await;
             }
         };
         if let Some(executor) = self.maintenance_executor.get() {
