@@ -2079,21 +2079,13 @@ impl BufferedWriteLayer {
         let now = crate::support::now_micros();
         // Future event time must not pin the global WAL floor until wall time
         // catches up. Arrival dwell bounds its wait; keep the current bucket open.
-        let meta = self.mem_buffer.bucket_flush_meta(|id| id != current_bucket);
-        let fresh_small: BTreeSet<i64> = meta
-            .iter()
-            .filter(|(_, created, bytes)| now.saturating_sub(*created) < dwell_micros && *bytes < FLUSH_DWELL_BYPASS_BYTES)
-            .map(|(id, _, _)| *id)
-            .collect();
-        // An id is held back while ANY table's bucket at it is fresh and small
-        // (flushing below cannot split one id per table). This cannot starve: a
-        // held bucket is not flushed, so no NEW bucket replaces it at that id.
-        let ids: Vec<i64> = meta.iter().map(|(id, _, _)| *id).filter(|id| !fresh_small.contains(id)).collect::<BTreeSet<_>>().into_iter().collect();
+        let ready = |(_, created, bytes)| now.saturating_sub(created) >= dwell_micros || bytes >= FLUSH_DWELL_BYPASS_BYTES;
+        let ids =
+            self.mem_buffer.bucket_flush_meta(|id| id != current_bucket).into_iter().filter(|&b| ready(b)).map(|b| b.0).sorted_unstable().dedup().collect_vec();
         for chunk in ids.chunks(FLUSH_CHUNK_BUCKET_IDS) {
-            // Membership, not a range: the ids between chunk members may be
-            // dwell-held and a range predicate would flush them anyway.
-            let members: BTreeSet<i64> = chunk.iter().copied().collect();
-            self.flush_buckets_where(move |id| members.contains(&id)).await?;
+            // Recheck each topic under the flush lock. Another project with the
+            // same bucket id can still be dwelling, or a flush may have replaced it.
+            self.flush_bucket_keys(|mem| mem.selected_bucket_keys(|id, b| chunk.contains(&id) && ready(b.flush_meta(id)))).await?;
         }
         Ok(())
     }
@@ -3607,15 +3599,26 @@ mod tests {
 
         let bucket = crate::write::mem_buffer::bucket_duration_micros();
         let now = crate::support::now_micros();
-        layer.mem_buffer.insert(&project, &table, create_test_batch(&project), now - 3 * bucket).unwrap();
+        let event = now - 3 * bucket;
+        let _clock = scopeguard::guard((), |_| crate::support::unfreeze());
+        crate::support::set_micros(now);
+        layer.mem_buffer.insert(&project, &table, create_test_batch(&project), event).unwrap();
 
         layer.flush_completed_buckets().await.unwrap();
         assert_eq!(commits.load(Ordering::Relaxed), 0, "a fresh small sealed bucket must dwell, not flush on the next tick");
 
         crate::support::set_micros(now + 2 * bucket);
+        let (other, _) = test_ids("v");
+        layer.mem_buffer.insert(&other, &table, create_test_batch(&other), event).unwrap();
         layer.flush_completed_buckets().await.unwrap();
-        crate::support::unfreeze();
-        assert_eq!(commits.load(Ordering::Relaxed), 1, "the dwelled bucket must flush exactly once");
+        let waiting = layer.mem_buffer.bucket_keys(|_| true);
+        assert_eq!(commits.load(Ordering::Relaxed), 1, "another project's fresh bucket cannot hold back this flush");
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].0, other);
+
+        crate::support::set_micros(now + 4 * bucket);
+        layer.flush_completed_buckets().await.unwrap();
+        assert_eq!(commits.load(Ordering::Relaxed), 2);
     }
 
     /// Future event timestamps must not retain the global WAL floor until wall

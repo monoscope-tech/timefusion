@@ -1500,14 +1500,11 @@ impl Database {
             .and_then(|spec| spec.grain_micros())
             .filter(|grain| *grain > crate::maintenance_coordinator::MIN_SLICE_MICROS);
         let mut sub_grain = HashSet::new();
+        let in_tier = |table: &str, _, _| table == target;
         let mut output = self
             .rollup_slice_coverage
-            .iter()
-            .filter_map(|entry| {
-                let ((project, held_source, held_target, start, end), coverage) = (entry.key(), entry.value());
-                if held_source != source || held_target != target || only.is_some_and(|only| only != project) {
-                    return None;
-                }
+            .filter_slices(only, source, in_tier, |key, coverage| {
+                let (project, _, _, start, end) = key;
                 let day = chrono::DateTime::from_timestamp_micros(*start)?.date_naive();
                 let date = day.to_string();
                 if !Self::rollup_generation_current(source, target, project, &date, coverage) {
@@ -1532,18 +1529,16 @@ impl Database {
                     RollupOutputEvidence::Empty => coverage.empty_publication().is_some() && !overlaps(&occupied, (*start, end)),
                     RollupOutputEvidence::Files(output_files) => counts.get(&(project.clone(), coverage.generation.clone())).is_some_and(|ranges| {
                         ranges
-                            .range((*start, i64::MIN)..(entry.key().4, i64::MIN))
+                            .range((*start, i64::MIN)..(key.4, i64::MIN))
                             .try_fold((*start, 0usize, true), |(covered, files, complete), (&(lo, hi), proof)| {
-                                (lo == covered && hi <= entry.key().4).then_some(())?;
+                                (lo == covered && hi <= key.4).then_some(())?;
                                 (proof.source_fp == Some(coverage.source_fp)
                                     && coverage.content_fp.is_none_or(|held| proof.content_fp == Some(held))
                                     && proof.published.is_none_or(|expected| proof.live == Some(expected)))
                                 .then_some(())?;
                                 Some((hi, files.checked_add(proof.files)?, complete && proof.published.is_some()))
                             })
-                            .is_some_and(|(covered, files, complete)| {
-                                covered == entry.key().4 && (complete || u32::try_from(files).ok() == Some(output_files.get()))
-                            })
+                            .is_some_and(|(covered, files, complete)| covered == key.4 && (complete || u32::try_from(files).ok() == Some(output_files.get())))
                     }),
                 };
                 if !present {
@@ -1551,9 +1546,7 @@ impl Database {
                 }
                 // Only LIVE, populated output can be a partial: a retired partial's entry
                 // outlives its files, and an empty slice holds no state at all.
-                if coverage.output != RollupOutputEvidence::Empty
-                    && grain.is_some_and(|grain| entry.key().3.rem_euclid(grain) != 0 || entry.key().4.rem_euclid(grain) != 0)
-                {
+                if coverage.output != RollupOutputEvidence::Empty && grain.is_some_and(|grain| start.rem_euclid(grain) != 0 || key.4.rem_euclid(grain) != 0) {
                     sub_grain.insert(cell);
                     return None;
                 }
@@ -3178,17 +3171,16 @@ impl Database {
         // present in a later snapshot. The other order publishes short.
         let cells: Vec<BaseCell> = if derived {
             self.rollup_slice_coverage
-                .iter()
-                .filter(|entry| {
-                    let (project, source, table, start, end) = entry.key();
-                    *project == key.project_id
-                        && *source == key.source
-                        && *table == from
-                        && key.slice.overlaps(*start, *end)
-                        && chrono::DateTime::from_timestamp_micros(*start)
-                            .is_some_and(|time| Self::rollup_generation_current(source, table, project, &time.date_naive().to_string(), entry.value()))
-                })
-                .map(|entry| ((entry.key().3, entry.key().4), entry.value().generation.clone(), entry.value().measures.clone()))
+                .filter_slices(
+                    Some(&key.project_id),
+                    &key.source,
+                    |tier, start, end| tier == from && key.slice.overlaps(start, end),
+                    |(project, source, table, start, end), coverage| {
+                        let date = chrono::DateTime::from_timestamp_micros(*start)?.date_naive().to_string();
+                        Self::rollup_generation_current(source, table, project, &date, coverage)
+                            .then(|| ((*start, *end), coverage.generation.clone(), coverage.measures.clone()))
+                    },
+                )
                 .collect()
         } else {
             Vec::new()
@@ -3872,8 +3864,8 @@ impl Database {
             };
             // The commit retired every tier file CONTAINED in this slice; drop their coverage
             // with them, or each one's `covered_through` stays a packing bound inside it.
-            self.rollup_slice_coverage.retain(|(project, source, table, start, end), _| {
-                (project, source, table) != (&key.project_id, &key.source, &key.physical_table)
+            self.rollup_slice_coverage.retain_in(&key.project_id, &key.source, |(start, end, table)| {
+                table != &key.physical_table
                     || (*start, *end) == (key.slice.start_micros, key.slice.end_micros)
                     || *start < key.slice.start_micros
                     || *end > key.slice.end_micros
@@ -3916,8 +3908,8 @@ impl Database {
                     let child = child_spec.table_name(&key.source);
                     let reopened = journal.reopen_derived_over(&key.project_id, &child, key.slice.start_micros, key.slice.end_micros);
                     if reopened > 0 {
-                        self.rollup_slice_coverage.retain(|(project, _, table, start, end), _| {
-                            project != &key.project_id || table != &child || *start >= key.slice.end_micros || *end <= key.slice.start_micros
+                        self.rollup_slice_coverage.retain_in(&key.project_id, &key.source, |(start, end, table)| {
+                            table != &child || *start >= key.slice.end_micros || *end <= key.slice.start_micros
                         });
                         info!(
                             table = %key.physical_table, project_id = %key.project_id, child = %child, reopened,
@@ -5012,7 +5004,7 @@ impl Database {
             }
         }
         self.rollup_slice_coverage
-            .retain_in(project_id, source, |(.., start, end)| !ranges.iter().any(|(dirty_start, dirty_end)| *start < *dirty_end && *end > *dirty_start));
+            .retain_in(project_id, source, |(start, end, _)| !ranges.iter().any(|(dirty_start, dirty_end)| *start < *dirty_end && *end > *dirty_start));
         // Becomes durable in `commit_journal`, which the caller MUST reach before
         // acknowledging the write.
         self.mint_invalidations(project_id, source, date, Some(&ranges), true).map_err(std::io::Error::other)
@@ -5879,7 +5871,7 @@ impl Database {
     /// Highest live slice `covered_through` per date of `project_id`'s `source` (W31 step 0).
     fn live_coverage_bounds(&self, project_id: &str, source: &str) -> HashMap<String, i64> {
         self.rollup_slice_coverage
-            .keys_in(project_id, source)
+            .keys_in(project_id, source, |_| true)
             .into_iter()
             .filter_map(|key| {
                 let through = self.rollup_slice_coverage.get(&key)?.covered_through;
@@ -5906,9 +5898,8 @@ impl Database {
         let day = day_start..day_start.saturating_add(DAY_MICROS);
         let covered = self
             .rollup_slice_coverage
-            .keys_in(project_id, source)
+            .keys_in(project_id, source, |(start, ..)| day.contains(start))
             .into_iter()
-            .filter(|key| day.contains(&key.3))
             .filter_map(|key| self.rollup_slice_coverage.get(&key).map(|coverage| coverage.covered_through));
         Some(slice_bounds(covered, day_start))
     }
