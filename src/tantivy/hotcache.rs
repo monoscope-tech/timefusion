@@ -135,10 +135,15 @@ pub fn block_cache(bytes: usize) -> BlockCache {
 }
 
 thread_local! { static PREFETCH: std::cell::Cell<bool> = const {std::cell::Cell::new(false)}; }
-/// Cold postings wait on storage. Reuse a bounded pool across terms, indexes
-/// and queries, outside the blocking threads already driving each search.
-/// Return false only if no document contains all the required terms.
-pub fn warm(searcher: &tantivy::Searcher, query: &dyn tantivy::query::Query, fanout: usize, local_postings: bool) -> anyhow::Result<bool> {
+pub enum Warm {
+    Miss,
+    Exact,
+    Reduced(Box<dyn tantivy::query::Query>),
+}
+
+/// Cold postings share a bounded pool outside the blocking threads driving each search.
+/// Local postings can disprove a whole phrase or individual alternatives before reading positions.
+pub fn warm(searcher: &tantivy::Searcher, query: &dyn tantivy::query::Query, fanout: usize, local_postings: bool) -> anyhow::Result<Warm> {
     use futures::{
         executor::{ThreadPool, block_on},
         stream::{self, TryStreamExt},
@@ -172,28 +177,52 @@ pub fn warm(searcher: &tantivy::Searcher, query: &dyn tantivy::query::Query, fan
     const LIMIT: usize = 128;
     static POOL: std::sync::LazyLock<io::Result<ThreadPool>> =
         std::sync::LazyLock::new(|| ThreadPool::builder().pool_size(LIMIT).name_prefix("tf-prefetch-").after_start(|_| PREFETCH.set(true)).create());
-    let mut terms = HashMap::<_, bool>::new();
-    let mut count = 0;
-    query.query_terms(&mut |term, positions| {
-        count += 1;
-        if terms.len() < LIMIT && (!local_postings || positions) {
-            *terms.entry(term.clone()).or_default() |= positions;
-        }
-    });
-    if terms.is_empty() {
-        return Ok(true);
-    }
-    if local_postings
-        && count <= LIMIT
-        && let Some(required) = postings(query)
-    {
+    let possible = |q: &dyn Query| -> anyhow::Result<bool> {
+        let Some(required) = postings(q) else { return Ok(true) };
         let weight = required.weight(EnableScoring::disabled_from_searcher(searcher))?;
         let scorers = searcher.segment_readers().iter().map(|s| weight.scorer(s, 1.0));
-        if !itertools::process_results(scorers, |mut docs| docs.any(|d| d.doc() != tantivy::TERMINATED))? {
-            return Ok(false);
+        Ok(itertools::process_results(scorers, |mut docs| docs.any(|d| d.doc() != tantivy::TERMINATED))?)
+    };
+    let prefetch = |q: &dyn Query| {
+        let mut terms = HashMap::<_, bool>::new();
+        let mut count = 0;
+        q.query_terms(&mut |term, positions| {
+            count += 1;
+            if terms.len() < LIMIT && (!local_postings || positions) {
+                *terms.entry(term.clone()).or_default() |= positions;
+            }
+        });
+        (terms, count)
+    };
+    let (mut terms, count) = prefetch(query);
+    let mut warmed = Warm::Exact;
+    if local_postings && count <= LIMIT && !terms.is_empty() {
+        if let Some(q) = query.downcast_ref::<BooleanQuery>()
+            && q.clauses().len() > 1
+            && q.clauses().iter().all(|(occur, _)| *occur == Occur::Should)
+        {
+            let mut keep = Vec::new();
+            for (_, child) in q.clauses() {
+                if possible(&**child)? {
+                    keep.push(child.box_clone());
+                }
+            }
+            if keep.is_empty() {
+                return Ok(Warm::Miss);
+            }
+            if keep.len() < q.clauses().len() {
+                let reduced = BooleanQuery::union(keep);
+                terms = prefetch(&reduced).0;
+                warmed = Warm::Reduced(Box::new(reduced));
+            }
+        } else if !possible(query)? {
+            return Ok(Warm::Miss);
         }
     }
-    let Ok(pool) = &*POOL else { return Ok(true) };
+    if terms.is_empty() {
+        return Ok(warmed);
+    }
+    let Ok(pool) = &*POOL else { return Ok(warmed) };
     // Give each index a share of the pool so one large query cannot queue all its terms ahead of the others.
     let per_index = (LIMIT / fanout.max(1)).max(4);
     let work = searcher.segment_readers().iter().cartesian_product(&terms).take(LIMIT);
@@ -210,7 +239,7 @@ pub fn warm(searcher: &tantivy::Searcher, query: &dyn tantivy::query::Query, fan
         .map_err(io::Error::other)?
         .await
     }))?;
-    Ok(true)
+    Ok(warmed)
 }
 
 /// The merged byte ranges that opening `dir` and creating a searcher read.
@@ -735,6 +764,9 @@ mod tests {
         for (i, text) in ["ER_LOCK_DEADLOCK: Deadlock found", "deadlo then a lock", "read timeout"].iter().cycle().take(3000).enumerate() {
             writer.add_document(tantivy::doc!(body => format!("{text} {i}")))?;
         }
+        for text in ["violet", "vio iol ole let"] {
+            writer.add_document(tantivy::doc!(body => text))?;
+        }
         writer.commit()?;
         std::fs::write(whole_dir.path().join("z.pos"), [1; 42])?;
         let blob = pack_bundle(whole_dir.path(), 3)?;
@@ -748,14 +780,23 @@ mod tests {
         let whole = super::super::open_index(whole_dir.path())?;
         assert_eq!(source.1.lock().0, 0, "opening reads nothing remote");
         let count = |index: &tantivy::Index, query: &PredNode, installed: bool| -> anyhow::Result<usize> {
-            let PredsQuery::Query(q) = build_node_query(index, query)? else { anyhow::bail!("body is indexed") };
+            let PredsQuery::Query(mut q) = build_node_query(index, query)? else { anyhow::bail!("body is indexed") };
             let searcher = index.reader()?.searcher();
-            if installed && !warm(&searcher, &*q, 1, true)? {
-                return Ok(0);
+            if installed {
+                match warm(&searcher, &*q, 1, true)? {
+                    Warm::Miss => return Ok(0),
+                    Warm::Reduced(reduced) => q = reduced,
+                    Warm::Exact => {}
+                }
             }
             Ok(searcher.search(&*q, &tantivy::collector::Count)?)
         };
         let text = |query: &str| PredNode::Leaf(TextMatchPred { column: "body".into(), query: query.into() });
+        let mixed = PredNode::Or(vec![text("read deadlock"), text("violet"), text("missing")]);
+        let PredsQuery::Query(q) = build_node_query(&hybrid, &mixed)? else { anyhow::bail!("body is indexed") };
+        let searcher = hybrid.reader()?.searcher();
+        let Warm::Reduced(reduced) = warm(&searcher, &*q, 1, true)? else { anyhow::bail!("only one phrase can match") };
+        assert_eq!(searcher.search(&*reduced, &tantivy::collector::Count)?, 1, "the scattered grams must still fail positional verification");
         for (query, expected, positions) in [
             (text("read deadlock"), 0, false),
             (PredNode::Or(vec![text("read deadlock"), text("missing")]), 0, false),

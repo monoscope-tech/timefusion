@@ -416,11 +416,17 @@ async fn run_extended_dml(logical_plan: &LogicalPlan, params: &ParamValues, sess
     dml_completion(session_context.execute_logical_plan(folded).await.map_err(api_err)?).await
 }
 
-/// Plan → `insert_coerce::rewrite_plan` → optimize: the full miss-path build
-/// shared by the verbatim cache and the `count(*)`-normalized fallback.
-async fn plan_and_optimize(statement: Statement, session_context: &SessionContext) -> DfResult<LogicalPlan> {
+/// PGWire describes arguments from this plan. If projection pushdown drops
+/// a bind, keep the original until Execute so subsequent types cannot shift.
+async fn plan_and_optimize(statement: Statement, session_context: &SessionContext) -> DfResult<(LogicalPlan, bool)> {
+    let required = if matches!(statement, Statement::Query(_)) { max_placeholder_index(&statement) } else { 0 };
     let state = session_context.state();
-    state.statement_to_plan(DfStatement::Statement(Box::new(statement))).await.map(crate::write::rewrite_plan).and_then(|p| state.optimize(&p))
+    let raw = state.statement_to_plan(DfStatement::Statement(Box::new(statement))).await.map(crate::write::rewrite_plan)?;
+    let plan = state.optimize(&raw)?;
+    if required > 0 && plan.get_parameter_types()?.len() < required {
+        return Ok((raw, false));
+    }
+    Ok((plan, true))
 }
 
 // Fallback when config isn't initialized; otherwise `memory.timefusion_plan_cache_capacity`.
@@ -472,22 +478,6 @@ struct ShapeEntry {
     /// Inferred DataType per `$N` (index 0 = `$1`); substituted literals are
     /// cast to these so the plan's expression types stay exact.
     param_types: Vec<Option<DataType>>,
-}
-
-/// What a shape-cache attempt lifts to `$N`, and whether it substitutes at parse.
-#[derive(Clone, Copy)]
-enum ShapeMode {
-    /// Lift every literal (and any time fn) and substitute at parse.
-    AllLiterals,
-    /// Lift ONLY the time fn, leaving every other literal inline — required for
-    /// now()-bearing queries, where lifting strings/numbers makes `INTERVAL $n`
-    /// unplannable — then substitute at parse.
-    TimeFnOnly,
-    /// Mixed now()+client-`$N`: number the injected time-fn placeholders above
-    /// the client's binds and return the template UNSUBSTITUTED, so
-    /// `extra_execute_params` supplies a fresh instant on every execute and the
-    /// window never freezes even for a reused named prepared statement.
-    MixedWithClientBinds,
 }
 
 /// True if the optimized plan would embed the query start time: DataFusion
@@ -810,32 +800,20 @@ impl PlanCacheHook {
         (self.shape_hits.load(Relaxed), self.shape_skips.load(Relaxed))
     }
 
-    /// Shape-cache path for literal-bearing SELECTs. Returns a pre-optimized
-    /// plan — fully substituted, or (for `MixedWithClientBinds`) the template
-    /// with the client's `$N` still open — or `None` to fall back to the normal
-    /// parse→optimize pipeline. Every failure installs a negative entry so a
-    /// shape that can't parameterize is only attempted once.
-    async fn try_shape_cached_plan(&self, statement: &Statement, canonical: &str, session_context: &SessionContext, mode: ShapeMode) -> Option<LogicalPlan> {
+    /// Only bind-free SELECTs substitute at Parse. Keep INTERVAL strings
+    /// inline when lifting time functions, since INTERVAL $n cannot be planned.
+    async fn try_shape_cached_plan(
+        &self, statement: &Statement, canonical: &str, session_context: &SessionContext, include_strings: bool,
+    ) -> Option<LogicalPlan> {
         if !matches!(statement, Statement::Query(_)) {
             return None;
         }
-        let mixed = matches!(mode, ShapeMode::MixedWithClientBinds);
-        let base = if mixed { self.mixed_time_fn_base(statement)? } else { 0 };
-        let (param_stmt, values) = parameterize_statement(statement, base, matches!(mode, ShapeMode::AllLiterals))?;
-        let shape_key = param_stmt.to_string();
-        // The mixed path binds its injected params at execute, so it records no
-        // leading `$N` types to cast against.
-        let entry = self.get_or_build_shape(&shape_key, param_stmt, if mixed { 0 } else { values.len() }, session_context).await?;
-
-        let plan = if mixed {
-            entry.plan
-        } else {
-            // Substitute this query's literals, cast to the inferred types.
-            let cast_values: Vec<ScalarValue> =
-                values.into_iter().zip(entry.param_types.iter()).map(|(v, ty)| ty.as_ref().and_then(|t| v.cast_to(t).ok()).unwrap_or(v)).collect();
-            let plan = entry.plan.replace_params_with_values(&ParamValues::List(cast_values.into_iter().map(Into::into).collect())).ok()?;
-            fold_literal_casts(plan).ok()?
-        };
+        let (param_stmt, values) = parameterize_statement(statement, 0, include_strings)?;
+        let entry = self.get_or_build_shape(&param_stmt.to_string(), param_stmt, values.len(), session_context).await?;
+        let cast_values: Vec<ScalarValue> =
+            values.into_iter().zip(entry.param_types.iter()).map(|(v, ty)| ty.as_ref().and_then(|t| v.cast_to(t).ok()).unwrap_or(v)).collect();
+        let plan = entry.plan.replace_params_with_values(&ParamValues::List(cast_values.into_iter().map(Into::into).collect())).ok()?;
+        let plan = fold_literal_casts(plan).ok()?;
         self.mark_served(canonical);
         Some(plan)
     }
@@ -852,11 +830,8 @@ impl PlanCacheHook {
         self.served.insert(canonical.to_string(), ());
     }
 
-    /// Get or build+optimize+cache the placeholder template for `shape_key`.
-    /// `value_count` = how many leading `$N` types to record for the caller to
-    /// cast its client literals against (0 for the mixed path, which binds its
-    /// injected params by inferred type at execute). `None` = negative entry:
-    /// this shape failed to plan once; don't retry per query.
+    /// Record the inferred types for literal substitution. Cache a negative
+    /// result when a shape cannot be reused.
     async fn get_or_build_shape(&self, shape_key: &str, param_stmt: Statement, value_count: usize, session_context: &SessionContext) -> Option<ShapeEntry> {
         if let Some(e) = self.shapes.get(shape_key) {
             return e; // Some(entry) hit / None negative
@@ -871,7 +846,7 @@ impl PlanCacheHook {
             .inspect_err(|e| warn!(target: "plan_cache", "shape build failed: {shape_key} — {e}"))
             .ok()
             .and_then(|plan| {
-                let types = if value_count == 0 { Default::default() } else { plan.get_parameter_types().ok()? };
+                let types = plan.get_parameter_types().ok()?;
                 // A lifted literal is an untyped (Null) placeholder until bound; a
                 // placeholder the optimizer folded away (e.g. log's null
                 // propagation → NULL) would serve that fold for every literal.
@@ -928,31 +903,18 @@ impl PlanCacheHook {
         };
         match self.cached_plan_normalized(&normalized, session_context).await {
             Some(result) => Some(result),
-            None => Some(plan_and_optimize(normalized, session_context).await.map_err(api_err)),
+            None => Some(plan_and_optimize(normalized, session_context).await.map(|(plan, _)| plan).map_err(api_err)),
         }
     }
 
     async fn cached_plan_normalized(&self, statement: &Statement, session_context: &SessionContext) -> Option<PgWireResult<LogicalPlan>> {
-        // now()/current_date/... are const-folded against the query start time, so
-        // a verbatim-cached optimized plan would freeze them. With time-fn shape
-        // caching on, route now()-bearing SELECTs to the shape path; otherwise,
-        // and for unparameterizable date/time fns, plan fresh.
-        if contains_plan_time_folded_fn(statement) {
-            if self.time_fn_shapes && matches!(statement, Statement::Query(_)) && !contains_unparameterizable_time_fn(statement) {
-                let canonical = statement.to_string();
-                // Mixed now()+client `$N`: template keeps both open; the fresh
-                // instant is injected per-execute by extra_execute_params.
-                // Otherwise pure now()-bearing: lift ONLY now(), keeping other
-                // literals inline so INTERVAL/time_bucket plan.
-                let mode = if Self::has_placeholder(&canonical) { ShapeMode::MixedWithClientBinds } else { ShapeMode::TimeFnOnly };
-                return self.try_shape_cached_plan(statement, &canonical, session_context, mode).await.map(Ok);
-            }
+        let timed = contains_plan_time_folded_fn(statement);
+        if timed && (!self.time_fn_shapes || !matches!(statement, Statement::Query(_)) || contains_unparameterizable_time_fn(statement)) {
             return None;
         }
         let canonical = statement.to_string();
         if !Self::has_placeholder(&canonical) {
-            // Literal-bearing SELECT (no now()): lift all literals.
-            return self.try_shape_cached_plan(statement, &canonical, session_context, ShapeMode::AllLiterals).await.map(Ok);
+            return self.try_shape_cached_plan(statement, &canonical, session_context, !timed).await.map(Ok);
         }
 
         if let Some(plan) = self.cache.get(&canonical) {
@@ -961,14 +923,13 @@ impl PlanCacheHook {
             return Some(Ok(plan));
         }
 
-        // Miss: build the plan, install it, hand a clone back to caller.
         self.misses.fetch_add(1, Relaxed);
-        // The stored plan is already optimized: the patched datafusion-postgres
-        // skips its own `state.optimize()` when the hook returns Some. Safe because
-        // non-constant-fold rules are parameter-independent, and time-folding
-        // statements never reach here.
-        let plan = match plan_and_optimize(statement.clone(), session_context).await {
-            Ok(p) => p,
+        // Keep the client SQL as the key. Bind fresh time values above
+        // the client's parameters on every Execute, including cache hits.
+        let template = if timed { parameterize_statement(statement, self.mixed_time_fn_base(statement)?, false)?.0 } else { statement.clone() };
+        let plan = match plan_and_optimize(template, session_context).await {
+            Ok((plan, true)) => plan,
+            Ok((raw, false)) => return Some(Ok(raw)),
             Err(e) => return Some(Err(api_err(e))),
         };
         // Admit at the plan's own estimated weight, not the length of the SQL that

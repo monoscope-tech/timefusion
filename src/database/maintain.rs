@@ -1237,7 +1237,12 @@ struct WitnessView {
 }
 
 /// A live file's timestamp span and [`file_content_hash`], keyed like [`PartitionFileRows`].
-pub(crate) type PartitionFileContent = HashMap<(String, String), Vec<((Option<i64>, Option<i64>), u64)>>;
+pub(crate) type PartitionFileContent = HashMap<(String, String), Vec<FileContent>>;
+type FileContent = ((Option<i64>, Option<i64>), u64);
+
+fn overlapping_content(files: &[FileContent], slice: crate::maintenance_coordinator::TimeSlice) -> Option<u64> {
+    files.iter().filter(|(bounds, _)| !bounds_disjoint(*bounds, slice)).map(|(_, hash)| *hash).reduce(|a, b| a ^ b)
+}
 
 /// What a stale-looking slice is re-proved from; each half is `None` while its
 /// witness is off or was not loaded.
@@ -1279,7 +1284,7 @@ impl RollupCoverage {
         }
         // The build's selection: every file not PROVEN disjoint. No files is the empty XOR.
         let content = partition_of(files.content?, project, date).unwrap_or_default();
-        let current_fp = content.iter().filter(|(bounds, _)| !bounds_disjoint(*bounds, slice)).fold(0, |fp, (_, hash)| fp ^ hash);
+        let current_fp = overlapping_content(content, slice).unwrap_or_default();
         (self.content_fp? == current_fp).then_some(SliceProof::Content)
     }
 }
@@ -1733,14 +1738,14 @@ impl Database {
         let day = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")?;
         let day_start = day_start_micros(day).ok_or_else(|| anyhow::anyhow!("invalid maintenance date"))?;
         let observed_at_micros = crate::support::now_micros();
+        let ranges = scope.map_or_else(
+            || vec![(day_start, day_start.saturating_add(DAY_MICROS))],
+            |ranges| crate::rollup::dirty_ranges(day_start, hours_of_ranges(day_start, ranges)),
+        );
         let mut journal = self.journal();
-        for spec in &schema.rollups {
+        for (i, spec) in schema.rollups.iter().enumerate() {
             let target = spec.table_name(source);
-            let ranges = scope.map_or_else(
-                || vec![(day_start, day_start.saturating_add(DAY_MICROS))],
-                |ranges| crate::rollup::dirty_ranges(day_start, hours_of_ranges(day_start, ranges)),
-            );
-            for (start_micros, end_micros) in ranges {
+            for &(start_micros, end_micros) in &ranges {
                 let invalidation = crate::maintenance_coordinator::Invalidation {
                     source_table: source,
                     rollup_table: &target,
@@ -1750,9 +1755,8 @@ impl Database {
                     end_micros,
                     observed_at_micros,
                     derived: spec.derive_from.is_some(),
-                    mint_dedup: mint,
-                    // A DV-dedup-only hour needs no rollup rebuild either, so
-                    // the two flags move together.
+                    // The dedup task is keyed by source. Every tier would mint the same slices.
+                    mint_dedup: mint && i == 0,
                     mint_rollup: mint,
                 };
                 if let Some(touched) = scope {
@@ -2207,6 +2211,12 @@ impl Database {
         for (storage_project, source, table_ref) in self.all_tables().await {
             let Some(schema) = get_schema(&source) else { continue };
             if schema.rollups.is_empty() {
+                continue;
+            }
+            // Preload replays Delta, not the journal's empty publications. A census
+            // racing the first recovery would requeue them and erase their proofs.
+            if self.maintenance_executor.get().is_some() && !self.rollup_coverage_recovered.contains(&source) {
+                info!(source, reason = "coverage_recovery", event = "rollup_backfill_enqueue_deferred");
                 continue;
             }
             let enabled_tiers: HashSet<_> = {
@@ -4060,6 +4070,31 @@ impl Database {
         output.ranges(&key.project_id, date, &coverage).iter().any(|&(start, end)| start <= key.slice.start_micros && end >= key.slice.end_micros)
     }
 
+    /// Rechecking every empty publication at boot must not walk both logs per slice.
+    /// Match `dedup_partition_paths`: a custom table omits the project segment entirely.
+    fn overlapping_files(table: &DeltaTable, project: &str, date: &str, slice: crate::maintenance_coordinator::TimeSlice) -> Result<Option<u64>> {
+        let snapshot = table.snapshot()?;
+        let dates = per_version(table, format!("empty:{}", snapshot.metadata().id()), || {
+            let mut dates = HashMap::<String, HashMap<Option<String>, Vec<FileContent>>>::new();
+            for file in snapshot.log_data().iter() {
+                let path = file.path();
+                let Some(day) = path_partition_value(&path, "date") else { continue };
+                let project = path_partition_value(&path, "project_id").map(str::to_owned);
+                let add = add_action(&file);
+                dates
+                    .entry(day.to_owned())
+                    .or_default()
+                    .entry(project)
+                    .or_default()
+                    .push((add_ts_bounds(&add), file_content_hash(&path, add.deletion_vector.as_ref())));
+            }
+            Ok(dates)
+        })?;
+        let Some(day) = dates.get(date) else { return Ok(None) };
+        let key = if day.len() == 1 && day.contains_key(&None) { None } else { Some(project.to_owned()) };
+        Ok(day.get(&key).and_then(|files| overlapping_content(files, slice)))
+    }
+
     /// Empty base output has no Add tags: prove unchanged input and no old output.
     async fn empty_base_rollup_current(
         &self, key: &crate::maintenance_coordinator::TaskKey, publication: &crate::maintenance_coordinator::Publication,
@@ -4074,15 +4109,7 @@ impl Database {
         let source = self.resolve_table(&key.project_id, &key.source).await?;
         let current = {
             let table = source.read().await;
-            let snapshot = table.snapshot()?;
-            let paths: HashSet<_> =
-                dedup_partition_paths(snapshot.log_data().iter().map(|file| file.path().to_string()), &key.project_id, &date).into_iter().collect();
-            snapshot
-                .log_data()
-                .iter()
-                .map(|file| add_action(&file))
-                .filter(|add| paths.contains(&add.path) && !stats_disjoint_from(add, key.slice))
-                .fold(0, |fp, add| fp ^ file_content_hash(&add.path, add.deletion_vector.as_ref()))
+            Self::overlapping_files(&table, &key.project_id, &date, key.slice)?.unwrap_or_default()
         };
         if current != proof.content_fp {
             return Ok(false);
@@ -4102,10 +4129,7 @@ impl Database {
         let buckets = TimeSlice::new(key.slice.start_micros.div_euclid(grain) * grain, key.slice.end_micros)?;
         let target = self.resolve_table(&key.project_id, &key.physical_table).await?;
         let table = target.read().await;
-        let snapshot = table.snapshot()?;
-        let paths: HashSet<_> =
-            dedup_partition_paths(snapshot.log_data().iter().map(|file| file.path().to_string()), &key.project_id, date).into_iter().collect();
-        Ok(!snapshot.log_data().iter().map(|file| add_action(&file)).any(|add| paths.contains(&add.path) && !stats_disjoint_from(&add, buckets)))
+        Ok(Self::overlapping_files(&table, &key.project_id, date, buckets)?.is_none())
     }
 
     /// The `RuntimeEnv` a coordinator compaction unit stages under. Repair gets its own
@@ -12565,6 +12589,10 @@ mod rollup_noop_skip_tests {
             (held.key().clone(), held.value().clone())
         };
         let db = Arc::new(Database::with_config(cfg).await?);
+        db.maintenance_executor.set(tokio::runtime::Handle::current()).unwrap();
+        db.mark_replay_complete();
+        db.resolve_table(&project, "otel_logs_and_spans").await?;
+        assert_eq!(db.plan_rollup_backfill().await?, 0, "table preload precedes recovery of the journal's empty publications");
         let version = tier_version(&db).await;
         db.recover_rollup_coverage("otel_logs_and_spans").await?;
         let recovered = db.rollup_slice_coverage.get(&key).expect("empty publication must survive restart");

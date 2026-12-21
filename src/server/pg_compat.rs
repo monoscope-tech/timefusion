@@ -1216,6 +1216,7 @@ impl StatsTableProvider {
                 "cache_seed_failures" => s.cache_seed_failures.load(Relaxed),
                 "cold_warms_spawned" => s.cold_warms_spawned.load(Relaxed),
                 "cold_indexes_left_raw" => s.cold_indexes_left_raw.load(Relaxed),
+                "over_cap_indexes_left_raw" => s.over_cap_indexes_left_raw.load(Relaxed),
                 "cold_warms_dropped" => s.cold_warms_dropped.load(Relaxed),
                 // Raw monotonic microseconds: each `*_us_avg` above divides by its
                 // own denominator, so avg*count mixes denominators and cannot be
@@ -1234,6 +1235,7 @@ impl StatsTableProvider {
                 "range_read_terms_bytes" => s.range_read_terms_bytes.load(Relaxed),
                 "range_read_pos_bytes" => s.range_read_pos_bytes.load(Relaxed),
                 "phrase_pruned" => s.phrase_pruned.load(Relaxed),
+                "phrase_indexes_reduced" => s.phrase_indexes_reduced.load(Relaxed),
                 "range_read_store_bytes" => s.range_read_store_bytes.load(Relaxed),
                 "bundle_opens" => s.bundle_opens.load(Relaxed),
                 "parallel_searches_peak" => s.parallel_searches_peak.load(Relaxed),

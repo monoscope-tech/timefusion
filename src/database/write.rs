@@ -7,6 +7,12 @@ const MAX_COMMIT_RETRIES: u32 = 5;
 
 pub(super) const FLUSH_COMMIT_ID_KEY: &str = "timefusion.flush_commit_id";
 
+fn contains_flush(actions: &[deltalake::kernel::Action], commit_id: &str) -> bool {
+    actions.iter().any(|action| {
+        matches!(action, deltalake::kernel::Action::CommitInfo(info) if info.info.get(FLUSH_COMMIT_ID_KEY).and_then(serde_json::Value::as_str) == Some(commit_id))
+    })
+}
+
 /// Observe the publication boundary of WriteBuilder, whose upload and commit
 /// errors otherwise have the same type. Confirm an accepted request retry
 /// before Delta's OCC loop can republish the same flush at another version.
@@ -961,9 +967,10 @@ impl Database {
                     } else {
                         drop(commit_guard);
                         let error = anyhow::Error::new(e);
-                        if let Some(version) = publication.as_ref().and_then(|publication| publication.version())
+                        if let Some(publication) = &publication
+                            && let Some(version) = publication.version()
                             && let Some(commit_id) = &commit_id
-                            && self.reconcile_merge_flush(&table_ref, version, commit_id, transport_publication_uncertain(&error)).await
+                            && self.reconcile_merge_flush(&table_ref, publication, version, commit_id, transport_publication_uncertain(&error)).await
                         {
                             if let Some(journal) = journal {
                                 journal.note_committed(version);
@@ -1093,9 +1100,10 @@ impl Database {
                     // caller delete parquet a landed commit references.
                     let subject = format!("staged commit for {}/{}", projects[0].0, table_name);
                     let probe = if let Some(journal) = journal
-                        && let Some(version) = publication.as_ref().and_then(|publication| publication.version())
+                        && let Some(publication) = &publication
+                        && let Some(version) = publication.version()
                     {
-                        if self.reconcile_merge_flush(table_ref, version, &journal.commit_id().to_string(), publication_uncertain).await {
+                        if self.reconcile_merge_flush(table_ref, publication, version, &journal.commit_id().to_string(), publication_uncertain).await {
                             journal.note_committed(version);
                             CommitProbe::Landed
                         } else {
@@ -1163,36 +1171,35 @@ impl Database {
     /// Resolve WriteBuilder's exact publication version. Another commit owning
     /// that immutable version proves our delayed conditional write cannot land.
     pub(super) async fn reconcile_merge_flush(
-        &self, table_ref: &Arc<RwLock<DeltaTable>>, version: deltalake::kernel::Version, commit_id: &str, publication_uncertain: bool,
+        &self, table_ref: &Arc<RwLock<DeltaTable>>, publication: &FlushPublication, version: deltalake::kernel::Version, commit_id: &str,
+        publication_uncertain: bool,
     ) -> bool {
         loop {
             let probe = tokio::time::timeout(COMMIT_LOCK_OP_TIMEOUT, async {
                 let store = table_ref.read().await.log_store();
                 let Some(bytes) = store.read_commit_entry(version).await? else {
-                    return Ok(if publication_uncertain { CommitProbe::Inconclusive } else { CommitProbe::NotLanded });
+                    if !publication_uncertain {
+                        return Ok(CommitProbe::NotLanded);
+                    }
+                    // Only the active writer can repeat its own interrupted conditional PUT.
+                    let Some((journal, _)) = &publication.journal else { return Ok(CommitProbe::Inconclusive) };
+                    let record = journal.record();
+                    anyhow::ensure!(publication.version() == Some(version) && record.commit_id.to_string() == commit_id, "flush attempt changed");
+                    let _timer = crate::observability::TimedSection::new("flush_live_resume");
+                    return self.resume_flush_publication(table_ref, &record, version).await;
                 };
-                let ours = deltalake::logstore::get_actions(version, &bytes)?.iter().any(|action| {
-                    matches!(action, deltalake::kernel::Action::CommitInfo(info) if info.info.get(FLUSH_COMMIT_ID_KEY).and_then(serde_json::Value::as_str) == Some(commit_id))
-                });
-                if !ours {
+                if !contains_flush(&deltalake::logstore::get_actions(version, &bytes)?, commit_id) {
                     return Ok(CommitProbe::NotLanded);
                 }
                 refresh_table_snapshot(table_ref, self.incremental_snapshot()).await?;
-                Ok::<_, deltalake::DeltaTableError>(if table_ref.read().await.version().is_some_and(|visible| visible >= version) {
-                    CommitProbe::Landed
-                } else {
-                    CommitProbe::Inconclusive
-                })
+                Ok(if table_ref.read().await.version().is_some_and(|visible| visible >= version) { CommitProbe::Landed } else { CommitProbe::Inconclusive })
             })
             .await;
             match probe {
                 Ok(Ok(CommitProbe::Landed)) => return true,
                 Ok(Ok(CommitProbe::NotLanded)) => return false,
                 _ => {
-                    warn!(
-                        event = "flush_commit_landing_unconfirmed",
-                        version, commit_id, "schema-evolution flush publication is unconfirmed — probing before any retry"
-                    );
+                    warn!(event = "flush_commit_landing_unconfirmed", version, commit_id, "flush publication is unconfirmed — probing before any retry");
                     tokio::time::sleep(std::time::Duration::from_millis(fastrand::u64(10_000..=15_000))).await;
                 }
             }
@@ -1339,21 +1346,23 @@ impl Database {
     }
 
     /// Resume only the original conditional PUT, with no OCC version advancement.
-    /// Exclusive WAL ownership excludes the predecessor's live retry loop; a
-    /// delayed server-side PUT can only publish these same bytes at this version.
+    /// Never change the bytes or version. The original PUT may still arrive.
     async fn resume_flush_publication(
-        &self, layer: &crate::write::BufferedWriteLayer, table_ref: &Arc<RwLock<DeltaTable>>, record: &crate::write::wal::FlushPublicationRecord,
-        version: deltalake::kernel::Version,
+        &self, table_ref: &Arc<RwLock<DeltaTable>>, record: &crate::write::wal::FlushPublicationRecord, version: deltalake::kernel::Version,
     ) -> Result<CommitProbe> {
         use crate::write::wal::FlushPublicationState;
         use object_store::ObjectStoreExt;
-        anyhow::ensure!(layer.owns_wal_dir(), "resuming flush {} requires ownership of its WAL directory", record.commit_id);
-        let FlushPublicationState::Publishing { target, .. } = &record.state else {
+        let FlushPublicationState::Publishing { target, versions } = &record.state else {
             anyhow::bail!("flush {} has no pending publication", record.commit_id);
         };
         let store = {
             let table = table_ref.read().await;
             let store = table.log_store();
+            anyhow::ensure!(
+                versions.contains(&version) && store.root_url().as_str() == target.table_uri && table.snapshot()?.metadata().id() == target.table_id,
+                "flush {} publication target changed",
+                record.commit_id
+            );
             anyhow::ensure!(
                 target.log_store_name.as_deref() == Some("DefaultLogStore") && store.name() == "DefaultLogStore",
                 "flush {} has no compatible conditional-PUT backend proof",
@@ -1370,12 +1379,7 @@ impl Database {
         let bytes = bytes::Bytes::copy_from_slice(payload.as_bytes());
         let actions = deltalake::logstore::get_actions(version, &bytes)?;
         let commit_id = record.commit_id.to_string();
-        anyhow::ensure!(
-            actions.iter().any(|action| {
-                matches!(action, deltalake::kernel::Action::CommitInfo(info) if info.info.get(FLUSH_COMMIT_ID_KEY).and_then(serde_json::Value::as_str) == Some(commit_id.as_str()))
-            }),
-            "flush {} payload does not contain its publication identity", record.commit_id
-        );
+        anyhow::ensure!(contains_flush(&actions, &commit_id), "flush {} payload does not contain its publication identity", record.commit_id);
         let outcome = tokio::time::timeout(COMMIT_LOCK_OP_TIMEOUT, async {
             let mut adds = 0;
             for action in &actions {
@@ -1396,10 +1400,7 @@ impl Database {
             }
             // Even a failed response can represent a successful publication.
             let Some(published) = store.read_commit_entry(version).await? else { return Ok(CommitProbe::Inconclusive) };
-            let ours = deltalake::logstore::get_actions(version, &published)?.iter().any(|action| {
-                matches!(action, deltalake::kernel::Action::CommitInfo(info) if info.info.get(FLUSH_COMMIT_ID_KEY).and_then(serde_json::Value::as_str) == Some(commit_id.as_str()))
-            });
-            if !ours {
+            if !contains_flush(&deltalake::logstore::get_actions(version, &published)?, &commit_id) {
                 return Ok(CommitProbe::NotLanded);
             }
             refresh_table_snapshot(table_ref, self.incremental_snapshot()).await?;
@@ -1512,9 +1513,7 @@ impl Database {
                 };
                 match entry {
                     Some(bytes) => {
-                        if deltalake::logstore::get_actions(version, &bytes)?.iter().any(|action| {
-                            matches!(action, deltalake::kernel::Action::CommitInfo(info) if info.info.get(FLUSH_COMMIT_ID_KEY).and_then(serde_json::Value::as_str) == Some(record.commit_id.to_string().as_str()))
-                        }) {
+                        if contains_flush(&deltalake::logstore::get_actions(version, &bytes)?, &record.commit_id.to_string()) {
                             let visible = table_ref.read().await.version().is_some_and(|visible| visible >= version);
                             anyhow::ensure!(visible, "flush publication {} is not visible in the refreshed Delta snapshot", record.commit_id);
                             journal.note_committed(version);
@@ -1532,7 +1531,9 @@ impl Database {
                 for version in missing {
                     let resumed = {
                         let _timer = TimedSection::new("flush_recovery_resume");
-                        self.resume_flush_publication(layer, &table_ref, &record, version).await?
+                        // Startup must exclude a live predecessor before repeating its PUT.
+                        anyhow::ensure!(layer.owns_wal_dir(), "resuming flush {} requires ownership of its WAL directory", record.commit_id);
+                        self.resume_flush_publication(&table_ref, &record, version).await?
                     };
                     match resumed {
                         CommitProbe::Landed => {

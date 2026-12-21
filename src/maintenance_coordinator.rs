@@ -920,13 +920,9 @@ pub struct Invalidation<'a> {
     pub end_micros: i64,
     pub observed_at_micros: i64,
     pub derived: bool,
-    /// False ONLY when every commit behind this invalidation is a self-authored
-    /// DV-dedup wave: such a commit adds no rows, so re-minting Dedup from it
-    /// would upsert already-Complete slices back to Pending forever. Every other
-    /// caller passes true — fail toward minting.
+    /// Mint once per source, never for a self-authored DV-only wave.
     pub mint_dedup: bool,
-    /// False on the SAME condition as `mint_dedup=false`: a DV-dedup wave masks
-    /// losers in place, so a rebuild would produce byte-identical aggregates.
+    /// DV-dedup masks only losers, so every rollup is unchanged.
     pub mint_rollup: bool,
 }
 
@@ -2101,9 +2097,10 @@ impl TaskJournal {
         // the calendar — see `plan_compaction_debt`.
         for (operation, slices) in [(Operation::Dedup, normal_slices), (if derived { Operation::DerivedRollup } else { Operation::BaseRollup }, rollup_slices)]
         {
-            // False only for a DV-dedup-only wave, which changed no logical content.
             if operation == Operation::Dedup && !mint_dedup {
-                crate::observability::maintenance_stats().dedup_remint_skipped.fetch_add(slices.len() as u64, Relaxed);
+                if !mint_rollup {
+                    crate::observability::maintenance_stats().dedup_remint_skipped.fetch_add(slices.len() as u64, Relaxed);
+                }
                 continue;
             }
             if matches!(operation, Operation::BaseRollup | Operation::DerivedRollup) && !mint_rollup {

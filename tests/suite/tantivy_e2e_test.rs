@@ -2348,6 +2348,7 @@ async fn a_body_text_search_routes_through_the_json_index(fillers: i64, narrow: 
         let mut columns = base.columns().to_vec();
         columns[at] = super::tantivy_index_test::build_variant(rows.iter().map(|(.., body)| *body).collect());
         columns[base.schema().index_of("attributes")?] = columns[at].clone();
+        columns[base.schema().index_of("context___trace_id")?] = columns[base.schema().index_of("id")?].clone();
         Ok(RecordBatch::try_new(base.schema(), columns)?)
     };
     let mut flushed = vec![
@@ -2416,9 +2417,16 @@ async fn a_body_text_search_routes_through_the_json_index(fillers: i64, narrow: 
         assert_eq!(ids, ordered_ids(&ctx_off, &sql).await?);
     }
 
-    for (mins, routed) in [(5, false), (15, narrow), (59, narrow), (60, true)] {
+    for mins in [5, 10, 15, 59, 60] {
         let start = now - mins * 60_000_000i64;
-        for predicate in ["attributes->'err'->>'kind' = 'timeout'", "body::text ~* 'job re'"] {
+        for (predicate, minimum) in [
+            ("attributes->'err'->>'kind' = 'timeout'", 15),
+            ("body::text ~* 'job re'", 15),
+            ("context___trace_id='no-match'", 10),
+            ("context___trace_id='hit-buffered'", 10),
+            ("context___trace_id='hit-upper'", 60),
+        ] {
+            let routed = mins >= 60 || (narrow && mins >= minimum);
             let sql = format!(
                 "SELECT id FROM {TABLE} WHERE project_id='{p}' AND timestamp BETWEEN to_timestamp_micros({start}) AND to_timestamp_micros({now}) AND {predicate} ORDER BY timestamp DESC LIMIT 5000"
             );

@@ -765,14 +765,23 @@ impl Database {
                             // Recurring, not once at startup: only this pass can
                             // enqueue the republish that retires an untagged tier
                             // file, and files become retirable long after boot.
+                            let mut hourly = tokio::time::interval(COVERAGE_RECOVERY_INTERVAL);
+                            hourly.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                            let mut failed = Vec::new();
                             loop {
-                                for source in crate::schema::registry().list_tables() {
-                                    if let Err(error) = db.recover_rollup_coverage(&source).await {
-                                        warn!(source, %error, "rollup coverage recovery failed; those partitions stay on raw scans");
+                                let sources = tokio::select! {
+                                    () = cancel.cancelled() => return,
+                                    _ = hourly.tick() => {
+                                        failed.clear();
+                                        crate::schema::registry().list_tables()
                                     }
-                                }
-                                if cancel.run_until_cancelled(tokio::time::sleep(COVERAGE_RECOVERY_INTERVAL)).await.is_none() {
-                                    return;
+                                    () = tokio::time::sleep(std::time::Duration::from_secs(60)), if !failed.is_empty() => std::mem::take(&mut failed),
+                                };
+                                for source in sources {
+                                    if let Err(error) = db.recover_rollup_coverage(&source).await {
+                                        warn!(source, %error, "rollup coverage recovery failed; retrying in one minute");
+                                        failed.push(source);
+                                    }
                                 }
                             }
                         });

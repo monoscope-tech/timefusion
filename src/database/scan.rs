@@ -122,7 +122,11 @@ impl ProjectRoutingTable {
         let window = filters_time_range(filters).filter(prefilter_window)?;
         let tree = crate::tantivy::udf::collect_text_match_tree(filters)?;
         let svc = self.database.tantivy_search()?;
-        svc.nth_newest_timestamp(&self.table_name, &self.project_of(filters), &tree, n, Some(window)).await.ok().flatten().filter(|bound| *bound > window.0)
+        svc.nth_newest_timestamp(&self.table_name, &self.extract_project_id_from_filters(filters)?, &tree, n, Some(window))
+            .await
+            .ok()
+            .flatten()
+            .filter(|bound| *bound > window.0)
     }
 
     /// `(min, max, rows)` of `column` for each live Delta file of the filtered project that
@@ -130,7 +134,7 @@ impl ProjectRoutingTable {
     /// file lacks them. Rows are physical (`num_records`), an estimate under deletion vectors.
     pub(crate) async fn file_spans(&self, filters: &[Expr], column: &str) -> Option<Vec<(i64, i64, usize)>> {
         use arrow::array::{Array, AsArray};
-        let project = self.project_of(filters);
+        let project = self.extract_project_id_from_filters(filters)?;
         let (lo, hi) = filters_time_range(filters).unwrap_or((i64::MIN, i64::MAX));
         let table = self.database.resolve_table(&project, &self.table_name).await.ok()?;
         let actions = table.read().await.snapshot().ok()?.snapshot().add_actions_table(true).ok()?;
@@ -655,15 +659,17 @@ impl ProjectRoutingTable {
     /// a granted skip means no MemBuffer leg is in play.
     #[allow(clippy::too_many_arguments)]
     async fn scan_delta_only(
-        &self, state: &dyn Session, projection: Option<&Vec<usize>>, optimized_filters: &[Expr], unstripped_filters: &[Expr], project_id: &str,
+        &self, state: &dyn Session, projection: Option<&Vec<usize>>, optimized_filters: &[Expr], unstripped_filters: &[Expr], project: Option<&str>,
         query_time_range: Option<(i64, i64)>, dedup_keys: &[String], clean_projection: Option<&Vec<usize>>, tombstone: &Option<String>,
         orig_limit: Option<usize>, limit: Option<usize>, readmit_mutable_filters: bool, tantivy_id_filter: Option<&Expr>,
         tantivy_covered_files: Option<&HashSet<String>>, tantivy_exclude: Option<&HashSet<String>>, tantivy_row_selections: Option<&HashMap<String, Vec<u64>>>,
         bloom_rejected: Option<&HashSet<String>>,
     ) -> DFResult<(DedupSkipVerdict, Vec<Arc<dyn ExecutionPlan>>, Vec<Arc<dyn ExecutionPlan>>)> {
+        let project_id = project.unwrap_or(&self.default_project);
         let delta_table = self.database.resolve_table(project_id, &self.table_name).await?;
         let table = delta_table.read().await;
-        let window = Database::certification_window(&table, query_time_range);
+        // A single project's certificate cannot vouch for other projects in the scan.
+        let window = Database::certification_window(&table, project.and(query_time_range));
         let (verdict, certified_dates) = self.dedup_skip_certified(&table, project_id, window, dedup_keys);
         let skip_dedup = verdict.granted();
         // Partial certification → the certified dates still skip. Only sound on
@@ -681,8 +687,10 @@ impl ProjectRoutingTable {
         // Per-FILE split, tried only where the per-DATE one did not claim the
         // window: within an uncertified date, files a sweep proved clean can still
         // skip when no uncertified file overlaps them.
-        let (certified_files, uncertified_files) =
-            query_time_range.filter(|_| !skip_dedup && per_date_dates.is_empty() && !dedup_keys.is_empty()).map_or_else(Default::default, |window| {
+        let (certified_files, uncertified_files) = project
+            .and(query_time_range)
+            .filter(|_| !skip_dedup && per_date_dates.is_empty() && !dedup_keys.is_empty())
+            .map_or_else(Default::default, |window| {
                 let started = std::time::Instant::now();
                 let split = self.database.certified_file_split(&table, project_id, &self.table_name, window);
                 crate::observability::record_plan_phase(crate::observability::PlanPhase::ScanCertification, started);
@@ -948,8 +956,10 @@ impl ProjectRoutingTable {
         let filters: Vec<Expr> = unstripped_filters.iter().filter(|f| Self::leg_safe(&self.table_name, mutable.as_ref(), f)).cloned().collect();
         let mut optimized_filters = self.apply_time_series_optimizations(&filters);
 
-        let project_id = self.project_of(&optimized_filters);
-        span.record("table.project_id", project_id.as_str());
+        let scope = self.extract_project_id_from_filters(&optimized_filters);
+        let project = scope.as_deref();
+        let project_id = project.unwrap_or(&self.default_project);
+        span.record("table.project_id", project_id);
 
         // Tantivy prefilter, two independent paths: the Delta side builds `id IN (delta_ids)`
         // for the Delta scan only (MemBuffer rows are never indexed, so applying it there would
@@ -957,8 +967,8 @@ impl ProjectRoutingTable {
         // comes from the unstripped filters: mutable predicates must be detected, and a Variant
         // column's `text_match` never reaches the legs.
         use crate::tantivy::udf::{PredNode, collect_text_match_tree};
-        let text = collect_text_match_tree(&self.apply_time_series_optimizations(routed_filters));
-        let variant = if mutable.is_some() && self.database.config.tantivy.route_equality() {
+        let text = project.and_then(|_| collect_text_match_tree(&self.apply_time_series_optimizations(routed_filters)));
+        let variant = if project.is_some() && mutable.is_some() && self.database.config.tantivy.route_equality() {
             routed_filters.iter().find_map(|f| crate::read::optimizers::variant_needle(&self.table_name, f))
         } else {
             None
@@ -980,7 +990,7 @@ impl ProjectRoutingTable {
             let keys = crate::schema::get_schema(&self.table_name)
                 .into_iter()
                 .flat_map(|t| t.dedup_keys.iter().cloned().chain(t.sorting_columns.iter().map(|c| c.name.clone())));
-            self.database.read_activity.record(&self.table_name, &project_id, projected.chain(filtered).chain(keys));
+            self.database.read_activity.record(&self.table_name, project_id, projected.chain(filtered).chain(keys));
         }
         // File-level needle pruning: table-relative paths the resident bloom registry proves
         // cannot contain the query's equality/IN needles. Memory-only consult — a cold registry
@@ -993,7 +1003,7 @@ impl ProjectRoutingTable {
             if needles.is_empty() {
                 return None;
             }
-            let rejected = reg.rejected_rels(&self.table_name, &project_id, &dates, &needles);
+            let rejected = reg.rejected_rels(&self.table_name, project_id, &dates, &needles);
             (!rejected.is_empty()).then_some(rejected)
         })();
         let tantivy_started = std::time::Instant::now();
@@ -1028,14 +1038,25 @@ impl ProjectRoutingTable {
                 Default::default()
             };
             // On large files, selective trigram probes repay the index cost sooner than raw trace IDs.
-            let trigram = variant_only || matches!(tree, PredNode::Literal(p) if p.column == "body");
-            if query_time_range.is_some_and(|(lo, hi)| hi.saturating_sub(lo) < if trigram { 900_000_000 } else { PREFILTER_WINDOW_US }) {
+            let minimum = if matches!(tree, PredNode::Leaf(p) if p.column == "context___trace_id")
+                && query_time_range.as_ref().is_some_and(|window| !prefilter_window(window))
+            {
+                // A short lookup pays only for a proven miss. A hit needs the original
+                // scan, without collecting IDs or adding range requests for row selection.
+                max_hits = 0;
+                600_000_000
+            } else if variant_only || matches!(tree, PredNode::Literal(p) if p.column == "body") {
+                900_000_000
+            } else {
+                PREFILTER_WINDOW_US
+            };
+            if query_time_range.is_some_and(|(lo, hi)| hi.saturating_sub(lo) < minimum) {
                 skip("narrow_window")
             } else {
                 // ONE pass over the in-window index set: the predicate tree compiles to a single
                 // tantivy BooleanQuery per index (And→Must, Or→Should), hits unioned across indexes
                 // (they cover disjoint row sets).
-                match svc.search_detailed(&self.table_name, &project_id, tree, max_hits, query_time_range, false).await {
+                match svc.search_detailed(&self.table_name, project_id, tree, max_hits, query_time_range, false).await {
                     Ok(Ok(r)) => match decide_prefilter(
                         r.hits.into_iter().map(|h| h.id).collect(),
                         r.indexed_rows,
@@ -1055,7 +1076,7 @@ impl ProjectRoutingTable {
                     ) {
                         PrefilterDecision::Skipped(reason) => {
                             if reason == "low_selectivity" {
-                                svc.remember_unselective(&self.table_name, &project_id, tree, max_hits, query_time_range);
+                                svc.remember_unselective(&self.table_name, project_id, tree, max_hits, query_time_range);
                             }
                             skip(reason)
                         }
@@ -1080,7 +1101,8 @@ impl ProjectRoutingTable {
         // window. All versions of a row share its timestamp (a dedup key): restricting EVERY leg
         // to the timestamps where some version matches keeps each candidate key whole for
         // `DedupExec`, and the predicate above it still picks the visible rows.
-        if tantivy_id_filter.is_none()
+        if project.is_some()
+            && tantivy_id_filter.is_none()
             && let Some(mutable) = mutable.as_ref()
             && let Some(window) = query_time_range.filter(|(lo, hi)| hi.saturating_sub(*lo) >= PREFILTER_WINDOW_US / 2)
             && let Some(membership) = unstripped_filters
@@ -1090,7 +1112,7 @@ impl ProjectRoutingTable {
                 .reduce(|a, b| crate::tantivy::histogram::Membership::And(Box::new(a), Box::new(b)))
         {
             let unstripped = self.apply_time_series_optimizations(unstripped_filters);
-            match self.mutable_candidate_timestamps(state, &project_id, &unstripped, &membership, window).await {
+            match self.mutable_candidate_timestamps(state, project_id, &unstripped, &membership, window).await {
                 Ok(Some(candidates)) => {
                     metrics::counter!(scan_metric_names::PREFILTER_MUTABLE_CANDIDATES).increment(1);
                     let ts_type = self.schema.field_with_name("timestamp")?.data_type().clone();
@@ -1107,7 +1129,11 @@ impl ProjectRoutingTable {
         crate::observability::record_plan_phase(crate::observability::PlanPhase::ScanTantivy, tantivy_started);
 
         let table_schema = crate::schema::get_schema(&self.table_name);
-        let dedup_keys: Vec<String> = table_schema.as_ref().map(|s| s.dedup_keys.clone()).unwrap_or_default();
+        let mut dedup_keys = table_schema.as_ref().map(|s| s.dedup_keys.clone()).unwrap_or_default();
+        // Schema keys are unique within one project. Even a tombstone must only win there.
+        if project.is_none() && !dedup_keys.is_empty() && self.schema.index_of("project_id").is_ok() && !dedup_keys.iter().any(|k| k == "project_id") {
+            dedup_keys.push("project_id".into());
+        }
         let dedup_tiebreak: Option<String> = table_schema.as_ref().filter(|s| s.version_append).and_then(|s| s.dedup_tiebreak.clone());
         let tombstone: Option<String> = table_schema.and_then(|s| s.tombstone_column.clone());
         // Only DedupExec needs keys and the tiebreaker. Both sides need the tombstone
@@ -1254,7 +1280,7 @@ impl ProjectRoutingTable {
                     projection,
                     &optimized_filters,
                     unstripped_filters,
-                    &project_id,
+                    project,
                     query_time_range,
                     &dedup_keys,
                     clean_projection,
@@ -1297,7 +1323,7 @@ impl ProjectRoutingTable {
         let mem_tree = text_match_tree.as_ref().filter(|_| mutable.is_none());
         let mem_plan_started = std::time::Instant::now();
         let scan_mem = |keep: Option<&[usize]>| {
-            layer.query_partitioned_with_text_match(&project_id, &self.table_name, &optimized_filters, mem_tree, keep).unwrap_or_else(|e| {
+            layer.query_partitioned_with_text_match(project_id, &self.table_name, &optimized_filters, mem_tree, keep).unwrap_or_else(|e| {
                 warn!("Failed to query mem buffer: {}", e);
                 Default::default()
             })
@@ -1323,12 +1349,12 @@ impl ProjectRoutingTable {
         // Skip only above a proved snapshot/flush bound. Boot wall time is not
         // a bound on previously committed future-dated rows. Unknown statistics
         // require the normal scan; a failed in-flight flush only raises the bound.
-        let skip_delta =
-            query_time_range.zip(layer.delta_timestamp_upper_bound(&project_id, &self.table_name)).is_some_and(|((query_min, _), upper)| query_min > upper)
-                || self.database.delta_scan_can_be_skipped(&project_id, &self.table_name);
+        let skip_delta = project.is_some()
+            && (query_time_range.zip(layer.delta_timestamp_upper_bound(project_id, &self.table_name)).is_some_and(|((query_min, _), upper)| query_min > upper)
+                || self.database.delta_scan_can_be_skipped(project_id, &self.table_name));
         scan_state.lock().skipped_delta = skip_delta;
 
-        let mem_ranges = layer.get_bucket_ranges(&project_id, &self.table_name);
+        let mem_ranges = project.map(|p| layer.get_bucket_ranges(p, &self.table_name)).unwrap_or_default();
 
         debug!("MemBuffer partitions count: {} for {}/{}", mem_partitions.len(), project_id, self.table_name);
         if mem_partitions.is_empty() {
@@ -1370,7 +1396,7 @@ impl ProjectRoutingTable {
         // No fast resolve was attempted, so do not turn this into a synthetic
         // cache miss in the scan telemetry.
         scan_state.lock().fast_resolve_hit = None;
-        let delta_table = self.database.resolve_table(&project_id, &self.table_name).instrument(resolve_span).await?;
+        let delta_table = self.database.resolve_table(project_id, &self.table_name).instrument(resolve_span).await?;
         let table = delta_table.read().await;
         // Per-DATE skip on this path too. A certified date holds one version per key, and no
         // newer version of one can be buffered when every buffered row is later than the
@@ -1378,9 +1404,9 @@ impl ProjectRoutingTable {
         // The floor also reads the leg's own rows, since a bucket's row span is published
         // after its batch. Without this, a window reaching into today deduped every sealed
         // day too (shipbubble 7d status chart: 21-90 s vs 0.5 s for the sealed days alone).
-        let mem_floor = layer.min_row_micros(&project_id, &self.table_name).into_iter().chain(earliest_row(&mem_partitions)).min();
-        let window = Database::certification_window(&table, query_time_range);
-        let (verdict, mut skip_dates) = self.dedup_skip_certified(&table, &project_id, window, &dedup_keys);
+        let mem_floor = layer.min_row_micros(project_id, &self.table_name).into_iter().chain(earliest_row(&mem_partitions)).min();
+        let window = Database::certification_window(&table, project.and(query_time_range));
+        let (verdict, mut skip_dates) = self.dedup_skip_certified(&table, project_id, window, &dedup_keys);
         if let Some(floor) = mem_floor.filter(|_| self.database.config.maintenance.timefusion_read_dedup_skip_per_date) {
             skip_dates.retain(|date| date_start_micros(date).is_some_and(|start| start.saturating_add(DAY_MICROS) <= floor));
         } else {
@@ -1430,7 +1456,7 @@ impl ProjectRoutingTable {
     async fn layout_runs(&self, filters: &[Expr]) -> Option<Vec<(i64, i64)>> {
         (!self.sort_led_by_time()).then_some(())?;
         let (lo, hi) = filters_time_range(filters)?;
-        let project_id = self.project_of(filters);
+        let project_id = self.extract_project_id_from_filters(filters)?;
         let table_ref = self.database.resolve_table(&project_id, &self.table_name).await.ok()?;
         let legacy: HashSet<String> = {
             let table = table_ref.read().await;

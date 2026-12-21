@@ -736,6 +736,22 @@ async fn column_strings(db: &Arc<Database>, sql: &str) -> Result<Vec<String>> {
     col0_in(&ctx_for(db)?, sql).await
 }
 
+#[tokio::test]
+async fn version_winners_are_scoped_to_one_project() -> Result<()> {
+    let (db, a) = plain_db("project-winners").await?;
+    let b = new_project_id();
+    let t = "mor_versioned";
+    let ts = chrono::Utc::now().timestamp_micros();
+    for (p, value) in [(&a, "stale"), (&b, "other"), (&a, "latest")] {
+        write_to(&db, t, p, vec![mor_row("same", value, p, ts, None)], true).await?;
+    }
+    let sql = format!("SELECT name FROM {t} WHERE project_id IN ('{a}','{b}') AND timestamp >= to_timestamp_micros({ts}) ORDER BY name");
+    assert_eq!(column_strings(&db, &sql).await?, ["latest", "other"]);
+    write_to(&db, t, &a, vec![mor_row("same", "gone", &a, ts, Some(true))], true).await?;
+    assert_eq!(column_strings(&db, &sql).await?, ["other"]);
+    Ok(())
+}
+
 /// A plain merge-on-read `SELECT` must never sort the DELTA leg — that blocking
 /// whole-window SortExec exhausts the query pool. In-memory legs MAY be sorted
 /// (bounded, already materialized); mem-leg sort + `SortPreservingMergeExec` is
