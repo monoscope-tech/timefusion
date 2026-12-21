@@ -499,13 +499,18 @@ impl ProjectRoutingTable {
         use datafusion::physical_plan::filter::FilterExec;
         let Some(predicate) = filters.iter().cloned().reduce(Expr::and) else { return Ok(None) };
         let svc = self.database.tantivy_search().ok_or_else(|| DataFusionError::Internal("no tantivy".into()))?;
-        let Some((mut found, covered)) = svc
-            .membership_timestamps(&self.table_name, project_id, membership, MAX_CANDIDATE_TIMESTAMPS, Some((lo, hi)))
-            .await
-            .map_err(|e| DataFusionError::External(e.into()))?
+        // A 30-minute neighbor lookup scans common hashes faster than it
+        // materializes thousands of timestamps. Only chase sparse local hits.
+        let short = !prefilter_window(&(lo, hi));
+        let (cap, byte_cap) = if short { (128, 8 << 20) } else { (MAX_CANDIDATE_TIMESTAMPS, MAX_CANDIDATE_RAW_BYTES) };
+        let Some((mut found, covered)) =
+            svc.membership_timestamps(&self.table_name, project_id, membership, cap, Some((lo, hi))).await.map_err(|e| DataFusionError::External(e.into()))?
         else {
             return Ok(None);
         };
+        if short && covered.is_empty() {
+            return Ok(None);
+        }
         let collect_matching = |batch: &RecordBatch, found: &mut HashSet<i64>| -> DFResult<bool> {
             let schema = datafusion::common::DFSchema::try_from(batch.schema().as_ref().clone())?;
             let mask = state.create_physical_expr(predicate.clone(), &schema)?.evaluate(batch)?.into_array(batch.num_rows())?;
@@ -524,31 +529,16 @@ impl ProjectRoutingTable {
         }
         let table = self.database.resolve_table(project_id, &self.table_name).await.map_err(|e| DataFusionError::External(e.into()))?;
         let table = table.read().await;
-        let raw: HashSet<String> = table
-            .get_file_uris()
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .filter(|uri| uri.ends_with(".parquet") && uri_date_in_window(uri, lo, hi) && !covered.contains(uri))
-            .collect();
-        // Cold indexes leave their files raw, and this read happens during planning.
-        // Shared tables include other projects. Their files cost this query zero
-        // bytes only when the actual partition metadata proves the project
-        // predicate prunes them. Keep unknown partitions fully priced.
-        let scoped_project = self.extract_project_id_from_filters(filters);
-        let prices: HashMap<String, u64> = table
-            .snapshot()?
-            .log_data()
-            .iter()
-            .map(|file| {
-                let foreign = scoped_project
-                    .as_deref()
-                    .is_some_and(|project| file.partition_values_map().get("project_id").and_then(Option::as_deref).is_some_and(|actual| actual != project));
-                (file.path().into_owned(), if foreign { 0 } else { file.size() as u64 })
-            })
-            .collect();
-        let size_of = |uri: &String| prices.get(crate::tantivy::search::parquet_rel_of_uri(uri)?);
-        debug_assert!(raw.iter().all(|uri| size_of(uri).is_some()), "every raw file must be priced");
-        if raw.iter().filter_map(size_of).sum::<u64>() > MAX_CANDIDATE_RAW_BYTES {
-            return Ok(None);
+        let mut raw = HashSet::new();
+        let mut bytes = 0u64;
+        for (uri, size) in self.window_files(&table, filters, (lo, hi))? {
+            if !covered.contains(&uri) {
+                bytes = bytes.saturating_add(size);
+                if bytes > byte_cap {
+                    return Ok(None);
+                }
+                raw.insert(uri);
+            }
         }
         if !raw.is_empty() {
             let columns: Vec<usize> = predicate
@@ -567,7 +557,22 @@ impl ProjectRoutingTable {
                 return Ok(None);
             }
         }
-        Ok((found.len() <= MAX_CANDIDATE_TIMESTAMPS).then_some(found))
+        Ok((found.len() <= cap).then_some(found))
+    }
+
+    /// Only actual partition metadata proves a file belongs to another project.
+    fn window_files(&self, table: &DeltaTable, filters: &[Expr], (lo, hi): (i64, i64)) -> DFResult<impl Iterator<Item = (String, u64)>> {
+        let project = self.extract_project_id_from_filters(filters);
+        let store = table.log_store();
+        Ok(table
+            .snapshot()?
+            .log_data()
+            .into_iter()
+            .filter(move |file| {
+                project.as_deref().is_none_or(|p| file.partition_values_map().get("project_id").and_then(Option::as_deref).is_none_or(|v| v == p))
+            })
+            .map(move |file| (store.to_uri(&file.object_store_path()), file.size() as u64))
+            .filter(move |(uri, _)| uri.ends_with(".parquet") && uri_date_in_window(uri, lo, hi)))
     }
 
     /// Build one Delta leg for complete/no Tantivy coverage, or two disjoint
@@ -594,18 +599,10 @@ impl ProjectRoutingTable {
         // can prove a file belongs to another project on a shared table.
         let started = std::time::Instant::now();
         let (lo, hi) = query_time_range.unwrap_or((i64::MIN, i64::MAX));
-        let project = self.extract_project_id_from_filters(filters);
-        let store = table.log_store();
         let mut bloom_pruned = false;
-        let mut live = 0;
-        let (mut indexed, raw): (HashSet<String>, HashSet<String>) = table
-            .snapshot()?
-            .log_data()
-            .into_iter()
-            .inspect(|_| live += 1)
-            .filter(|file| project.as_deref().is_none_or(|p| file.partition_values_map().get("project_id").and_then(Option::as_deref).is_none_or(|v| v == p)))
-            .map(|file| store.to_uri(&file.object_store_path()))
-            .filter(|uri| uri.ends_with(".parquet") && uri_date_in_window(uri, lo, hi))
+        let (mut indexed, raw): (HashSet<String>, HashSet<String>) = self
+            .window_files(table, filters, (lo, hi))?
+            .map(|(uri, _)| uri)
             .filter(|uri| date_restrict.is_none_or(|dates| crate::storage::date_partition_of(uri).is_some_and(|d| dates.contains(&d.to_string()))))
             .filter(|uri| {
                 let rel = crate::tantivy::search::parquet_rel_of_uri(uri);
@@ -617,7 +614,7 @@ impl ProjectRoutingTable {
         let full = raw.is_empty() && !split && !bloom_pruned && !indexed.is_empty();
         if covered_files.is_some() {
             metrics::counter!(scan_metric_names::TANTIVY_URIS_US).increment(started.elapsed().as_micros() as u64);
-            metrics::counter!(scan_metric_names::TANTIVY_LIVE_FILES).increment(live);
+            metrics::counter!(scan_metric_names::TANTIVY_LIVE_FILES).increment(table.snapshot()?.log_data().num_files() as u64);
             metrics::counter!(scan_metric_names::TANTIVY_SCAN_CALLS).increment(1);
             metrics::counter!(scan_metric_names::TANTIVY_RAW_FILES).increment(raw.len() as u64);
             [
@@ -953,9 +950,20 @@ impl ProjectRoutingTable {
         // drop valid rows); the MemBuffer side prefilters under its own bucket lock. The tree
         // comes from the unstripped filters: mutable predicates must be detected, and a Variant
         // column's `text_match` never reaches the legs.
-        let text = crate::tantivy::udf::collect_text_match_tree(&self.apply_time_series_optimizations(routed_filters));
-        let use_kv = text.is_none() && self.database.config.tantivy.route_equality() && mutable.is_some();
-        let text_match_tree = if use_kv { routed_filters.iter().find_map(|f| crate::read::optimizers::variant_needle(&self.table_name, f)) } else { text };
+        use crate::tantivy::udf::{PredNode, collect_text_match_tree};
+        let text = collect_text_match_tree(&self.apply_time_series_optimizations(routed_filters));
+        let variant = if mutable.is_some() && self.database.config.tantivy.route_equality() {
+            routed_filters.iter().find_map(|f| crate::read::optimizers::variant_needle(&self.table_name, f))
+        } else {
+            None
+        };
+        // Top-level filters are conjunctive. A common raw term like kind='SERVER'
+        // alone can match nearly every row and hide a selective JSON equality.
+        let variant_only = text.is_none();
+        let text_match_tree = match (text, variant) {
+            (Some(a), Some(b)) => Some(PredNode::And(vec![a, b])),
+            (a, b) => a.or(b),
+        };
         // Query [lo,hi] timestamp window, shared by the tantivy prefilter and the skip-delta
         // watermark check below.
         let query_time_range = filters_time_range(&optimized_filters);
@@ -1001,7 +1009,7 @@ impl ProjectRoutingTable {
             let mut min_sel_pct = tcfg.prefilter_min_selectivity_pct() as u64;
             // Dense attribute lists cost more to materialize than reading a
             // recent page directly. Reuse the refusal cache for wider windows.
-            if use_kv && matches!(tree, crate::tantivy::udf::PredNode::Or(_)) {
+            if variant_only && matches!(tree, PredNode::Or(_)) {
                 max_hits = max_hits.min(1024);
                 min_sel_pct = min_sel_pct.min(1);
             }
@@ -1015,7 +1023,7 @@ impl ProjectRoutingTable {
             };
             // Attribute equality uses the trigram dictionary. Raw trace IDs
             // still need the wider window to pay for their term dictionary.
-            if query_time_range.is_some_and(|(lo, hi)| hi.saturating_sub(lo) < if use_kv { 900_000_000 } else { PREFILTER_WINDOW_US }) {
+            if query_time_range.is_some_and(|(lo, hi)| hi.saturating_sub(lo) < if variant_only { 900_000_000 } else { PREFILTER_WINDOW_US }) {
                 skip("narrow_window")
             } else {
                 // ONE pass over the in-window index set: the predicate tree compiles to a single
@@ -1068,7 +1076,7 @@ impl ProjectRoutingTable {
         // `DedupExec`, and the predicate above it still picks the visible rows.
         if tantivy_id_filter.is_none()
             && let Some(mutable) = mutable.as_ref()
-            && let Some(window) = query_time_range.filter(prefilter_window)
+            && let Some(window) = query_time_range.filter(|(lo, hi)| hi.saturating_sub(*lo) >= PREFILTER_WINDOW_US / 2)
             && let Some(membership) = unstripped_filters
                 .iter()
                 .filter_map(crate::tantivy::planner::membership)

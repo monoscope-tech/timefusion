@@ -2832,6 +2832,10 @@ impl Database {
         self.run_coordinator_dedup_selected(TaskSelection::Next(crate::maintenance_coordinator::Operation::Dedup)).await
     }
 
+    fn source_buffered(&self, project: &str, source: &str, slice: crate::maintenance_coordinator::TimeSlice) -> bool {
+        self.buffered_layer().is_some_and(|layer| layer.has_rows_in_range(project, source, slice.start_micros, slice.end_micros.saturating_sub(1)))
+    }
+
     async fn run_coordinator_dedup_selected(&self, selection: TaskSelection<'_>) -> Result<bool> {
         use crate::maintenance_coordinator::{MAX_DECODED_BYTES, Resources};
 
@@ -2842,7 +2846,7 @@ impl Database {
         // Parks the unit and reports it as "ran" — every early exit here is a retry.
         let retry = |reason: String, delay: std::time::Duration| -> Result<bool> { self.retried(&key, reason, delay) };
 
-        if self.buffered_layer().is_some_and(|layer| layer.has_rows_in_range(&key.project_id, &key.source, key.slice.start_micros, key.slice.end_micros)) {
+        if self.source_buffered(&key.project_id, &key.source, key.slice) {
             return retry("source_not_flushed".to_owned(), buffered_source_retry_delay(key.slice, crate::support::now_micros(), task.attempts));
         }
         let Some(date) = chrono::DateTime::from_timestamp_micros(key.slice.start_micros).map(|time| time.date_naive()) else {
@@ -3113,9 +3117,7 @@ impl Database {
         let Some(date) = chrono::DateTime::from_timestamp_micros(key.slice.start_micros).map(|time| time.date_naive()) else {
             return retry("invalid_slice_timestamp".to_owned(), std::time::Duration::from_secs(3_600));
         };
-        if !derived
-            && self.buffered_layer().is_some_and(|layer| layer.has_rows_in_range(&key.project_id, &key.source, key.slice.start_micros, key.slice.end_micros))
-        {
+        if !derived && self.source_buffered(&key.project_id, &key.source, key.slice) {
             return retry("source_not_flushed".to_owned(), buffered_source_retry_delay(key.slice, crate::support::now_micros(), task.attempts));
         }
 
@@ -13521,6 +13523,9 @@ mod rollup_noop_skip_tests {
                 rows.iter().flat_map(|b| (0..b.num_rows()).map(|r| crate::support::test_helpers::array_get_str(b.column(0).as_ref(), r))).collect();
             assert_eq!(ids, expected, "late row {id}, deleted={deleted}: resolve identities, not ownership of a timestamp range");
         }
+        let blocked = |slice| db.source_buffered(&project, "otel_logs_and_spans", slice);
+        assert!(blocked(crate::maintenance_coordinator::TimeSlice::new(ts, ts + 1)?));
+        assert!(!blocked(crate::maintenance_coordinator::TimeSlice::new(ts - 1, ts)?));
         Ok(())
     }
 

@@ -2079,6 +2079,12 @@ fn lane_metadata(lane: &'static str) -> [(String, serde_json::Value); 1] {
     [(LANE_COMMIT_KEY.to_string(), serde_json::Value::String(lane.to_string()))]
 }
 
+// Match delta-rs object_store_path() so staged and committed URIs stay byte-identical.
+fn file_uri(store: &deltalake::logstore::LogStoreRef, path: &str) -> String {
+    use object_store::path::Path;
+    store.to_uri(&Path::parse(path).unwrap_or_else(|_| Path::from(path)))
+}
+
 /// Active-file URIs of `table`, restricted to files whose log path contains every marker in
 /// `scope` (`partition=value` path segments); empty `scope` = whole table, unloaded snapshot =
 /// empty set.
@@ -2090,12 +2096,7 @@ fn scoped_file_uris(table: &DeltaTable, scope: &[&str]) -> Vec<String> {
         .into_iter()
         .filter_map(|f| {
             let path = f.path();
-            // Mirrors the fork's `object_store_path()` so these URIs stay byte-identical to
-            // `get_file_uris()`.
-            scope.iter().all(|m| path.contains(m)).then(|| {
-                let p = object_store::path::Path::parse(path.as_ref()).unwrap_or_else(|_| object_store::path::Path::from(path.as_ref()));
-                log_store.to_uri(&p)
-            })
+            scope.iter().all(|m| path.contains(m)).then(|| file_uri(&log_store, &path))
         })
         .collect()
 }

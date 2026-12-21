@@ -1144,12 +1144,12 @@ pub(crate) fn variant_values(expr: &Expr) -> Option<(&str, &[Expr])> {
     }
 }
 
-/// A string leaf is present verbatim in the flattened index. Grams from other keys
+/// Safe string leaves appear verbatim in both JSON and flattened indexes. Grams from other keys
 /// can add candidates. The original SQL checks the path and case.
 pub(crate) fn variant_needle(table: &str, expr: &Expr) -> Option<crate::tantivy::udf::PredNode> {
     use crate::tantivy::udf::{PredNode, TextMatchPred};
     let (column, values) = variant_values(expr)?;
-    let &(NGRAM3_TOKENIZER, Stored::VariantKv) = indexed_columns_for(table)?.get(column)? else { return None };
+    let &(NGRAM3_TOKENIZER, Stored::VariantKv | Stored::VariantJson) = indexed_columns_for(table)?.get(column)? else { return None };
     // Keep the same gram budget across the whole IN list. If any value
     // (including a number whose rendering can change) is unsafe, skip it all.
     let mut budget = 128usize;

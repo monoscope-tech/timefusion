@@ -895,6 +895,7 @@ impl Database {
             let commit_guard = lock_with_flush_priority(&commit_lock, &flush_waiters).await;
             let table = { table_ref.read().await.clone() };
             let pre_uris: HashSet<String> = file_uris(&table);
+            let added = |t: &DeltaTable| t.get_file_uris().map(|it| it.filter(|u| !pre_uris.contains(u)).collect()).unwrap_or_default();
             let publication = if commit_id.is_some() {
                 Some(Arc::new(FlushPublication::new(table.log_store()).with_journal(journal.cloned(), table.snapshot()?.metadata().id())))
             } else {
@@ -938,8 +939,8 @@ impl Database {
                             &table_ref,
                             &[(project_id.as_str(), dirty_bins.as_slice())],
                             &table_name,
+                            added(&committed),
                             committed,
-                            &pre_uris,
                             watermark.is_some(),
                         )
                         .await;
@@ -969,7 +970,14 @@ impl Database {
                             }
                             let committed = table_ref.read().await.clone();
                             return Ok(self
-                                .record_committed_write(&table_ref, &[(project_id.as_str(), dirty_bins.as_slice())], &table_name, committed, &pre_uris, true)
+                                .record_committed_write(
+                                    &table_ref,
+                                    &[(project_id.as_str(), dirty_bins.as_slice())],
+                                    &table_name,
+                                    added(&committed),
+                                    committed,
+                                    true,
+                                )
                                 .await);
                         }
                         return Err(error.context("Delta write failed"));
@@ -1000,16 +1008,27 @@ impl Database {
             predicate: None,
         };
         let (commit_lock, flush_waiters) = self.commit_lock_and_waiters(projects[0].0, table_name).await;
+        // An optimistic retry can also advance past another project's files.
+        // Only our staged Add actions belong to this flush and its index.
+        let added = |table: &DeltaTable| {
+            let store = table.log_store();
+            adds.iter()
+                .filter_map(|a| match a {
+                    deltalake::kernel::Action::Add(add) => Some(file_uri(&store, &add.path)),
+                    _ => None,
+                })
+                .collect()
+        };
         let (refresh_op, commit_op) = ("flush_refresh", "flush_commit");
         let mut retry_count = 0u32;
         loop {
-            // Refresh UNDER the lock: the per-table commit lock serializes all in-process
-            // commits to this log, so refreshing here guarantees we build on the previous
-            // committer's version and never self-conflict.
             let commit_guard = lock_with_flush_priority(&commit_lock, &flush_waiters).await;
+            // CommitBuilder already checks the latest log version and validates
+            // intervening transactions. Refresh explicitly only on an OCC retry.
             let t_refresh = std::time::Instant::now();
-            if let Err(e) =
-                bounded_commit_await(COMMIT_LOCK_OP_TIMEOUT, refresh_op, table_name, refresh_table_snapshot(table_ref, self.incremental_snapshot())).await
+            if retry_count > 0
+                && let Err(e) =
+                    bounded_commit_await(COMMIT_LOCK_OP_TIMEOUT, refresh_op, table_name, refresh_table_snapshot(table_ref, self.incremental_snapshot())).await
             {
                 debug!("pre-commit refresh failed (attempt {}): {}", retry_count + 1, e.message);
             }
@@ -1038,10 +1057,6 @@ impl Database {
             let build_ms = t_build.elapsed().as_millis();
             match commit_res {
                 Ok(finalized) => {
-                    // Capture pre-commit URIs before the state swap below makes
-                    // `new_table` post-commit; only on success, so failed attempts
-                    // don't pay the full-table file-URI walk.
-                    let pre_uris: HashSet<String> = file_uris(&new_table);
                     new_table.state = Some(finalized.snapshot());
                     if let Some(journal) = journal
                         && let Some(version) = new_table.version()
@@ -1050,7 +1065,7 @@ impl Database {
                     }
                     drop(commit_guard);
                     let t_record = std::time::Instant::now();
-                    let added = self.record_committed_write(table_ref, projects, table_name, new_table, &pre_uris, warm).await;
+                    let added = self.record_committed_write(table_ref, projects, table_name, added(&new_table), new_table, warm).await;
                     info!(
                         "commit_timing project={} table={} refresh_ms={} build_ms={} record_ms={} files={}",
                         projects[0].0,
@@ -1076,7 +1091,6 @@ impl Database {
                     // Non-OCC error: the commit MAY have landed (the post-commit hook
                     // can fail after N.json is written), so probe before letting the
                     // caller delete parquet a landed commit references.
-                    let pre_uris: HashSet<String> = file_uris(&new_table);
                     let subject = format!("staged commit for {}/{}", projects[0].0, table_name);
                     let probe = if let Some(journal) = journal
                         && let Some(version) = publication.as_ref().and_then(|publication| publication.version())
@@ -1096,7 +1110,7 @@ impl Database {
                         CommitProbe::Landed => {
                             warn!("{subject} reported an error but LANDED (post-commit hook failed) — draining bucket: {e}");
                             let post = { table_ref.read().await.clone() };
-                            Ok(self.record_committed_write(table_ref, projects, table_name, post, &pre_uris, warm).await)
+                            Ok(self.record_committed_write(table_ref, projects, table_name, added(&post), post, warm).await)
                         }
                         CommitProbe::NotLanded => Err(anyhow::anyhow!("staged commit failed: {}", e)),
                         CommitProbe::Inconclusive => {
@@ -1225,7 +1239,7 @@ impl Database {
     /// `(project_id, dirty_bins)` the commit carried.
     #[allow(clippy::too_many_arguments)]
     async fn record_committed_write(
-        &self, table_ref: &Arc<RwLock<DeltaTable>>, projects: &[(&str, &[(String, i64)])], table_name: &str, new_table: DeltaTable, pre_uris: &HashSet<String>,
+        &self, table_ref: &Arc<RwLock<DeltaTable>>, projects: &[(&str, &[(String, i64)])], table_name: &str, added: Vec<String>, new_table: DeltaTable,
         warm: bool,
     ) -> Vec<String> {
         // Jitter anchor + logging identity: any member of the physical group is
@@ -1238,7 +1252,6 @@ impl Database {
         } else {
             debug!("WARNING: No version available after write for {}/{}", project_id, table_name);
         }
-        let added: Vec<String> = new_table.get_file_uris().map(|it| it.filter(|u| !pre_uris.contains(u)).collect()).unwrap_or_default();
         // Capture the store off the committed handle so the warm task never
         // re-resolves the table.
         let (warm_store, warm_table_uri) = (new_table.log_store().object_store(None), new_table.table_url().to_string());

@@ -148,31 +148,52 @@ pub fn warm(searcher: &tantivy::Searcher, query: &dyn tantivy::query::Query, fan
         query::{BooleanQuery, EnableScoring, Occur, PhraseQuery, Query, TermQuery},
         schema::IndexRecordOption,
     };
-    fn conjunction(q: &dyn Query) -> bool {
-        q.is::<TermQuery>()
-            || q.is::<PhraseQuery>()
-            || q.downcast_ref::<BooleanQuery>().is_some_and(|b| b.clauses().iter().all(|(o, q)| *o == Occur::Must && conjunction(&**q)))
+    // Relax each phrase to its terms, retaining the Boolean structure.
+    // Relaxing a negated clause could remove a real match.
+    fn postings(q: &dyn Query) -> Option<Box<dyn Query>> {
+        if q.is::<TermQuery>() {
+            return Some(q.box_clone());
+        }
+        if let Some(phrase) = q.downcast_ref::<PhraseQuery>() {
+            let terms = phrase.phrase_terms().into_iter().unique().map(|t| Box::new(TermQuery::new(t, IndexRecordOption::Basic)) as Box<dyn Query>);
+            return Some(Box::new(BooleanQuery::intersection(terms.collect())));
+        }
+        let children = q.downcast_ref::<BooleanQuery>()?.clauses();
+        if let [(Occur::Must | Occur::Should, only)] = children {
+            return postings(&**only);
+        }
+        let mut clauses = Vec::with_capacity(children.len());
+        for (occur, child) in children {
+            (*occur != Occur::MustNot).then_some(())?;
+            clauses.push((*occur, postings(&**child)?));
+        }
+        Some(Box::new(BooleanQuery::new(clauses)))
     }
     const LIMIT: usize = 128;
     static POOL: std::sync::LazyLock<io::Result<ThreadPool>> =
         std::sync::LazyLock::new(|| ThreadPool::builder().pool_size(LIMIT).name_prefix("tf-prefetch-").after_start(|_| PREFETCH.set(true)).create());
-    let Ok(pool) = &*POOL else { return Ok(true) };
     let mut terms = HashMap::<_, bool>::new();
+    let mut count = 0;
     query.query_terms(&mut |term, positions| {
-        if terms.len() < LIMIT {
+        count += 1;
+        if terms.len() < LIMIT && (!local_postings || positions) {
             *terms.entry(term.clone()).or_default() |= positions;
         }
     });
-    // Positions live in object storage even on installed indexes. A subset of
-    // mandatory postings suffices to prove a miss. Never intersect OR branches.
-    if local_postings && terms.values().any(|&p| p) && conjunction(query) {
-        let required = terms.keys().cloned().map(|t| Box::new(TermQuery::new(t, IndexRecordOption::Basic)) as Box<dyn Query>);
-        let weight = BooleanQuery::intersection(required.collect()).weight(EnableScoring::disabled_from_searcher(searcher))?;
+    if terms.is_empty() {
+        return Ok(true);
+    }
+    if local_postings
+        && count <= LIMIT
+        && let Some(required) = postings(query)
+    {
+        let weight = required.weight(EnableScoring::disabled_from_searcher(searcher))?;
         let scorers = searcher.segment_readers().iter().map(|s| weight.scorer(s, 1.0));
         if !itertools::process_results(scorers, |mut docs| docs.any(|d| d.doc() != tantivy::TERMINATED))? {
             return Ok(false);
         }
     }
+    let Ok(pool) = &*POOL else { return Ok(true) };
     // Give each index a share of the pool so one large query cannot queue all its terms ahead of the others.
     let per_index = (LIMIT / fanout.max(1)).max(4);
     let work = searcher.segment_readers().iter().cartesian_product(&terms).take(LIMIT);
@@ -737,6 +758,8 @@ mod tests {
         let text = |query: &str| PredNode::Leaf(TextMatchPred { column: "body".into(), query: query.into() });
         for (query, expected, positions) in [
             (text("read deadlock"), 0, false),
+            (PredNode::Or(vec![text("read deadlock"), text("missing")]), 0, false),
+            (PredNode::And(vec![text("read"), PredNode::Or(vec![text("deadlock"), text("missing")])]), 0, false),
             (text("deadlock"), 1000, true),
             (PredNode::Or(vec![text("missing"), text("timeout")]), 1000, true),
             (text("loc"), 2000, false),

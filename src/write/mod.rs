@@ -2192,7 +2192,7 @@ impl BufferedWriteLayer {
             if confirmed {
                 self.write_post_flush_snapshot().await;
             }
-            return Ok(FlushStats::default());
+            return Ok(FlushStats { buckets_deferred: deferred, ..Default::default() });
         }
         groups.sort_by_key(|(c, _)| std::cmp::Reverse(c.combined.row_count));
 
@@ -2860,7 +2860,7 @@ impl BufferedWriteLayer {
         if already_drained && writes_quiesced && self.is_drained() {
             info!("Shutdown flush skipped: write-fenced layer is already fully drained");
         } else {
-            match tokio::time::timeout_at(flush_deadline, self.flush_buckets_where(|_| true)).await {
+            match tokio::time::timeout_at(flush_deadline, self.flush_all_now()).await {
                 Ok(Ok(stats)) => info!(
                     "Shutdown flush: {} bucket(s) flushed ({} rows), {} failed; remainder (if any) replays from WAL",
                     stats.buckets_flushed, stats.total_rows, stats.buckets_failed
@@ -2903,13 +2903,14 @@ impl BufferedWriteLayer {
     /// Force flush all buffered data to Delta immediately (coalesced, one
     /// commit per table, `flush_parallelism`-wide).
     pub async fn flush_all_now(&self) -> anyhow::Result<FlushStats> {
-        // "All" is a loop now that one commit is byte-capped. The bound is a
-        // backstop for a bucket the cap defers but a failure keeps restoring —
-        // progress normally empties `buckets_deferred` in a handful of rounds.
         let mut total = FlushStats::default();
         for _ in 0..1000 {
-            total = total.merge(self.flush_buckets_where(|_| true).await?);
-            if total.buckets_deferred == 0 {
+            let pass = self.flush_buckets_where(|_| true).await?;
+            // Only a byte-capped backlog needs another pass. A retry or an
+            // airborne commit must keep its WAL holds without a busy loop.
+            let more = pass.buckets_deferred > 0 && pass.buckets_flushed > 0;
+            total = total.merge(pass);
+            if !more {
                 break;
             }
         }
@@ -2967,7 +2968,7 @@ impl BufferedWriteLayer {
         if !self.wait_for_active_writes_until(deadline).await {
             anyhow::bail!("HANDOFF timed out waiting for admitted writers; write admission reopened");
         }
-        let stats = tokio::time::timeout_at(deadline, self.flush_buckets_where(|_| true))
+        let stats = tokio::time::timeout_at(deadline, self.flush_all_now())
             .await
             .map_err(|_| anyhow::anyhow!("HANDOFF flush exceeded four minutes; write admission reopened"))?
             .map_err(|e| e.context("HANDOFF flush failed; write admission reopened"))?;
@@ -5383,9 +5384,11 @@ mod tests {
     /// which is how 2026-09-23 spent three pressure waves serialized behind one
     /// slow commit. Under the cap the first cycle takes what fits and the next
     /// cycle takes the rest — two commits, both small enough to land.
+    #[test_case::test_case(false; "manual flush")]
+    #[test_case::test_case(true; "deployment handoff")]
     #[serial]
     #[tokio::test]
-    async fn a_fat_backlog_flushes_in_byte_bounded_commits() {
+    async fn a_fat_backlog_flushes_in_byte_bounded_commits(handoff: bool) {
         let (_dir, cfg, project, table) = test_ids_env("bc");
         let calls = Arc::new(AtomicU64::new(0));
         let seen = calls.clone();
@@ -5404,7 +5407,8 @@ mod tests {
             let batch = json_to_batch(vec![crate::support::test_helpers::test_span_ts("s", "n", &project, ts)]).unwrap();
             layer.insert(&project, &table, vec![batch]).await.unwrap();
         }
-        layer.flush_all_now().await.unwrap();
+        let stats = if handoff { layer.prepare_deploy_handoff().await } else { layer.flush_all_now().await }.unwrap();
+        assert_eq!((stats.buckets_flushed, stats.buckets_deferred), (2, 0));
         assert!(layer.is_empty(), "both buckets must drain");
         assert!(calls.load(Ordering::Relaxed) >= 2, "an over-cap backlog must split into more than one commit, got {}", calls.load(Ordering::Relaxed));
     }
@@ -5757,6 +5761,9 @@ mod tests {
         layer.insert(&healthy, &table, vec![create_test_batch(&healthy)]).await.unwrap();
         layer.flush_buckets_where(|_| true).await.unwrap();
         assert_eq!(rows_in(&layer, &healthy, &table), 0, "healthy topic drains during another topic's backoff");
+        let deferred = layer.flush_all_now().await.unwrap();
+        assert_eq!((deferred.buckets_flushed, deferred.buckets_deferred), (0, 1));
+        assert!(layer.prepare_deploy_handoff().await.is_err(), "pending retries cannot be handed off");
         layer.force_flush_current_buckets().await.unwrap();
         assert_eq!(attempts.load(Ordering::Relaxed), 1, "force-flush respects backoff too");
 

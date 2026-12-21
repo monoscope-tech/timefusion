@@ -6,7 +6,7 @@ use std::sync::{
 use arrow::{
     array::{Array, ArrayRef, BooleanArray, RecordBatch, TimestampMicrosecondArray, UInt32Array},
     compute::{concat, filter_record_batch},
-    datatypes::{DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit},
+    datatypes::{DataType, Field, FieldRef, Schema, SchemaRef},
     row::{RowConverter, SortField},
 };
 use dashmap::DashMap;
@@ -164,11 +164,13 @@ fn widen_schema_with_source(target_fields: &arrow::datatypes::Fields, source_fie
     Arc::new(Schema::new(widened_fields))
 }
 
+fn timestamps(batch: &RecordBatch) -> Option<&TimestampMicrosecondArray> {
+    batch.column_by_name("timestamp")?.as_any().downcast_ref()
+}
+
 /// (min, max) of the batch's `timestamp` column, if present.
 pub fn batch_timestamp_range(batch: &RecordBatch) -> Option<(i64, i64)> {
-    let schema = batch.schema();
-    let ts_idx = schema.fields().iter().position(|f| f.name() == "timestamp" && matches!(f.data_type(), DataType::Timestamp(TimeUnit::Microsecond, _)))?;
-    let ts_array = batch.column(ts_idx).as_any().downcast_ref::<TimestampMicrosecondArray>()?;
+    let ts_array = timestamps(batch)?;
     Some((arrow::compute::min(ts_array)?, arrow::compute::max(ts_array)?))
 }
 
@@ -1216,10 +1218,24 @@ impl MemBuffer {
     }
 
     /// Any buffered rows whose timestamps could fall in `[lo, hi]`?
-    /// Bucket-granular, so it may report `true` when no row actually falls
-    /// inside — the safe direction for callers gating exact-count shortcuts.
     pub fn has_rows_in_range(&self, project_id: &str, table_name: &str, lo: i64, hi: i64) -> bool {
-        self.get_table(project_id, table_name).is_some_and(|t| t.buckets.iter().any(|b| Self::live_in_range(b.value(), lo, hi)))
+        let Some(table) = self.get_table(project_id, table_name) else { return false };
+        let mut columns = Vec::new();
+        for b in table.buckets.iter().filter(|b| Self::live_in_range(b, lo, hi)) {
+            // Only a bucket straddling both bounds can hide a gap. Scan outside the write lock.
+            if b.row_min_ts.load(Ordering::Relaxed) >= lo || b.row_max_ts.load(Ordering::Relaxed) <= hi {
+                return true;
+            }
+            let Some(batches) = b.batches.try_lock() else { return true };
+            if batches.is_empty() {
+                return true;
+            }
+            for batch in batches.iter() {
+                let Some(ts) = timestamps(batch) else { return true };
+                columns.push(ts.clone());
+            }
+        }
+        columns.iter().any(|ts| ts.null_count() > 0 || ts.values().iter().any(|v| (lo..=hi).contains(v)))
     }
 
     /// A bucket still holding rows whose span can reach `[lo, hi]`.
@@ -2761,6 +2777,9 @@ mod tests {
 
         let buffer = MemBuffer::new();
         buffer.insert_with_hold("p", "otel_logs_and_spans", batch, lo, None).expect("insert");
+        let buffered = |from, to| buffer.has_rows_in_range("p", "otel_logs_and_spans", from, to);
+        assert!(buffered(mid, mid));
+        assert!(!buffered(lo + 1, mid - 1), "late arrivals can straddle an empty hour");
         let table = buffer.tables.get(&table_key("p", "otel_logs_and_spans")).expect("table");
         let bucket = table.buckets.iter().next().expect("one bucket");
 
@@ -2773,6 +2792,8 @@ mod tests {
             "a lower bound above the first row must not prune a bucket still holding later rows"
         );
         assert!(!bucket_overlaps_range(bucket.value(), &(Some(hi + 1), None)), "a bound above every row must still prune");
+        let _writer = bucket.batches.lock();
+        assert!(buffered(lo + 1, mid - 1), "a busy writer must defer maintenance");
     }
 
     /// The same row plus one EXTRA nullable column, which `insert_batch`
