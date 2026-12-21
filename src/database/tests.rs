@@ -2769,7 +2769,7 @@ async fn staged_but_uncommitted_rollup(label: &str) -> Result<KilledUnit> {
     db.insert_records_batch(&project, "otel_logs_and_spans", vec![json_to_batch(rows)?], true, None).await?;
     let checkpoints = db.task_journal_group_commit.offered();
     db.run_unit_once("otel_logs_and_spans", &project, day, crate::maintenance_coordinator::Operation::BaseRollup, 24, 0, None).await?;
-    assert_eq!(db.task_journal_group_commit.offered() - checkpoints, 1, "a fresh publication must join the shared checkpoint barrier");
+    assert_eq!(db.task_journal_group_commit.offered() - checkpoints, 2, "preflight and publication must both join the shared checkpoint barrier");
     let tier = rollup_tier(false);
     let (key, publication) = db
         .journal()
