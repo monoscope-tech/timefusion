@@ -116,6 +116,7 @@ parquet-variant = "59"
 # (RFC 9535), which cannot parse the PG dialect (`? (@ ..)`, like_regex, etc.).
 sql-json-path = "0.2"
 base64 = "0.22"
+sha2 = "0.10"
 aes-gcm = "0.10"
 tantivy = "0.22"
 tantivy-common = "0.7"

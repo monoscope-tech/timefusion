@@ -4784,6 +4784,93 @@ async fn reconcile_rearms_only_the_cells_a_late_row_flush_touched() -> Result<()
     Ok(())
 }
 
+#[tokio::test]
+async fn recovery_keeps_original_versions_and_rejects_replay() -> Result<()> {
+    use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use object_store::ObjectStoreExt;
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir()?;
+    let cfg = test_config_with("recovery-positions", |cfg| cfg.core.timefusion_data_dir = dir.path().to_path_buf());
+    let layer = Arc::new(test_layer(cfg.clone())?);
+    let db = Database::with_config(cfg).await?.with_buffered_layer(layer.clone());
+    db.cancel_maintenance();
+    let project = "repair";
+    let table = "otel_logs_and_spans";
+    let ts = Utc::now().timestamp_micros();
+    let day = chrono::DateTime::from_timestamp_micros(ts).unwrap().date_naive();
+    let spans = |p, ids: &[&str]| {
+        json_to_batch(
+            ids.iter()
+                .map(|id| {
+                    let mut row = test_span_ts(id, "op", p, ts);
+                    row["deleted"] = serde_json::json!(*id == "removed");
+                    row
+                })
+                .collect(),
+        )
+    };
+    db.insert_records_batch("fixture", table, vec![spans("fixture", &["a", "b", "removed"])?], true, None).await?;
+    insert_a_span(&db, project, "untouched", ts).await?;
+    let handle = db.get_or_create_unified_table(table).await?;
+    let files = || async { Ok::<_, anyhow::Error>(handle.read().await.snapshot()?.log_data().iter().map(|f| maintain::add_action(&f)).collect_vec()) };
+    let store = handle.read().await.log_store().object_store(None);
+    let read = |bytes| -> Result<RecordBatch> { Ok(ParquetRecordBatchReaderBuilder::try_new(bytes)?.build()?.next().unwrap()?) };
+    let before = files().await?;
+    let original = before.iter().find(|f| f.path.starts_with("project_id=fixture/")).unwrap();
+    let live = before.iter().find(|f| f.path.starts_with("project_id=repair/")).unwrap();
+    let bytes = store.get(&deltalake::Path::from(original.path.clone())).await?.bytes().await?;
+    let raw = read(bytes.clone())?;
+    let path = deltalake::Path::from(format!("project_id={project}/date={day}/historical.parquet"));
+    store.put(&path, bytes.clone().into()).await?;
+    let position = |id: &str| (0..3).find(|&i| array_get_str(raw.column_by_name("id").unwrap().as_ref(), i) == id).unwrap();
+    let request = |selections: &[(&str, Vec<usize>)]| {
+        let sources = selections
+            .iter()
+            .map(|(file, positions)| {
+                serde_json::json!({
+                    "file":file, "positions":positions, "size":bytes.len(),"sha256":hex::encode(Sha256::digest(&bytes))
+                })
+            })
+            .collect_vec();
+        serde_json::from_value(serde_json::json!({
+            "project":project,"day":day,"sources":sources,"lo":ts,"hi":ts,"expires":Utc::now().timestamp()+120,
+            "live":[[live.path.rsplit('/').next().unwrap(),live.size]]
+        }))
+    };
+    let single = |positions| request(&[("historical.parquet", positions)]);
+    assert_eq!(db.recover_spans("unapproved").await.unwrap_err().to_string(), "unapproved recovery");
+    let pos = position("b");
+    for (invalid, reason) in [(vec![pos, pos], "invalid positions"), (vec![position("removed")], "deleted record"), (vec![3], "invalid positions")] {
+        assert_eq!(db.restore_rows(single(invalid)?).await.unwrap_err().to_string(), reason);
+    }
+    let mut different = bytes.to_vec();
+    different[0] ^= 1;
+    store.put(&path, different.into()).await?;
+    assert_eq!(db.restore_rows(single(vec![pos])?).await.unwrap_err().to_string(), "source changed");
+    store.put(&path, bytes.clone().into()).await?;
+    let other = deltalake::Path::from(format!("project_id={project}/date={day}/second.parquet"));
+    store.put(&other, bytes.clone().into()).await?;
+    let both = |second| request(&[("historical.parquet", vec![pos]), ("second.parquet", vec![position(second)])]);
+    assert_eq!(db.restore_rows(both("removed")?).await.unwrap_err().to_string(), "deleted record");
+    assert_eq!(files().await?.len(), before.len());
+    assert_eq!(db.restore_rows(both("a")?).await?, 2);
+    assert!(db.restore_rows(single(vec![pos])?).await.unwrap_err().to_string().contains("changed recovery scope"));
+    let after = files().await?;
+    assert_eq!(after.len(), before.len() + 1);
+    let added = after.iter().find(|a| !before.iter().any(|b| a.path == b.path)).unwrap();
+    assert!(added.path.starts_with(&format!("project_id={project}/date={day}/")));
+    let actual = read(store.get(&deltalake::Path::from(added.path.clone())).await?.bytes().await?)?;
+    assert_eq!(actual.num_rows(), 2);
+    for id in ["a", "b"] {
+        let idx = (0..2).find(|&i| array_get_str(actual.column_by_name("id").unwrap().as_ref(), i) == id).unwrap();
+        assert_eq!(actual.slice(idx, 1), raw.slice(position(id), 1));
+    }
+    layer.insert(project, table, vec![spans(project, &["newer"])?]).await?;
+    assert_eq!(db.restore_rows(single(vec![pos])?).await.unwrap_err().to_string(), "overlapping buffered rows");
+    Ok(())
+}
+
 /// A self-authored DV-dedup commit must re-mint NEITHER Dedup NOR Rollup.
 ///
 /// DV-dedup carries `data_change=true` (it masks rows), so without the tag reconcile
