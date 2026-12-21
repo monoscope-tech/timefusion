@@ -1580,7 +1580,7 @@ pub enum PredsQuery {
 /// imply substring presence).
 pub fn build_node_query(index: &Index, node: &PredNode) -> Result<PredsQuery> {
     let q: Box<dyn Query> = match node {
-        PredNode::Leaf(p) => {
+        PredNode::Leaf(p) | PredNode::Literal(p) => {
             let schema = index.schema();
             let Some(field) = crate::tantivy::resolve_field(&schema, &p.column) else {
                 return Ok(PredsQuery::MissingField);
@@ -1595,7 +1595,7 @@ pub fn build_node_query(index: &Index, node: &PredNode) -> Result<PredsQuery> {
                 // that a conjunction of whole terms would UNDER-match, so those
                 // keep the parser.
                 Some(tok) if super::is_ngram3_family(tok) || !p.query.ends_with('*') => {
-                    analyzed_conjunction_query(index, field, tok, &p.query, phrase_queries_enabled())?
+                    analyzed_conjunction_query(index, field, tok, &p.query, phrase_queries_enabled(), matches!(node, PredNode::Literal(_)))?
                 }
                 // A raw value is ONE term, so a prefix is a walk of the term dictionary. The
                 // parser's prefix query matched nothing on raw fields, and the prefilter then
@@ -1647,12 +1647,12 @@ fn phrase_queries_enabled() -> bool {
 /// A conjunction over-selects relative to a phrase query, which is always sound
 /// for a prefilter. A word too short to produce a token is dropped (broadens);
 /// a literal yielding no token at all errors out into a full scan.
-fn analyzed_conjunction_query(index: &Index, field: Field, tokenizer: &str, query: &str, phrases: bool) -> Result<Box<dyn Query>> {
+fn analyzed_conjunction_query(index: &Index, field: Field, tokenizer: &str, query: &str, phrases: bool, contiguous: bool) -> Result<Box<dyn Query>> {
     let mut analyzer = index.tokenizers().get(tokenizer).ok_or_else(|| anyhow!("tokenizer {tokenizer} not registered"))?;
-    // ngram3 requires each whitespace-separated word independently. The others
-    // must see the WHOLE literal: `default` splits it itself and `raw` indexes
-    // the value as one token, so pre-splitting would under-match.
-    let words: Vec<&str> = if super::is_ngram3_family(tokenizer) { query.split_whitespace().collect() } else { vec![query] };
+    let phrase = phrases && tokenizer == super::NGRAM3P_TOKENIZER;
+    // Only word searches split. A positional literal also indexes grams across spaces.
+    let split = super::is_ngram3_family(tokenizer) && !(phrase && contiguous);
+    let words: Vec<&str> = if split { query.split_whitespace().collect() } else { vec![query] };
     // Plan-time classification appends `*` for `LIKE 'foo%'`; on a 3-gram
     // field prefix ⊆ substring, so dropping the marker keeps the prefilter a
     // superset. (Non-ngram3 `*` queries never reach here — see the caller.)
@@ -1664,7 +1664,6 @@ fn analyzed_conjunction_query(index: &Index, field: Field, tokenizer: &str, quer
     let term = |t: Term| Box::new(TermQuery::new(t, IndexRecordOption::Basic)) as Box<dyn Query>;
     // Positional grams make each word one phrase: its grams at their own offsets, i.e. the word
     // as a substring of one indexed value.
-    let phrase = phrases && tokenizer == super::NGRAM3P_TOKENIZER;
     let clauses: Vec<(Occur, Box<dyn Query>)> = if phrase {
         words
             .iter()
@@ -1918,8 +1917,22 @@ mod reader_tests {
     /// treat as "no prefilter available, scan everything".
     fn hit_ids_on(column: &str, query: &str) -> std::result::Result<String, String> {
         let node = PredNode::Leaf(TextMatchPred { column: column.into(), query: query.into() });
-        let PredsQuery::Query(q) = build_node_query(&NGRAM_INDEX, &node).map_err(|e| e.to_string())? else { panic!("field must exist") };
+        hit_ids(&node)
+    }
+
+    fn hit_ids(node: &PredNode) -> std::result::Result<String, String> {
+        let PredsQuery::Query(q) = build_node_query(&NGRAM_INDEX, node).map_err(|e| e.to_string())? else { panic!("field must exist") };
         Ok(query_index(&NGRAM_INDEX, &*q, None).map_err(|e| e.to_string())?.into_iter().map(|h| h.id).sorted().join(","))
+    }
+
+    #[test_case("dlo xx" => "" ; "a short trailing word can rule out every candidate")]
+    #[test_case("DEADLO th" => "id4" ; "literal spaces preserve adjacency")]
+    #[test_case("deadlo[^[:alnum:]]+lock" => "id4,id5" ; "separator patterns still use the broad word conjunction")]
+    fn routed_regex_hits(pattern: &str) -> String {
+        use datafusion::prelude::{col, lit};
+        let hint = datafusion::logical_expr::ScalarUDF::from(crate::tantivy::udf::RoutingHintUdf::default());
+        let expr = hint.call(vec![col("body"), lit(pattern), lit("regex")]);
+        hit_ids(&crate::tantivy::udf::collect_text_match_tree(&[expr]).expect("routed")).expect("search")
     }
 
     // `body` (ngram3): query-grammar chars in routed substrings must still hit,
@@ -1968,7 +1981,8 @@ mod reader_tests {
         let hits = |column: &str| {
             let field = NGRAM_INDEX.schema().get_field(column).expect("field");
             let FieldType::Str(o) = NGRAM_INDEX.schema().get_field_entry(field).field_type().clone() else { panic!("text field") };
-            let q = analyzed_conjunction_query(&NGRAM_INDEX, field, o.get_indexing_options().expect("indexed").tokenizer(), query, false).expect("query");
+            let q =
+                analyzed_conjunction_query(&NGRAM_INDEX, field, o.get_indexing_options().expect("indexed").tokenizer(), query, false, false).expect("query");
             query_index(&NGRAM_INDEX, &*q, None).expect("search").into_iter().map(|h| h.id).sorted().join(",")
         };
         assert_eq!(hits("body"), hits("legacy"), "{query}");

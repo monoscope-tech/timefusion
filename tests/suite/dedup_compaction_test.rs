@@ -1542,11 +1542,8 @@ async fn compact_dedup_merge_collapses_versions_and_retains_tombstones() -> Resu
     Ok(())
 }
 
-/// A CERTIFIED Delta partition plus fresher MemBuffer rows for the same date,
-/// queried without projecting a dedup key or the tombstone marker. `pre_skip_dedup`
-/// drops the dedup keys from the scan projection while the mem ∪ delta union path
-/// never grants `skip_dedup`, so a `DedupExec` could be built over a scan that no
-/// longer carries `id` (`Internal error: DedupExec key 'id' not in input schema`).
+/// A certified date can still have a newer buffered version. That union needs
+/// the keys and tombstone even when the caller only projects the name.
 #[serial]
 #[tokio::test]
 async fn a_certified_partition_with_buffered_rows_still_answers_without_the_keys_projected() -> Result<()> {
@@ -1569,10 +1566,6 @@ async fn a_certified_partition_with_buffered_rows_still_answers_without_the_keys
     write_to(&db, "otel_logs_and_spans", &project_id, vec![test_span_ts("buffered", "mem", &project_id, ts + 1)], false).await?;
 
     let ctx = ctx_for(&db)?;
-    // Warm the fast-resolve cache: `pre_skip_dedup` reads it, and a cold cache
-    // leaves the skip off entirely.
-    let _ = ctx.sql(&format!("SELECT id FROM otel_logs_and_spans WHERE project_id = '{project_id}'")).await?.collect().await?;
-
     // `name` is neither a dedup key (timestamp, id) nor the tombstone marker.
     let sql = format!("SELECT name FROM otel_logs_and_spans WHERE project_id = '{project_id}' AND timestamp >= '{lo}' AND timestamp <= '{hi}'");
     let batches = ctx.sql(&sql).await?.collect().await?;
@@ -2452,9 +2445,6 @@ async fn dedup_skip_parity_arm(
     // refuses before consulting any certification.
     let hi = ts + if churn > 0 { CHURN_OFFSET + (CHURN_KEY_BASE + churn) as i64 + 1 } else { (duplicated + unique) as i64 + 1 };
     let sql = window_select("id", &project_id, ts - 1, hi);
-    // Warm the fast-resolve cache: `pre_skip_dedup` consults `try_fast_resolve`
-    // and a miss declines outright, so a cold first query never reaches the skip.
-    db.query_delta_only(&sql).await?;
     let before: Vec<_> = metrics.iter().map(|metric| counter_value(metric)).collect();
     let rows = delta_row_count(&db, &sql).await? as i64;
     Ok((rows, metrics.iter().zip(before).map(|(metric, before)| counter_value(metric) - before).collect()))
@@ -2806,7 +2796,6 @@ async fn a_certification_survives_a_restart_and_still_grants_the_skip() -> Resul
     // A brand-new Database over the same data dir — a deploy, in miniature. Its
     // `dedup_clean_fp` starts empty and is filled only from what was persisted.
     let db = Arc::new(Database::with_config(cfg).await?);
-    db.query_delta_only(&sql).await?; // warm `try_fast_resolve`; cold it declines as Unresolved
     let before = counter_value(scan_metric_names::DEDUP_SKIPPED);
     db.query_delta_only(&sql).await?;
     assert_eq!(counter_value(scan_metric_names::DEDUP_SKIPPED) - before, 1, "the reloaded certification must grant the skip; a fresh process swept nothing");
@@ -3126,13 +3115,18 @@ async fn per_date_dedup_skip_matches_the_all_or_nothing_result() -> Result<()> {
         sweep_once(&db).await?;
         db.insert_records_batch(&project_id, "otel_logs_and_spans", vec![row("older_key", older_ts, "final")?], true, None).await?;
 
+        let future_ts = noon_days_ago(-1);
+        for tag in ["original", "future"] {
+            db.insert_records_batch(&project_id, "otel_logs_and_spans", vec![row("future_key", future_ts, tag)?], true, None).await?;
+        }
         let sql = format!(
-            "SELECT array_element(hashes, 1) AS tag FROM otel_logs_and_spans WHERE project_id = '{project_id}' \
-             AND timestamp >= to_timestamp_micros({lo}) AND timestamp <= to_timestamp_micros({hi}) ORDER BY tag",
-            lo = older_ts - 1,
-            hi = recent_ts + 1,
+            "SELECT array_element(hashes, 1) AS tag FROM otel_logs_and_spans WHERE project_id = '{project_id}' AND timestamp >= to_timestamp_micros({})",
+            older_ts - 1
         );
-        let mut rows = col0_strings(&db.query_delta_only(&sql).await?);
+        let mut open = col0_strings(&db.query_delta_only(&sql).await?);
+        open.sort();
+        assert_eq!(open, ["final", "future", "updated"], "an open window must still dedup future versions");
+        let mut rows = col0_strings(&db.query_delta_only(&format!("{sql} AND timestamp <= to_timestamp_micros({})", recent_ts + 1)).await?);
         rows.sort();
         Ok::<Vec<String>, anyhow::Error>(rows)
     };
@@ -3151,11 +3145,13 @@ async fn per_date_dedup_skip_matches_the_all_or_nothing_result() -> Result<()> {
 /// every sealed day too (shipbubble's 7-day status chart, 21-90 s vs 0.5 s without today).
 /// A certified date may skip only while nothing buffered can be a newer version of one of
 /// its keys; a late version still in MemBuffer must keep its date deduped.
-#[test_case(false ; "only today is buffered: the certified date skips")]
-#[test_case(true ; "a newer version of the certified date's key is buffered: it still dedups")]
+#[test_case(false, true ; "only today is buffered: the certified date skips")]
+#[test_case(true, true ; "a newer version of the certified date's key is buffered: it still dedups")]
+#[test_case(false, false ; "an open upper bound includes all stored dates")]
+#[test_case(true, false ; "an open upper bound includes late versions")]
 #[serial]
 #[tokio::test]
-async fn per_date_skip_with_a_mem_leg_never_skips_a_buffered_version(late_version: bool) -> Result<()> {
+async fn per_date_skip_with_a_mem_leg_never_skips_a_buffered_version(late_version: bool, bounded: bool) -> Result<()> {
     let (today_ts, older_ts) = (noon_days_ago(0), noon_days_ago(3));
     let run = |per_date: bool| async move {
         let cfg = tuned_cfg(&format!("per_date_mem_{per_date}_{late_version}"), |c| {
@@ -3186,13 +3182,17 @@ async fn per_date_skip_with_a_mem_leg_never_skips_a_buffered_version(late_versio
         }
         let mut ctx = Arc::clone(&db).create_session_context();
         db.setup_session_context(&mut ctx)?;
+        let upper = if bounded { format!(" AND timestamp <= to_timestamp_micros({})", today_ts + 1) } else { String::new() };
         let sql = format!(
             "SELECT array_element(hashes, 1) AS tag FROM otel_logs_and_spans WHERE project_id = '{project_id}' \
-             AND timestamp >= to_timestamp_micros({}) AND timestamp <= to_timestamp_micros({})",
-            older_ts - 1,
-            today_ts + 1
+             AND timestamp >= to_timestamp_micros({}){upper}",
+            older_ts - 1
         );
         let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+        if per_date && !late_version {
+            let delta = find_node(&plan, "DeltaScanExec").expect("certified date");
+            assert!(delta.schema().field_with_name("id").is_err(), "certified reads need no row IDs: {}", rendered(&plan));
+        }
         let mut tags = col0_strings(&datafusion::physical_plan::collect(plan.clone(), ctx.task_ctx()).await?);
         tags.sort();
         let deduped = find_node(&plan, "DedupExec").and_then(|dedup| dedup.metrics()?.sum_by_name("input_rows")).map(|rows| rows.as_usize());

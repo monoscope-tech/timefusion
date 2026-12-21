@@ -21,6 +21,9 @@ pub(crate) enum TaskSelection<'a> {
     Exact(&'a crate::maintenance_coordinator::TaskKey),
 }
 
+type CoordinatorClaim =
+    (crate::maintenance_coordinator::MaintenanceTask, Option<tokio::sync::OwnedSemaphorePermit>, Option<crate::maintenance_coordinator::AdmissionPermit>);
+
 impl TaskSelection<'_> {
     fn operation(self) -> crate::maintenance_coordinator::Operation {
         match self {
@@ -1328,6 +1331,16 @@ impl Database {
         std::time::Duration::from_secs(5)
     }
 
+    /// Even a unit that fits needs its footprint for a later timeout split.
+    fn checkpoint_preflight(
+        &self, key: &crate::maintenance_coordinator::TaskKey, input: crate::maintenance_coordinator::InputFootprint, bytes: u64,
+    ) -> Result<()> {
+        if self.journal().record_preflight(key, Some(input), bytes) {
+            self.checkpoint_task_journal()?;
+        }
+        Ok(())
+    }
+
     /// Push a coordinator task's next attempt out by `delay`, journaled and checkpointed.
     fn retry_task(&self, key: &crate::maintenance_coordinator::TaskKey, reason: String, delay: std::time::Duration) -> Result<()> {
         let delay_micros = i64::try_from(delay.as_micros()).unwrap_or(i64::MAX);
@@ -1337,7 +1350,8 @@ impl Database {
         // can never be admitted would loop forever without reaching bisection.
         let attempts = journal.attempts(key);
         journal.retry_or_split(key, reason, crate::support::now_micros().saturating_add(delay_micros), attempts);
-        journal.checkpoint()
+        drop(journal);
+        self.checkpoint_task_journal()
     }
 
     /// The partition fingerprint the ticket re-check compares against
@@ -1991,6 +2005,7 @@ impl Database {
                 built_micros: None,
                 built: None,
                 rank_cache: Default::default(),
+                refused_state_bytes: 0,
             };
             let mut partitions: HashMap<(String, chrono::NaiveDate), Vec<TailAdd>> = HashMap::new();
             {
@@ -2784,16 +2799,17 @@ impl Database {
     /// Claim one unit, bounding how many quarantined units run at once. The permit
     /// is taken BEFORE the claim (quarantine is only knowable once selected) and
     /// released again when the claim turns out to be ordinary work.
-    fn claim_coordinator_task(
-        &self, selection: TaskSelection<'_>,
-    ) -> Option<(crate::maintenance_coordinator::MaintenanceTask, Option<tokio::sync::OwnedSemaphorePermit>)> {
-        use crate::maintenance_coordinator::{AdmissionLane, Operation};
-        let budget = match selection {
-            TaskSelection::Next(Operation::BaseRollup | Operation::DerivedRollup) => self.maintenance_admission.claim_budget(AdmissionLane::Rollup),
-            TaskSelection::Next(_) => self.maintenance_admission.claim_budget(AdmissionLane::Other),
-            TaskSelection::Exact(_) => u32::MAX,
+    fn claim_coordinator_task(&self, selection: TaskSelection<'_>) -> Option<CoordinatorClaim> {
+        use crate::maintenance_coordinator::{AdmissionLane, ClaimBudget, Operation};
+        let (budget, cpu) = match selection {
+            TaskSelection::Next(Operation::BaseRollup | Operation::DerivedRollup) => {
+                let (cpu, budget) = self.maintenance_admission.plan_rollup()?;
+                (budget, Some(cpu))
+            }
+            TaskSelection::Next(_) => (ClaimBudget::cpu(self.maintenance_admission.claim_budget(AdmissionLane::Other)), None),
+            TaskSelection::Exact(_) => (ClaimBudget::cpu(u32::MAX), None),
         };
-        if budget == 0 {
+        if budget.cpu == 0 {
             return None;
         }
         let permit = Arc::clone(&self.maintenance_quarantine_slots).try_acquire_owned().ok();
@@ -2810,7 +2826,7 @@ impl Database {
             let mut journal = self.journal();
             let now = crate::support::now_micros();
             match selection {
-                TaskSelection::Next(operation) => journal.claim_next_with_cpu(operation, now, permit.is_some(), budget),
+                TaskSelection::Next(operation) => journal.claim_next_with_budget(operation, now, permit.is_some(), budget),
                 TaskSelection::Exact(key) => journal.claim_exact(key, now, permit.is_some()),
             }?
         };
@@ -2818,7 +2834,7 @@ impl Database {
         // check now, before this one waits on storage.
         self.maintenance_work.notify_one();
         let quarantined = crate::maintenance_coordinator::TaskJournal::is_quarantined(&task);
-        Some((task, permit.filter(|_| quarantined)))
+        Some((task, permit.filter(|_| quarantined), cpu))
     }
 
     fn log_task_started(&self, task: &crate::maintenance_coordinator::MaintenanceTask) {
@@ -2839,7 +2855,7 @@ impl Database {
     async fn run_coordinator_dedup_selected(&self, selection: TaskSelection<'_>) -> Result<bool> {
         use crate::maintenance_coordinator::{MAX_DECODED_BYTES, Resources};
 
-        let Some((task, _quarantine_slot)) = self.claim_coordinator_task(selection) else { return Ok(false) };
+        let Some((task, _quarantine_slot, _)) = self.claim_coordinator_task(selection) else { return Ok(false) };
         let key = task.key.clone();
         self.log_task_started(&task);
         let _lease = crate::maintenance_coordinator::TaskLease::new(Arc::clone(&self.maintenance_tasks), key.clone(), (*self.maintenance_shutdown).clone());
@@ -2906,11 +2922,7 @@ impl Database {
                 })
         };
         let input_footprint = crate::maintenance_coordinator::InputFootprint::new(selected_paths, whole_file_bytes);
-        // Before the split test: a unit that FITS still needs this, since a later
-        // timeout bisect knows only the key.
-        if self.journal().record_preflight(&key, Some(input_footprint), estimated_bytes) {
-            self.journal().checkpoint()?;
-        }
+        self.checkpoint_preflight(&key, input_footprint, estimated_bytes)?;
         if estimated_bytes > MAX_DECODED_BYTES && key.slice.width() > crate::maintenance_coordinator::MIN_SLICE_MICROS {
             let mut journal = self.journal();
             if journal.split_time_task(&key, estimated_bytes, Some(input_footprint), &[]) {
@@ -3095,7 +3107,7 @@ impl Database {
             sync::atomic::Ordering::Relaxed,
         };
 
-        let Some((task, _quarantine_slot)) = self.claim_coordinator_task(selection) else { return Ok(false) };
+        let Some((task, _quarantine_slot, cpu)) = self.claim_coordinator_task(selection) else { return Ok(false) };
         let key = task.key.clone();
         self.log_task_started(&task);
         let lease = crate::maintenance_coordinator::TaskLease::new(Arc::clone(&self.maintenance_tasks), key.clone(), (*self.maintenance_shutdown).clone());
@@ -3302,11 +3314,7 @@ impl Database {
             )
         };
         let input_footprint = crate::maintenance_coordinator::InputFootprint::new(&selected, whole_file_bytes);
-        // Record on every claim, not only when this one splits, or a timeout bisect
-        // mints footprint-less children.
-        if self.journal().record_preflight(&key, Some(input_footprint), estimated_bytes) {
-            self.journal().checkpoint()?;
-        }
+        self.checkpoint_preflight(&key, input_footprint, estimated_bytes)?;
         if skipped_tag_project + skipped_tag_range > 0 {
             let stats = crate::observability::maintenance_stats();
             stats.rollup_base_file_skipped_tag_project.fetch_add(skipped_tag_project, Relaxed);
@@ -3499,7 +3507,7 @@ impl Database {
         let per_shard_bytes = estimated_bytes.div_ceil(hash_shards).max(1);
         let now = crate::support::now_micros();
         let (_permit, _whale) = match self.maintenance_admission.acquire(
-            Resources { cpu: 1, decoded_bytes: per_shard_bytes, state_bytes, object_reads: 1, object_writes: 1 },
+            Resources { cpu: u32::from(cpu.is_none()), decoded_bytes: per_shard_bytes, state_bytes, object_reads: 1, object_writes: 1 },
             crate::maintenance_coordinator::AdmissionLane::Rollup,
             self.admission_memory(),
             Some(crate::maintenance_coordinator::StateRequester::for_task(&key, now)),
@@ -3517,6 +3525,9 @@ impl Database {
             // Transient, never "too big to admit": the shard count above was chosen so
             // `per_shard_bytes <= MAX_DECODED_BYTES`, and state clamps to its capacity.
             Err(refused) => {
+                if refused.state_limited() {
+                    self.journal().note_state_refusal(&key, state_bytes);
+                }
                 if crate::observability::sample_rollup_miss("rollup_state_refused") {
                     let used = self.maintenance_admission.utilization().state_bytes;
                     info!(table = %key.physical_table, project_id = %key.project_id, slice_start = key.slice.start_micros, slice_end = key.slice.end_micros,
@@ -4507,7 +4518,7 @@ impl Database {
                 }
             }
         }));
-        let Some((task, _quarantine_slot)) = self.claim_coordinator_task(selection) else { return Ok(false) };
+        let Some((task, _quarantine_slot, _)) = self.claim_coordinator_task(selection) else { return Ok(false) };
         note(1);
         let key = task.key.clone();
         self.log_task_started(&task);
@@ -7191,6 +7202,23 @@ impl Database {
 
     pub(crate) fn logical_count_partition_snapshot(table: &DeltaTable, project_id: &str, date: &str) -> Result<(u64, crate::read::CountFiles)> {
         Self::count_partition(Self::files_by_date(table)?.get(date).map(|(_, live)| live.clone()).unwrap_or_default(), project_id, date)
+    }
+
+    /// Close an open upper bound only for certification on this locked snapshot.
+    /// Wall time would miss future-dated versions. The actual scan keeps its filters.
+    pub(super) fn certification_window(table: &DeltaTable, window: Option<(i64, i64)>) -> Option<(i64, i64)> {
+        let Some((lo, i64::MAX)) = window else { return window };
+        let dates = Self::files_by_date(table).ok()?;
+        let mut files = 0;
+        let mut last = i64::MIN;
+        for (day, (uris, live)) in dates.iter() {
+            if uris.len() != live.len() {
+                return None;
+            }
+            files += live.len();
+            last = last.max(date_start_micros(day)?.checked_add(DAY_MICROS - 1)?);
+        }
+        (lo <= last && files == table.snapshot().ok()?.log_data().num_files()).then_some((lo, last))
     }
 
     /// Each `date=` partition's Parquet file URIs and live `(path, deletion vector)`s,
@@ -13970,6 +13998,15 @@ mod rollup_journal_persist_tests {
                 Ok(rollup)
             })
             .collect::<Result<Vec<_>>>()?;
+        let another = |project_id: &str| {
+            let key = TaskKey { project_id: project_id.into(), ..publications[0].key.clone() };
+            db.journal().enqueue(key.clone(), 0, 1, 0);
+            assert!(db.journal().mark_running(&key));
+            key
+        };
+        let retry = another("retry");
+        let price = another("price");
+        let input = crate::maintenance_coordinator::InputFootprint::new(["file"], 600_000);
         let before = db.task_journal_group_commit.counts();
         let offered = db.task_journal_group_commit.offered();
         let (started, ready) = std::sync::mpsc::sync_channel(1);
@@ -13978,8 +14015,8 @@ mod rollup_journal_persist_tests {
                 db.task_journal_group_commit.commit(|| -> Result<()> {
                     started.send(())?;
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                    while db.task_journal_group_commit.offered() < offered + 1 + publications.len() as u64 {
-                        anyhow::ensure!(std::time::Instant::now() < deadline, "publication completions did not join the shared checkpoint barrier");
+                    while db.task_journal_group_commit.offered() < offered + 3 + publications.len() as u64 {
+                        anyhow::ensure!(std::time::Instant::now() < deadline, "workers did not join the shared checkpoint barrier");
                         std::thread::yield_now();
                     }
                     assert_eq!(db.staged_intents().len(), publications.len(), "intents must survive until the publication checkpoint completes");
@@ -13989,16 +14026,22 @@ mod rollup_journal_persist_tests {
             });
             ready.recv_timeout(std::time::Duration::from_secs(10))?;
             let followers = publications.iter().map(|rollup| scope.spawn(|| db.publish_resumed_rollup(rollup, &rollup.key.project_id, 0))).collect::<Vec<_>>();
+            let retrying = scope.spawn(|| db.retry_task(&retry, "admission_busy:state".into(), db.admission_backoff_for(&retry)));
+            let planning = scope.spawn(|| db.checkpoint_preflight(&price, input, 600_000));
             leader.join().expect("checkpoint leader panicked")?;
+            retrying.join().expect("retry waiter panicked")?;
+            planning.join().expect("preflight waiter panicked")?;
             for follower in followers {
                 assert!(follower.join().expect("publication waiter panicked")?, "unchanged running tasks must publish");
             }
             Ok(())
         })?;
         let after = db.task_journal_group_commit.counts();
-        assert_eq!((after.0 - before.0, after.1 - before.1), (2, 2), "three queued publications must share the next checkpoint");
+        assert_eq!((after.0 - before.0, after.1 - before.1), (2, 4), "publications, retries and preflights share the next checkpoint");
         assert!(db.staged_intents().is_empty(), "durable publications retire their intents");
         let recovered = TaskJournal::load(&db.config.core.timefusion_data_dir)?;
+        assert_eq!(recovered.state(&retry), Some(crate::maintenance_coordinator::TaskState::Retry));
+        assert_eq!(recovered.task(&price).and_then(|task| task.input), Some(input));
         for rollup in publications {
             assert!(recovered.published_rollups(&rollup.key.source, &rollup.key.physical_table).contains(&(rollup.key, rollup.publication)));
         }
@@ -14175,7 +14218,8 @@ mod maintenance_teardown_tests {
     #[tokio::test]
     async fn maintenance_wakes_one_worker_then_passes_work_to_the_next() -> Result<()> {
         use crate::maintenance_coordinator::{Operation, TaskKey, TimeSlice};
-        let db = Database::with_config(TestConfigBuilder::new("wake-maintenance").build()).await?;
+        let mut db = Database::with_config(TestConfigBuilder::new("wake-maintenance").build()).await?;
+        db.maintenance_admission = crate::maintenance_coordinator::AdmissionController::new(1, 1 << 30, 2, 2);
         let (first, next) = (db.maintenance_work.notified(), db.maintenance_work.notified());
         tokio::pin!(first, next);
         assert!(futures::poll!(&mut first).is_pending() && futures::poll!(&mut next).is_pending());
@@ -14191,9 +14235,13 @@ mod maintenance_teardown_tests {
             slice: TimeSlice::new(0, 3_600_000_000)?,
             operation: Operation::BaseRollup,
         };
+        db.journal().enqueue(TaskKey { project_id: "q".into(), ..key.clone() }, 0, 1, 0);
         db.journal().enqueue(key, 0, 1, 0);
-        assert!(db.claim_coordinator_task(pick).is_some());
+        let first = db.claim_coordinator_task(pick).expect("one free CPU token");
         assert!(futures::poll!(&mut next).is_ready(), "pending work must not wait for a timer");
+        assert!(db.claim_coordinator_task(pick).is_none(), "two workers claimed the last CPU token");
+        drop(first);
+        assert!(db.claim_coordinator_task(pick).is_some(), "aborted planning must release the token");
         Ok(())
     }
 
