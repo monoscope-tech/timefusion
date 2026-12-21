@@ -737,18 +737,39 @@ async fn column_strings(db: &Arc<Database>, sql: &str) -> Result<Vec<String>> {
 }
 
 #[tokio::test]
-async fn version_winners_are_scoped_to_one_project() -> Result<()> {
-    let (db, a) = plain_db("project-winners").await?;
-    let b = new_project_id();
+async fn overlapping_version_appends_preserve_both_changes() -> Result<()> {
+    let (db, p) = buffered_db("mor-overlap").await?;
     let t = "mor_versioned";
     let ts = chrono::Utc::now().timestamp_micros();
-    for (p, value) in [(&a, "stale"), (&b, "other"), (&a, "latest")] {
-        write_to(&db, t, p, vec![mor_row("same", value, p, ts, None)], true).await?;
+    write_to(&db, t, &p, vec![mor_row("one", "base", &p, ts, None)], true).await?;
+    let ctx = ctx_for(&db)?;
+    let scope = format!("project_id = '{p}' AND id = 'one'");
+    let sql = format!("UPDATE {t} SET name = name || '!' WHERE {scope}");
+    let append = || async { ctx.sql(&sql).await?.collect().await };
+    tokio::try_join!(append(), append())?;
+    assert_eq!(column_strings(&db, &format!("SELECT name FROM {t} WHERE {scope}")).await?, ["base!!"]);
+    Ok(())
+}
+
+#[test_case::test_case(true ; "committed")]
+#[test_case::test_case(false ; "buffered and committed")]
+#[tokio::test]
+async fn version_winners_are_scoped_to_one_project(committed: bool) -> Result<()> {
+    let (db, a) = buffered_db("project-winners").await?;
+    let b = new_project_id();
+    let c = new_project_id();
+    let t = "mor_versioned";
+    let ts = chrono::Utc::now().timestamp_micros();
+    for (p, value, stored) in [(&a, "stale", true), (&b, "other", committed), (&a, "latest", committed), (&c, "outside", committed)] {
+        write_to(&db, t, p, vec![mor_row("same", value, p, ts, None)], stored).await?;
     }
-    let sql = format!("SELECT name FROM {t} WHERE project_id IN ('{a}','{b}') AND timestamp >= to_timestamp_micros({ts}) ORDER BY name");
-    assert_eq!(column_strings(&db, &sql).await?, ["latest", "other"]);
-    write_to(&db, t, &a, vec![mor_row("same", "gone", &a, ts, Some(true))], true).await?;
-    assert_eq!(column_strings(&db, &sql).await?, ["other"]);
+    let sql = |scope: &str| format!("SELECT name FROM {t} WHERE ({scope}) AND timestamp >= to_timestamp_micros({ts}) ORDER BY name");
+    let both = sql(&format!("project_id IN ('{a}','{b}','{a}')"));
+    assert_eq!(column_strings(&db, &both).await?, ["latest", "other"]);
+    assert_eq!(column_strings(&db, &sql(&format!("project_id = '{a}' OR project_id = '{b}'"))).await?, ["latest", "other"]);
+    assert_eq!(column_strings(&db, &sql(&format!("project_id = '{b}'"))).await?, ["other"]);
+    write_to(&db, t, &a, vec![mor_row("same", "gone", &a, ts, Some(true))], committed).await?;
+    assert_eq!(column_strings(&db, &both).await?, ["other"]);
     Ok(())
 }
 

@@ -192,8 +192,14 @@ impl ExprPlanner for VariantAwareExprPlanner {
         // `x #>> '{}'` is `x` rendered as text (a JSON string losing its quotes).
         if path_is_array && is_empty_path_array(&expr.right) {
             let base = unalias(&expr.left);
-            let json = if is_variant_column(&base, schema) { udf_call(variant_to_json_udf(), vec![base]) } else { base };
-            return Ok(PlannerResult::Planned(if is_long_arrow { udf_call(json_to_pg_text_udf(), vec![json]) } else { json }));
+            let result = if is_long_arrow {
+                udf_call(json_to_pg_text_udf(), vec![base])
+            } else if is_variant_column(&base, schema) {
+                udf_call(variant_to_json_udf(), vec![base])
+            } else {
+                base
+            };
+            return Ok(PlannerResult::Planned(result));
         }
 
         let (base_expr, prefix) = if path_is_array { (unalias(&expr.left), vec![]) } else { collect_arrow_chain(&expr.left) };
@@ -206,11 +212,9 @@ impl ExprPlanner for VariantAwareExprPlanner {
             return Ok(PlannerResult::Original(expr)); // Let JSON planner handle
         }
 
-        // `variant_get` cannot stringify numeric/boolean leaves. Compose through
-        // JSON text to preserve PostgreSQL `->>` semantics.
         let base_repr = expr_repr(&base_expr);
         let variant_leaf = variant_get_path(base_expr, &path_parts);
-        let result = if is_long_arrow { udf_call(json_to_pg_text_udf(), vec![udf_call(variant_to_json_udf(), vec![variant_leaf])]) } else { variant_leaf };
+        let result = if is_long_arrow { udf_call(json_to_pg_text_udf(), vec![variant_leaf]) } else { variant_leaf };
 
         let op_str = match (path_is_array, is_long_arrow) {
             (false, false) => "->",
@@ -406,33 +410,59 @@ fn path_repr(parts: &[PathComponent]) -> String {
 }
 
 udf_struct!(
-    /// `json_to_pg_text(utf8) → utf8`: convert JSON-encoded text to Postgres `->>` text.
-    ///
-    /// - JSON string `"Alice"` → `Alice` (parsed, so escape sequences resolve correctly)
-    /// - JSON null → SQL NULL
-    /// - JSON number / boolean → its literal text (`42`, `true`)
-    /// - JSON object / array → returned as-is (Postgres `->>` does the same)
+    /// PostgreSQL `->>` text for a Variant leaf or serialized JSON.
     JsonToPgTextUdf,
-    Signature::uniform(1, vec![DataType::Utf8, DataType::Utf8View, DataType::LargeUtf8], Volatility::Immutable)
+    Signature::user_defined(Volatility::Immutable)
 );
 
 impl ScalarUDFImpl for JsonToPgTextUdf {
     udf_boilerplate!("json_to_pg_text", DataType::Utf8);
+    fn coerce_types(&self, types: &[DataType]) -> datafusion::error::Result<Vec<DataType>> {
+        match types {
+            [t] if is_variant_type(t) => Ok(types.to_vec()),
+            [DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 | DataType::Null] => Ok(vec![DataType::Utf8]),
+            _ => datafusion::common::plan_err!("json_to_pg_text needs one Variant or JSON string"),
+        }
+    }
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> datafusion::error::Result<ColumnarValue> {
+        use datafusion::arrow::array::StringBuilder;
+        use parquet_variant_json::VariantToJson;
         let [arg] = args_n::<1>(&args.args, "json_to_pg_text", "")?;
         let arr = arg.to_array(args.number_rows)?;
-        // Cast once to Utf8 — collapses Utf8/Utf8View/LargeUtf8 to one concrete shape.
-        let utf8 = datafusion::arrow::compute::cast(&arr, &DataType::Utf8).map_err(arrow_err)?;
-        let strs: &StringArray = downcast(&utf8, "json_to_pg_text: cast to Utf8 failed")?;
-        let mut b = datafusion::arrow::array::StringBuilder::with_capacity(strs.len(), strs.value_data().len());
-        // Parse via serde_json so escape sequences resolve and shapes like '"a"+"b"'
-        // don't trigger naive unquoting. JSON null → SQL NULL; JSON string → its raw
-        // text; anything else → its JSON literal text (per PG ->>).
-        strs.iter().for_each(|opt| match opt.map(|s| (s, serde_json::from_str::<JsonValue>(s))) {
-            None | Some((_, Ok(JsonValue::Null))) => b.append_null(),
-            Some((_, Ok(JsonValue::String(inner)))) => b.append_value(&inner),
-            Some((s, _)) => b.append_value(s),
-        });
+        let mut b = StringBuilder::with_capacity(arr.len(), arr.len() * 16);
+        let append = |b: &mut StringBuilder, s: &str| {
+            if s.trim_start().starts_with('"')
+                && let Ok(text) = serde_json::from_str::<String>(s)
+            {
+                b.append_value(text);
+            } else {
+                b.append_value(s);
+            }
+        };
+        if is_variant_type(arr.data_type()) {
+            let mut json = Vec::new();
+            for value in parquet_variant_compute::VariantArray::try_new(arr.as_ref())?.iter() {
+                let Some(v) = value.filter(|v| !matches!(v, parquet_variant::Variant::Null)) else {
+                    b.append_null();
+                    continue;
+                };
+                if let Some(s) = v.as_string() {
+                    b.append_value(s);
+                } else {
+                    json.clear();
+                    v.to_json(&mut json)?;
+                    append(&mut b, std::str::from_utf8(&json).map_err(|e| DataFusionError::Execution(e.to_string()))?);
+                }
+            }
+        } else {
+            let strs: &StringArray = downcast(&arr, "json_to_pg_text: expected Utf8")?;
+            for s in strs {
+                match s {
+                    Some(v) if v.trim_matches([' ', '\n', '\r', '\t']) != "null" => append(&mut b, v),
+                    _ => b.append_null(),
+                }
+            }
+        }
         Ok(ColumnarValue::Array(Arc::new(b.finish())))
     }
 }

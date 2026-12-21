@@ -8969,6 +8969,31 @@ async fn packing_and_repair_hold_disjoint_pools_that_partition_the_light_share()
     Ok(())
 }
 
+#[tokio::test]
+async fn next_writer_sees_published_delta_version_before_taking_the_commit_lock() -> Result<()> {
+    let (db, _, p) = setup_test_database().await?;
+    let t = "otel_logs_and_spans";
+    let table = db.get_or_create_table(&p, t).await?;
+    let lock = db.commit_lock("other", t).await;
+    let batch = json_to_batch(vec![test_span("id", "span", &p)])?;
+    let old = table.read().await;
+    let version = old.version().unwrap();
+    let publish = async {
+        while table.try_read().is_ok() {
+            tokio::task::yield_now().await;
+        }
+        let serialized = lock.try_lock().is_err();
+        drop(old);
+        serialized
+    };
+    let write = db.insert_records_batch(&p, t, vec![batch], true, None);
+    let (result, serialized) = tokio::time::timeout(std::time::Duration::from_secs(30), async { tokio::join!(write, publish) }).await?;
+    result?;
+    assert_eq!(table.read().await.version(), Some(version + 1));
+    assert!(serialized, "a queued writer could start from the previous snapshot");
+    Ok(())
+}
+
 /// The Delta commit lock must be per physical table, not process-wide, or flush commits to
 /// independent tables needlessly serialize. Two default projects share the unified table's
 /// single log → one lock; commit and DML locks are distinct critical sections.
@@ -8980,7 +9005,9 @@ async fn commit_lock_is_per_physical_table() -> Result<()> {
     let c = db.commit_lock("proj_a", "metrics").await;
     assert!(Arc::ptr_eq(&a, &b), "default projects on a unified table must share one commit lock");
     assert!(!Arc::ptr_eq(&a, &c), "different tables must get independent commit locks");
-    assert!(!Arc::ptr_eq(&a, &db.dml_lock("proj_a", "otel_logs_and_spans").await), "commit and DML locks must be distinct");
+    let updates = db.dml_lock("proj_a", "otel_logs_and_spans").await;
+    assert!(!Arc::ptr_eq(&a, &updates), "commit and DML locks must be distinct");
+    assert!(!Arc::ptr_eq(&updates, &db.dml_lock("proj_b", "otel_logs_and_spans").await), "independent projects can append versions concurrently");
     Ok(())
 }
 
@@ -10558,6 +10585,25 @@ async fn the_seeding_sweep_reaches_files_that_predate_write_time_marking() -> Re
 
     // Idempotent and IO-free the second time — nothing is unknown any more.
     assert_eq!(db.seed_verified_sorted(REPAIR_VERIFY_SEED_LIMIT).await.1, 0, "a second sweep must find nothing unknown");
+    Ok(())
+}
+
+#[serial]
+#[tokio::test(flavor = "multi_thread")]
+async fn finite_metric_scope_reads_only_named_shared_buffers() -> Result<()> {
+    let table = "mor_metric_first";
+    let cfg = create_test_config("metric-scope");
+    let layer = Arc::new(crate::support::test_helpers::test_layer(Arc::clone(&cfg))?);
+    let db = Database::with_config(cfg).await?.with_buffered_layer(layer);
+    register_custom_storage(&db, "private", table, &uuid::Uuid::new_v4().to_string()).await;
+    for project in ["a", "b", "c", "private"] {
+        let rows = metric_first_rows(project, Utc::now().date_naive(), [("m", 1)], 1);
+        db.insert_records_batch(project, table, vec![json_to_batch_for(table, rows)?], false, None).await?;
+    }
+    let ctx = session_for(&db)?;
+    let names = async |scope: &str| strings_of(&ctx, &format!("SELECT project_id FROM {table} WHERE {scope} ORDER BY project_id"), 0).await;
+    assert_eq!(names("project_id IN ('a','b','d','e','f','private')").await?, ["a", "b"]);
+    assert_eq!(names("project_id = 'private'").await?, ["private"]);
     Ok(())
 }
 

@@ -383,7 +383,7 @@ impl PredNode {
 
 /// Fold children into one `And`/`Or` node, flattening same-kind nesting and
 /// collapsing the 0/1-child cases.
-fn combine(and: bool, nodes: impl IntoIterator<Item = PredNode>) -> Option<PredNode> {
+pub(crate) fn combine(and: bool, nodes: impl IntoIterator<Item = PredNode>) -> Option<PredNode> {
     let kids: Vec<PredNode> = nodes
         .into_iter()
         .flat_map(|n| match n {

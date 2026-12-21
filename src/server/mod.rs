@@ -359,7 +359,7 @@ impl ErrorHandler for LoggingErrorHandler {
 /// client's mistake, not a server fault worth an ERROR-level page.
 /// Errors the client caused or must simply retry — logged as warnings, never as server faults.
 pub(crate) fn is_client_sql_error(message: &str) -> bool {
-    ["Error during planning:", "SQL error:", "Schema error:", "Cast error: Cannot cast string", crate::write::DRAINING]
+    ["Error during planning:", "SQL error:", "sql parser error:", "Schema error:", "Cast error: Cannot cast string", crate::write::DRAINING]
         .iter()
         .any(|kind| message.contains(kind))
 }
@@ -1604,6 +1604,7 @@ mod pgwire_handlers_tests {
 
     #[test_case(crate::write::DRAINING => "draining")]
     #[test_case("Schema error: No field named nope." => "client_sql")]
+    #[test_case("sql parser error: Expected: joined table, found: as" => "client_sql")]
     #[test_case("Error during planning: Resources exhausted" => "resource")]
     #[test_case("Execution error: storage unavailable" => "other")]
     fn classify_statement_failure(message: &str) -> &'static str {

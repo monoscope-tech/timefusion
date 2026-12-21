@@ -534,9 +534,19 @@ impl PhysicalOptimizerRule for BoundedMergeForFetch {
     }
 
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_down(|node| match node.fetch() {
-            Some(fetch) => bound_merge_below(&node, fetch).map(|rewritten| rewritten.map_or_else(|| Transformed::no(node), Transformed::yes)),
-            None => Ok(Transformed::no(node)),
+        plan.transform_down(|node| {
+            // Window sorting can invalidate DataFusion's earlier unordered DISTINCT hint.
+            // Keep the real LIMIT above it and leave directional TopK hints alone.
+            if let Some(agg) = downcast::<datafusion::physical_plan::aggregates::AggregateExec>(node.as_ref())
+                && agg.limit_options().is_some_and(|limit| limit.descending().is_none())
+                && !agg.is_unordered_unfiltered_group_by_distinct()
+            {
+                return Ok(Transformed::yes(Arc::new(agg.with_new_limit_options(None)) as Arc<dyn ExecutionPlan>));
+            }
+            match node.fetch() {
+                Some(fetch) => bound_merge_below(&node, fetch).map(|rewritten| rewritten.map_or_else(|| Transformed::no(node), Transformed::yes)),
+                None => Ok(Transformed::no(node)),
+            }
         })
         .data()
     }

@@ -2338,7 +2338,14 @@ async fn a_body_text_search_routes_through_the_json_index(fillers: i64, narrow: 
     };
     init_local_metrics_for_test();
     let id = uuid::Uuid::new_v4().to_string()[..8].to_string();
-    let (on, ctx, svc) = build_db(&format!("{id}-body-on"), true).await?;
+    let (on, ctx, svc) = build_db_with(&format!("{id}-body-on"), true, |c| {
+        if narrow {
+            c.cache.timefusion_foyer_disabled = false;
+            c.cache.timefusion_foyer_disk_mb = Some(64);
+            c.cache.timefusion_foyer_metadata_disk_mb = Some(64);
+        }
+    })
+    .await?;
     let (off, ctx_off, _) = build_db(&format!("{id}-body-off"), false).await?;
     let p = unique_project();
     let now = chrono::Utc::now().date_naive().and_hms_opt(12, 0, 0).unwrap().and_utc().timestamp_micros();
@@ -2352,10 +2359,10 @@ async fn a_body_text_search_routes_through_the_json_index(fillers: i64, narrow: 
         Ok(RecordBatch::try_new(base.schema(), columns)?)
     };
     let mut flushed = vec![
-        (1, "hit-upper", r#"{"msg":"upstream TIMEOUT","detail":"FAILED: job retry","err":{"kind":"TIMEOUT","code":504}}"#),
-        (2, "hit-nested", r#"{"detail":"retry failed: job","err":{"kind":"timeout"}}"#),
+        (1, "hit-upper", r#"{"stage":"ready","msg":"upstream TIMEOUT","detail":"FAILED: job retry","err":{"kind":"TIMEOUT","code":504}}"#),
+        (2, "hit-nested", r#"{"stage":"ready","detail":"retry failed: job","err":{"kind":"timeout"}}"#),
     ];
-    flushed.extend((0..fillers).map(|i| (3 + i % 40, "", r#"{"msg":"ok"}"#)));
+    flushed.extend((0..fillers).map(|i| (3 + i % 40, "", r#"{"stage":"ready","msg":"ok"}"#)));
     let ids: Vec<String> = (0..fillers).map(|i| format!("ok{i}")).collect();
     flushed.iter_mut().skip(2).zip(&ids).for_each(|(row, id)| row.1 = id);
     for db in [&on, &off] {
@@ -2368,7 +2375,7 @@ async fn a_body_text_search_routes_through_the_json_index(fillers: i64, narrow: 
         anyhow::ensure!(tokio::time::Instant::now() < deadline, "the flushed body must be indexed");
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
-    let buffered = [(0, "hit-buffered", r#"{"msg":"read timeout","detail":"failed: job retry","err":{"kind":"timeout"}}"#)];
+    let buffered = [(0, "hit-buffered", r#"{"stage":"ready","msg":"read timeout","detail":"failed: job retry","err":{"kind":"timeout"}}"#)];
     for db in [&on, &off] {
         db.insert_records_batch(&p, TABLE, vec![batch(&buffered)?], false, None).await?;
     }
@@ -2385,6 +2392,8 @@ async fn a_body_text_search_routes_through_the_json_index(fillers: i64, narrow: 
         ("attributes->'err'->>'kind' = 'timeout'", &["hit-buffered", "hit-nested"], true),
         ("'TIMEOUT' = attributes->'err'->>'kind'", &["hit-upper"], true),
         ("attributes->'err'->>'kind' IN ('TIMEOUT', 'timeout', 'absent')", &["hit-buffered", "hit-upper", "hit-nested"], narrow),
+        ("attributes->>'stage' IN ('ready','done','none') AND attributes->'err'->>'kind' = 'timeout'", &["hit-buffered", "hit-nested"], narrow),
+        ("attributes->>'stage' IN ('ready','done','none') AND attributes->'err'->>'code' IN ('unused','504')", &["hit-upper"], false),
         ("attributes->'err'->>'kind' NOT IN ('TIMEOUT', 'absent')", &["hit-buffered", "hit-nested"], false),
         ("attributes->'err'->>'code' IN ('absent', 'timeout', '504')", &["hit-upper"], false),
         ("attributes->'err'->>'code' = '504'", &["hit-upper"], false),
