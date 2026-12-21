@@ -64,6 +64,7 @@ pub struct SearchStats {
     /// Positions: what phrase queries over installs that left them remote cost.
     pub range_read_pos_bytes: AtomicU64,
     pub phrase_pruned: AtomicU64,
+    pub phrase_indexes_reduced: AtomicU64,
     pub bundle_opens: AtomicU64,
     /// Per-index searches running at once, and the most ever; 1 means the fan-out serialized.
     pub parallel_searches: AtomicU64,
@@ -100,6 +101,7 @@ pub struct SearchStats {
     pub cold_warms_dropped: AtomicU64,
     /// Cold in-window indexes a search left out while its warm ones still pruned.
     pub cold_indexes_left_raw: AtomicU64,
+    pub over_cap_indexes_left_raw: AtomicU64,
 }
 
 impl SearchStats {
@@ -141,6 +143,22 @@ impl SearchStats {
     fn disk_hit(&self, len: u64) {
         Self::add(&self.range_disk_hits, 1);
         Self::add(&self.range_disk_hit_bytes, len);
+    }
+
+    fn warm(&self, searcher: &Searcher, query: &mut Box<dyn Query>, fanout: usize, local_postings: bool) -> Result<bool> {
+        use super::hotcache::{Warm, warm};
+        match warm(searcher, &**query, fanout, local_postings)? {
+            Warm::Miss => {
+                self.phrase_pruned.fetch_add(1, Ordering::Relaxed);
+                return Ok(false);
+            }
+            Warm::Reduced(reduced) => {
+                self.phrase_indexes_reduced.fetch_add(1, Ordering::Relaxed);
+                *query = reduced;
+            }
+            Warm::Exact => {}
+        }
+        Ok(true)
     }
 
     fn add(c: &AtomicU64, n: u64) {
@@ -535,6 +553,7 @@ impl TantivySearchService {
                 ))
             })
             .collect();
+        let local_only = !wait_for_cold && max_hits == 0;
         if !wait_for_cold {
             // On short attribute lookups, scanning small files costs less
             // than opening their indexes and then scanning the survivors.
@@ -542,6 +561,9 @@ impl TantivySearchService {
                 && !work.is_empty()
                 && work.iter().all(|(_, _, rows, ..)| *rows < 8192)
             {
+                return Ok(Err("narrow_window"));
+            }
+            if local_only && work.iter().any(|(key, blob, ..)| !has_any_segment(&self.cache_dir(table, project_id, file_uuid(key), blob))) {
                 return Ok(Err("narrow_window"));
             }
             let cold;
@@ -566,11 +588,19 @@ impl TantivySearchService {
         let _fanout = scopeguard::guard(Instant::now(), |started| SearchStats::timed(&self.stats.fanouts, &self.stats.fanout_us, started));
         // One count budget for the whole fan-out: once the in-flight counts pass the cap the
         // result is refused anyway, so no further index materializes hits.
+        // Only the scan can read uncovered files directly. Keep early refusal
+        // for broad terms rather than paying for a second scan of most files.
+        let raw_limit = if wait_for_cold { 0 } else { work.len() / 4 };
+        let mut left_raw = 0;
         let counted = &Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let fanout = work.len().min(self.config.search_concurrency());
         let mut tasks = futures::stream::iter(work.into_iter().map(|(key, blob_path, rows, entry_covered, ordinals_valid, window, bundle)| async move {
             let prepare_started = Instant::now();
-            let opened = self.open_index(table, project_id, file_uuid(&key), &blob_path, bundle).await?;
+            let opened = if local_only {
+                Either::Right(self.cache_dir(table, project_id, file_uuid(&key), &blob_path))
+            } else {
+                self.open_index(table, project_id, file_uuid(&key), &blob_path, bundle).await?
+            };
             let bundled = reads_by_range(&opened);
             let local_postings = opened.is_right();
             // The rest is synchronous, CPU-bound tantivy work that yields nowhere. On a
@@ -587,10 +617,9 @@ impl TantivySearchService {
                 let started = Instant::now();
                 let out = match build_node_query(&index, &node)? {
                     PredsQuery::MissingField => Ok((None, rows, entry_covered, ordinals_valid)),
-                    PredsQuery::Query(q) => {
+                    PredsQuery::Query(mut q) => {
                         let searcher = reader.searcher();
-                        let excluded =
-                            bundled && !super::hotcache::warm(&searcher, &*q, fanout, local_postings).with_context(|| format!("warm index {uuid}"))?;
+                        let excluded = bundled && !me.stats.warm(&searcher, &mut q, fanout, local_postings).with_context(|| format!("warm index {uuid}"))?;
                         // Match and count only in-window docs: a sealed-day index spans the whole
                         // day, so its whole-index count overflows the cap for a few-hour fringe
                         // of a busy project. Sound for the zero-hit/row-selection sets because
@@ -598,10 +627,7 @@ impl TantivySearchService {
                         // merge-on-read versions share their row's timestamp.
                         let count = |q: &dyn Query| searcher.search(q, &tantivy::collector::Count).context("count");
                         let (q, rows, hits): (Box<dyn Query>, u64, usize) = match window {
-                            _ if excluded => {
-                                me.stats.phrase_pruned.fetch_add(1, Ordering::Relaxed);
-                                (q, rows, 0)
-                            }
+                            _ if excluded => (q, rows, 0),
                             None => {
                                 let hits = count(&*q)?;
                                 (q, rows, hits)
@@ -617,9 +643,9 @@ impl TantivySearchService {
                             }
                         };
                         if hits > max_hits.min(HIT_CAP) {
-                            Err("delta_cap_exceeded_one_index")
+                            Err(("delta_cap_exceeded_one_index", entry_covered))
                         } else if counted.fetch_add(hits, Ordering::Relaxed).saturating_add(hits) > max_hits {
-                            Err("delta_cap_exceeded_combined")
+                            Err(("delta_cap_exceeded_combined", entry_covered))
                         } else {
                             let hits = if hits == 0 { Vec::new() } else { query_with_searcher(&searcher, &*q, Some(hits))? };
                             SearchStats::add(&me.stats.hits_materialized, hits.len() as u64);
@@ -651,7 +677,15 @@ impl TantivySearchService {
             // Overflow: one index alone, or the fan-out's shared count, exceeds `max_hits`.
             let (hits, rows, entry_covered, ordinals_valid) = match res? {
                 Ok(searched) => searched,
-                Err(reason) => return cap_exceeded(reason),
+                Err(_) if local_only => return Ok(Err("narrow_window")),
+                Err(("delta_cap_exceeded_one_index", files)) if left_raw < raw_limit && !files.is_empty() => {
+                    left_raw += 1;
+                    for uri in files {
+                        covered_files.remove(&uri);
+                    }
+                    continue;
+                }
+                Err((reason, _)) => return cap_exceeded(reason),
             };
             let Some(hits) = hits else {
                 // An index that can't answer a queried field is a coverage hole
@@ -689,8 +723,9 @@ impl TantivySearchService {
         if !any_usable {
             return Ok(Err("delta_no_usable_index"));
         }
-        zero_hit_files.retain(|f| !unprunable_files.contains(f));
-        row_selections.retain(|f, _| !unselectable_files.contains(f));
+        SearchStats::add(&self.stats.over_cap_indexes_left_raw, left_raw as u64);
+        zero_hit_files.retain(|f| covered_files.contains(f) && !unprunable_files.contains(f));
+        row_selections.retain(|f, _| covered_files.contains(f) && !unselectable_files.contains(f));
         Ok(Ok(SearchResult { hits: all_hits, indexed_rows, covered_files, zero_hit_files, row_selections, field_coverage_gap }))
     }
 
@@ -776,10 +811,9 @@ impl TantivySearchService {
                 let me = Arc::clone(self);
                 tokio::task::spawn_blocking(move || -> Result<(Vec<i64>, Vec<String>)> {
                     let (index, reader) = me.opened(opened)?;
-                    let Some(q) = query(&index, &elements)? else { return Ok((Vec::new(), Vec::new())) };
+                    let Some(mut q) = query(&index, &elements)? else { return Ok((Vec::new(), Vec::new())) };
                     let searcher = reader.searcher();
-                    if bundled && !super::hotcache::warm(&searcher, &*q, fanout, local_postings)? {
-                        me.stats.phrase_pruned.fetch_add(1, Ordering::Relaxed);
+                    if bundled && !me.stats.warm(&searcher, &mut q, fanout, local_postings)? {
                         return Ok((Vec::new(), covered));
                     }
                     let q: Box<dyn Query> = match window {

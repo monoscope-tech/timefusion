@@ -4947,13 +4947,13 @@ async fn a_write_rearms_only_its_own_cells() -> Result<()> {
 /// never per slice.
 #[tokio::test]
 async fn first_rollup_invalidation_enqueues_only_the_touched_hour() -> Result<()> {
-    use crate::maintenance_coordinator::Operation;
+    use crate::maintenance_coordinator::{Operation, TaskJournal, TaskState};
 
     let db = Database::with_config(create_test_config("first-rollup-invalidation-is-sparse")).await?;
     db.apply_rollup_hours("customer-a", "otel_logs_and_spans", "2026-08-16", 1 << 7)?;
     db.commit_journal()?;
 
-    let journal = db.maintenance_tasks.lock().unwrap();
+    let mut journal = db.maintenance_tasks.lock().unwrap();
     let counts = journal.tasks().counts_by(|task| task.key.operation);
     let (base, derived) = declared_rollup_units(false);
     assert_eq!(counts.get(&Operation::Dedup), Some(&6));
@@ -4961,6 +4961,15 @@ async fn first_rollup_invalidation_enqueues_only_the_touched_hour() -> Result<()
     assert_eq!(counts.get(&Operation::DerivedRollup), Some(&derived));
     assert_eq!(counts.get(&Operation::HotPacking), None, "ingest must not mint file-hygiene work; the debt planner owns it");
     assert_eq!(journal.tasks().count(), 6 + base + derived, "one touched hour, not 456 full-day tasks");
+
+    let dedup = journal.tasks().find(|t| t.key.operation == Operation::Dedup).unwrap().key.clone();
+    assert!(journal.complete(&dedup));
+    drop(journal);
+    db.apply_rollup_hours("customer-a", "otel_logs_and_spans", "2026-08-16", (1 << 7) | (1 << 9))?;
+    db.commit_journal()?;
+    let replayed = TaskJournal::load(&db.config.core.timefusion_data_dir)?;
+    assert_eq!(replayed.state(&dedup), Some(TaskState::Pending));
+    assert_eq!(replayed.tasks().count(), 2 * (6 + base + derived), "each touched hour reopens all tiers and one set of source tasks");
     Ok(())
 }
 
@@ -9045,7 +9054,7 @@ async fn schema_flush_reconciles_the_exact_publication_version(ours: bool) -> Re
     writer.state = table.state.clone();
     let local = Arc::new(RwLock::new(table));
     assert_eq!(publication.version(), None);
-    let reconcile = db.reconcile_merge_flush(&local, 1, "original", true);
+    let reconcile = db.reconcile_merge_flush(&local, &publication, 1, "original", true);
     tokio::pin!(reconcile);
     assert!(tokio::time::timeout(std::time::Duration::from_millis(50), &mut reconcile).await.is_err(), "a missing version cannot prove failure after timeout");
     writer
@@ -9392,6 +9401,7 @@ async fn startup_resumes_only_original_conditional_flush(name: &str, cut: Missin
 
 #[derive(Clone, Copy)]
 enum PublicationNetworkFault {
+    LiveRetry { schema: bool, delayed: bool },
     OriginalTransientError,
     OriginalTransientMissingProbe,
     OriginalSchemaTransientError,
@@ -9505,6 +9515,9 @@ async fn publication_fault_proxy(
 /// Pause the first real conditional request after its intent was fsynced,
 /// cancel its writer, then recover over S3 with controlled request/response
 /// loss. MinIO decides the immutable-version race; no store behavior is faked.
+#[test_case(PublicationNetworkFault::LiveRetry { schema: false, delayed: false }; "live staged PUT is discarded")]
+#[test_case(PublicationNetworkFault::LiveRetry { schema: true, delayed: false }; "live schema PUT is discarded")]
+#[test_case(PublicationNetworkFault::LiveRetry { schema: false, delayed: true }; "live delayed original wins resumption race")]
 #[test_case(PublicationNetworkFault::LostReply; "accepted resumption loses its response")]
 #[test_case(PublicationNetworkFault::OriginalTransientError; "accepted original receives a retryable response")]
 #[test_case(PublicationNetworkFault::OriginalTransientMissingProbe; "accepted original probe temporarily reports absence")]
@@ -9589,7 +9602,10 @@ async fn startup_flush_resumption_survives_s3_publication_faults(fault: Publicat
             schema
                 .columns()?
                 .into_iter()
-                .filter(|field| !matches!(fault, PublicationNetworkFault::OriginalSchemaTransientError) || field.name != "name")
+                .filter(|field| {
+                    !matches!(fault, PublicationNetworkFault::OriginalSchemaTransientError | PublicationNetworkFault::LiveRetry { schema: true, .. })
+                        || field.name != "name"
+                })
                 .collect::<Vec<_>>(),
         )
         .with_partition_columns(schema.partitions.clone())
@@ -9617,7 +9633,8 @@ async fn startup_flush_resumption_survives_s3_publication_faults(fault: Publicat
     assert!(matches!(journal.record().state, FlushPublicationState::Publishing { versions, .. } if versions == [1]));
     if matches!(
         fault,
-        PublicationNetworkFault::OriginalTransientError
+        PublicationNetworkFault::LiveRetry { .. }
+            | PublicationNetworkFault::OriginalTransientError
             | PublicationNetworkFault::OriginalTransientMissingProbe
             | PublicationNetworkFault::OriginalSchemaTransientError
             | PublicationNetworkFault::OriginalForeignWins
@@ -9628,9 +9645,26 @@ async fn startup_flush_resumption_survives_s3_publication_faults(fault: Publicat
             commit_to(&Arc::new(RwLock::new(table)), Vec::new(), append_op(true)).await?;
         }
         let gate = original.take().unwrap();
-        missing_probe.store(matches!(fault, PublicationNetworkFault::OriginalTransientMissingProbe), Ordering::SeqCst);
-        let _ = gate.release.send(if foreign { PublicationProxyReply::Forward } else { PublicationProxyReply::TransientError });
-        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(5), gate.published).await??, if foreign { 412 } else { 200 });
+        if let PublicationNetworkFault::LiveRetry { delayed, .. } = fault {
+            armed.store(true, Ordering::SeqCst);
+            let mut first = Some(gate);
+            if !delayed {
+                let _ = first.take().unwrap().release.send(PublicationProxyReply::Discard);
+            }
+            let resumed = tokio::time::timeout(std::time::Duration::from_secs(5), gates.recv()).await?.expect("live repeat PUT");
+            assert_eq!(resumed.body, payload.as_bytes());
+            if let Some(first) = first {
+                let _ = first.release.send(PublicationProxyReply::Forward);
+                assert_eq!(first.published.await?, 200);
+            }
+            let _ = resumed.release.send(PublicationProxyReply::Forward);
+            assert_eq!(resumed.published.await?, if delayed { 412 } else { 200 });
+            assert_eq!(puts.load(Ordering::Relaxed), 2);
+        } else {
+            missing_probe.store(matches!(fault, PublicationNetworkFault::OriginalTransientMissingProbe), Ordering::SeqCst);
+            let _ = gate.release.send(if foreign { PublicationProxyReply::Forward } else { PublicationProxyReply::TransientError });
+            assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(5), gate.published).await??, if foreign { 412 } else { 200 });
+        }
         tokio::time::timeout(std::time::Duration::from_secs(10), &mut *writer).await???;
         let target = db.unified_tables.read().await.get(name).expect("original table").clone();
         let expected_version = if foreign { 2 } else { 1 };
@@ -9674,7 +9708,8 @@ async fn startup_flush_resumption_survives_s3_publication_faults(fault: Publicat
     let resumed = tokio::time::timeout(std::time::Duration::from_secs(5), gates.recv()).await?.expect("resumed PUT gate");
     assert_eq!(resumed.body, payload.as_bytes(), "recovery must send the original immutable payload");
     match fault {
-        PublicationNetworkFault::OriginalTransientError
+        PublicationNetworkFault::LiveRetry { .. }
+        | PublicationNetworkFault::OriginalTransientError
         | PublicationNetworkFault::OriginalTransientMissingProbe
         | PublicationNetworkFault::OriginalSchemaTransientError
         | PublicationNetworkFault::OriginalForeignWins => unreachable!("original response case completed above"),

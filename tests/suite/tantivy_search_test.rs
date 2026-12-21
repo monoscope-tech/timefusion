@@ -806,6 +806,27 @@ async fn an_over_cap_predicate_is_refused_without_searching_again() {
     assert_eq!(env.search.search_with_stats(env.table, env.project, &node, 10, None).await.unwrap().expect("usable").hits.len(), 1);
 }
 
+#[tokio::test]
+async fn a_dense_index_leaves_its_files_raw_without_discarding_sparse_neighbors() {
+    let env = Env::prod("otel_logs_and_spans", "p-skew");
+    for (n, count) in [5, 1, 0, 0].into_iter().enumerate() {
+        let rows: Vec<_> = (0..5).map(|i| (n as i64 * 10 + i, "id", if i < count { "ERROR" } else { "INFO" })).collect();
+        env.publish(&rows, &[&format!("file-{n}")]).await;
+    }
+    let error = level_error_node();
+    let search = |cap, wait| env.search.search_detailed(env.table, env.project, &error, cap, None, wait);
+    let warm = search(10, true).await.unwrap().unwrap();
+    assert_eq!(warm.covered_files.len(), 4);
+    let test = search(2, false).await.unwrap().unwrap();
+    assert_eq!(test.covered_files, std::collections::HashSet::from(["file-1", "file-2", "file-3"].map(String::from)));
+    assert_eq!(test.zero_hit_files, std::collections::HashSet::from(["file-2", "file-3"].map(String::from)));
+    assert!(!test.row_selections.contains_key("file-0"));
+    assert_eq!((test.indexed_rows, test.hits.len(), test.hits[0].timestamp_micros), (15, 1, 10));
+    assert_eq!(search(5, false).await.unwrap().err(), Some("delta_cap_exceeded_combined"));
+    assert_eq!(env.search.stats.over_cap_indexes_left_raw.load(Relaxed), 1);
+    assert_eq!(search(2, true).await.unwrap().err(), Some("delta_cap_exceeded_one_index"));
+}
+
 /// Prod 2026-10-10: `kind = 'server'` over 1d materialized 14,946 hits before the combined
 /// cap refused it: every in-flight index counted under the cap on its own and materialized
 /// up to `max_hits`. The fan-out shares one count budget.

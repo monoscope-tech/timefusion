@@ -556,6 +556,9 @@ fn with_response_deadline(response: Response, deadline: Option<tokio::time::Inst
                             protocol = context.protocol,
                             deadline_ms = ?context.timeout.map(|t|t.as_millis().min(u128::from(u64::MAX)) as u64),
                             duration_us = context.started_at.elapsed().as_micros() as u64,
+                            planned_us = context.planned_us,
+                            first_row_us = context.first_row_us.get().copied(),
+                            rows = context.rows.load(Relaxed),
                             error = ?error.to_string(),
                             "PostgreSQL row stream failed"
                         );

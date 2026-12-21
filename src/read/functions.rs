@@ -358,8 +358,22 @@ pub(super) fn build_variant_path(parts: &[PathComponent]) -> String {
 /// `base` addressed by `parts`: literal runs become one `variant_get` path, each bind
 /// parameter one `variant_get_step` (a single key or index, decided by the bound value).
 pub(super) fn variant_get_path(base: Expr, parts: &[PathComponent]) -> Expr {
-    let literal =
-        |run: &[PathComponent], base: Expr| udf_call(variant_get_udf(), vec![base, Expr::Literal(ScalarValue::Utf8(Some(build_variant_path(run))), None)]);
+    let literal = |run: &[PathComponent], mut base: Expr| {
+        let path = build_variant_path(run);
+        // Inner arrows may already be planned. Extend their bracket path,
+        // keeping parameter steps and typed extraction as separate calls.
+        if let Expr::ScalarFunction(f) = &mut base
+            && f.func.name() == "variant_get"
+            && let [_, Expr::Literal(ScalarValue::Utf8(Some(prefix)), None)] = f.args.as_mut_slice()
+            && prefix.starts_with('[')
+            && prefix.ends_with(']')
+            && parquet_variant::VariantPath::try_from(prefix.as_str()).is_ok()
+        {
+            prefix.push_str(&path);
+            return base;
+        }
+        udf_call(variant_get_udf(), vec![base, Expr::Literal(ScalarValue::Utf8(Some(path)), None)])
+    };
     parts.split_inclusive(|part| matches!(part, PathComponent::Param(_))).fold(base, |acc, chunk| match chunk.split_last() {
         Some((PathComponent::Param(param), run)) => {
             let acc = if run.is_empty() { acc } else { literal(run, acc) };
@@ -2405,6 +2419,10 @@ mod tests {
             VariantPath::try_from(encoded.as_str()).unwrap_or_else(|e| panic!("{name:?} encoded as {encoded:?}: {e}")).as_ref(),
             [VariantPathElement::field(name)],
         );
+        let base = datafusion::prelude::col("attributes");
+        let parts = [PathComponent::Index(0), PathComponent::Field(name.into()), PathComponent::Field("tail".into())];
+        let chain = parts.iter().fold(base.clone(), |acc, part| variant_get_path(acc, std::slice::from_ref(part)));
+        assert_eq!(chain, variant_get_path(base, &parts));
     }
 
     #[test]

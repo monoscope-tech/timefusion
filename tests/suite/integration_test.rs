@@ -139,7 +139,7 @@ mod integration {
         let server = TestServer::start().await?;
         let client = server.client().await?;
         let span_id = Uuid::new_v4().to_string();
-        let attrs_json = r#"{"http":{"method":"GET","status":200},"user":"alice"}"#;
+        let attrs_json = r#"{"http":{"method":"GET","status":200},"user":"alice","items":[{"x.y]":"first"}]}"#;
 
         let sql = format!(
             "INSERT INTO otel_logs_and_spans \
@@ -165,6 +165,14 @@ mod integration {
         let parsed = attributes(&client, &span_id, "ORDER BY timestamp DESC LIMIT 1").await?;
         assert_eq!(parsed["http"]["status"], 200, "Sort+Limit path must round-trip variant as jsonb");
 
+        let row = client
+            .query_one(
+                "SELECT attributes->'items'->0->>'x.y]', attributes->'http'->'missing'->>'method'
+            FROM otel_logs_and_spans WHERE project_id=$1 AND id=$2",
+                &[&PROJECT, &span_id],
+            )
+            .await?;
+        assert_eq!((row.get::<_, &str>(0), row.get::<_, Option<&str>>(1)), ("first", None));
         Ok(())
     }
     // `Database` is Clone and shares one maintenance shutdown token: only the LAST
@@ -197,6 +205,17 @@ mod integration {
 
         let server = TestServer::start().await?;
         let client = server.client().await?;
+
+        // A dropped CTE column cannot change the client parameter positions.
+        for query in ["service, n FROM src", "service, n FROM src WHERE now()::timestamptz IS NOT NULL", "service, n, COUNT(*) FROM src GROUP BY 1,2"] {
+            let sql = format!("WITH src AS (SELECT $1::text AS unused, $2::text AS service, $3::bigint AS n) SELECT {query}");
+            let stmt = client.prepare(&sql).await?;
+            assert_eq!(stmt.params().len(), 3, "{sql}");
+            for n in [42_i64, 7] {
+                let row = client.query_one(&stmt, &[&"unused", &"api", &n]).await?;
+                assert_eq!((row.get::<_, &str>(0), row.get::<_, i64>(1)), ("api", n));
+            }
+        }
 
         // The `::timestamptz` cast gives the injected now() placeholder a concrete type.
         let sql = "SELECT $1::bigint AS a, now()::timestamptz AS t";

@@ -482,13 +482,13 @@ pub fn set_bounded_dedup_enabled(enabled: bool) {
     let _ = BOUNDED_DEDUP_ENABLED.set(enabled);
 }
 
-/// The dedup key columns to hash. The bound column is ALWAYS retained: dropping
-/// it (redundant only while the declared ordering is TRUE) lets a lying parquet
-/// footer collapse rows that differ only in `timestamp`. Keeping it makes
-/// bounded mode fail-safe — a false ordering can only under-dedup, never drop a
-/// distinct row.
-fn dedup_key_idxs(key_idxs: &[usize]) -> Vec<usize> {
-    key_idxs.to_vec()
+/// Keep the timestamp even on a declared ordering. Only the tuple path
+/// verifies every run boundary before we use it to separate keys.
+fn dedup_key_idxs(key_idxs: &[usize], ordered: Option<&Bound>) -> Vec<usize> {
+    match ordered {
+        Some(Bound::Tuple(t)) => key_idxs.iter().copied().filter(|i| !t.cols.contains(i)).collect(),
+        _ => key_idxs.to_vec(),
+    }
 }
 
 /// A timestamp alone is cheap for scans. An explicit multi-column sort
@@ -655,7 +655,6 @@ impl ExecutionPlan for DedupExec {
             Some(_) => scan_metric_names::DEDUP_BOUNDED_TOTAL,
             None => scan_metric_names::DEDUP_FULL_SET_TOTAL,
         };
-        let key_idxs = dedup_key_idxs(&self.key_idxs);
         // A bound lets keep-greatest emit per run, but is not required: without
         // one it buffers to end-of-stream rather than forcing a blocking sort.
         // That buffer is real heap the pool must see, so an oversized window
@@ -668,6 +667,7 @@ impl ExecutionPlan for DedupExec {
             .and_then(|tb| in_schema.index_of(tb).ok())
             .map(|idx| Greatest::new(idx, in_schema.field(idx).data_type(), reservation))
             .transpose()?;
+        let key_idxs = dedup_key_idxs(&self.key_idxs, greatest.as_ref().and(bound.as_ref()));
         let direct_string_key = (greatest.is_some() && key_idxs.len() == 1).then(|| key_idxs[0]).filter(|idx| {
             let field = in_schema.field(*idx);
             !field.is_nullable() && matches!(field.data_type(), DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8)
@@ -1093,7 +1093,7 @@ impl Dedup {
         }
         // A verified full tuple already separates every key. A timestamp
         // can still contain many distinct keys.
-        let keys = if matches!(&self.bound, Some(Bound::Tuple(t)) if self.key_idxs.iter().all(|i| t.cols.contains(i))) {
+        let keys = if self.key_idxs.is_empty() {
             KeyRows::Single
         } else if let Some(values) = self.direct_string_key.and_then(|idx| StringValues::from_column(batch.column(idx))) {
             KeyRows::Direct(values)
@@ -1351,7 +1351,7 @@ mod tests {
         let lost = first(&b, &[0], &mut seen, Some(&mut bound)).unwrap();
         assert_eq!(lost.num_rows(), 1, "documents the old bug: (a,5) and (a,10) collapsed");
 
-        assert_eq!(dedup_key_idxs(&[0, 1]), vec![0, 1], "bound column must stay in the dedup key");
+        assert_eq!(dedup_key_idxs(&[0, 1], Some(&bound)), vec![0, 1], "bound column must stay in the dedup key");
 
         let mut bound2 = Bound::Time(TimeBound { idx: 1, desc: true, last: None });
         let mut seen2 = SeenSet::default();
