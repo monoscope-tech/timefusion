@@ -168,6 +168,7 @@ fn spawn_until_shutdown(shutdown: Arc<CancellationToken>, work: impl std::future
 /// target's schema (which supplies the operation's `partition_by`), and the
 /// commit metadata.
 struct StagedCommit<'a> {
+    recovery: Option<&'a recovery::Recovery>,
     adds: &'a [deltalake::kernel::Action],
     schema: &'a crate::schema::TableSchema,
     properties: CommitProperties,
@@ -705,7 +706,6 @@ impl Database {
         bound: bool, stamped: bool,
     ) -> Result<Vec<String>> {
         let watermark = context.map(|context| &context.watermark);
-        let journal = context.and_then(|context| context.publication.as_ref());
         let span = tracing::Span::current();
         // Delta-rs' Arrow→Delta schema conversion only accepts the IANA `"UTC"`
         // form, not a `+00:00` offset.
@@ -765,6 +765,16 @@ impl Database {
         }
 
         span.record("use_queue", false);
+        self.commit_records(project_id, table_name, batches, context, None).await
+    }
+
+    pub(super) async fn commit_records(
+        &self, project_id: String, table_name: String, batches: Vec<RecordBatch>, context: Option<&crate::write::FlushCommitContext>,
+        recovery: Option<&recovery::Recovery>,
+    ) -> Result<Vec<String>> {
+        let span = tracing::Span::current();
+        let watermark = context.map(|context| &context.watermark);
+        let journal = context.and_then(|context| context.publication.as_ref());
         if let Some(layer) = self.buffered_layer() {
             layer.note_delta_rows(&project_id, &table_name, &batches);
         }
@@ -789,7 +799,7 @@ impl Database {
             // No staged path for one group: write everything untagged, which only costs
             // the slices a rebuild.
             self.version_only.forget(&project_id, &table_name, &versions);
-            return Box::pin(self.insert_records_batch_bounded(&project_id, &table_name, batches, skip_queue, context, bound, stamped)).await;
+            return Box::pin(self.commit_records(project_id, table_name, batches, context, recovery)).await;
         }
         let batches = sorted_batches;
 
@@ -862,7 +872,7 @@ impl Database {
                     &table_ref,
                     &[(project_id.as_str(), dirty_bins.as_slice())],
                     &table_name,
-                    StagedCommit { adds: &adds, schema, properties: commit_properties, publication: journal },
+                    StagedCommit { adds: &adds, schema, properties: commit_properties, publication: journal, recovery },
                 )
                 .await
             {
@@ -889,6 +899,7 @@ impl Database {
             };
         }
 
+        anyhow::ensure!(recovery.is_none(), "recovery requires a matching schema");
         // SCHEMA-EVOLUTION FALLBACK: locked WriteBuilder merge path, holding the commit
         // lock across the whole write so the schema-metadata merge cannot race a
         // concurrent commit. WriteBuilder re-submits the same rows on every OCC retry,
@@ -1012,7 +1023,13 @@ impl Database {
         &self, warm: bool, table_ref: &Arc<RwLock<DeltaTable>>, projects: &[(&str, &[(String, i64)])], table_name: &str, commit: StagedCommit<'_>,
     ) -> Result<Vec<String>> {
         use deltalake::kernel::transaction::TableReference;
-        let StagedCommit { adds, schema, properties, publication: journal } = commit;
+        let StagedCommit { adds, schema, mut properties, publication: journal, recovery } = commit;
+        let _barrier = if recovery.is_some() {
+            properties = properties.with_max_retries(0).with_metadata([("timefusion.recovery".into(), true.into())]);
+            Some(self.buffered_layer().expect("checked recovery barrier").await_inflight_flushes(projects[0].0, table_name).await?)
+        } else {
+            None
+        };
         let op = deltalake::protocol::DeltaOperation::Write {
             mode: deltalake::protocol::SaveMode::Append,
             partition_by: (!schema.partitions.is_empty()).then(|| schema.partitions.clone()),
@@ -1045,6 +1062,9 @@ impl Database {
             }
             let refresh_ms = t_refresh.elapsed().as_millis();
             let mut new_table = { table_ref.read().await.clone() };
+            if let Some(proof) = recovery {
+                proof.check(self, &new_table)?;
+            }
             let publication = if let Some(journal) = journal {
                 Some(Arc::new(FlushPublication::new(new_table.log_store()).with_journal(Some(journal.clone()), new_table.snapshot()?.metadata().id())))
             } else {
