@@ -202,39 +202,52 @@ fn fold_literal_casts(plan: LogicalPlan) -> DfResult<LogicalPlan> {
         let exprs = folded.into_iter().map(|t| t.data).collect();
         node.with_new_exprs(exprs, node.inputs().into_iter().cloned().collect()).map(Transformed::yes)
     })
-    .and_then(|t| hoist_list_literals(t.data))
+    .map(|t| t.data)
 }
 
-/// A bound array parameter lands as a list literal in a projection over the single empty
-/// row (`unnest($1::text[])`). `Alias::to_field` renders its inner expression's name, so
-/// every schema recompute — type coercion, projection pruning, the Variant schema patch —
-/// formats the whole array. Move each aliased list literal into a one-row `VALUES` the
-/// projection reads by column: same row, same names, the array rendered never.
-fn hoist_list_literals(plan: LogicalPlan) -> DfResult<LogicalPlan> {
-    use datafusion::logical_expr::{LogicalPlanBuilder, Projection, expr::Alias};
-    plan.transform_up(|node| {
-        let LogicalPlan::Projection(Projection { expr, input, .. }) = &node else { return Ok(Transformed::no(node)) };
-        let one_row = matches!(input.as_ref(), LogicalPlan::EmptyRelation(e) if e.produce_one_row);
-        let is_list = |e: &Expr| matches!(e, Expr::Alias(Alias { expr, .. }) if matches!(expr.as_ref(), Expr::Literal(ScalarValue::List(_) | ScalarValue::LargeList(_), _)));
-        if !one_row || !expr.iter().any(is_list) {
-            return Ok(Transformed::no(node));
-        }
-        let mut row = vec![];
-        let exprs = expr
-            .iter()
-            .map(|e| match e {
-                Expr::Alias(Alias { expr: inner, relation, name, metadata }) if is_list(e) => {
-                    row.push(inner.as_ref().clone());
-                    let column = Expr::Column(datafusion::common::Column::from_name(format!("column{}", row.len())));
-                    Expr::Alias(Alias { expr: Box::new(column), relation: relation.clone(), name: name.clone(), metadata: metadata.clone() })
+/// Bind UNNEST arrays before name preservation and schema recomputation.
+/// A VALUES node still renders every list element on each optimizer pass.
+fn bind_params(plan: LogicalPlan, params: &ParamValues) -> DfResult<LogicalPlan> {
+    use datafusion::{
+        datasource::{MemTable, provider_as_source},
+        logical_expr::{LogicalPlanBuilder, Projection},
+    };
+    let plan = plan
+        .transform_up(|node| {
+            let LogicalPlan::Projection(p) = &node else { return Ok(Transformed::no(node)) };
+            if !matches!(p.input.as_ref(), LogicalPlan::EmptyRelation(e) if e.produce_one_row) {
+                return Ok(Transformed::no(node));
+            }
+            let mut columns = Vec::new();
+            let mut exprs = p.expr.clone();
+            for e in &mut exprs {
+                let Expr::Alias(alias) = e else { continue };
+                let mut input = alias.expr.as_mut();
+                if let Expr::Cast(cast) = input {
+                    input = cast.expr.as_mut();
                 }
-                other => other.clone(),
-            })
-            .collect::<Vec<_>>();
-        let values = LogicalPlanBuilder::values(vec![row])?.build()?;
-        Ok(Transformed::yes(LogicalPlan::Projection(Projection::try_new(exprs, Arc::new(values))?)))
-    })
-    .map(|t| t.data)
+                let value = match input {
+                    Expr::Placeholder(param) => params.get_placeholders_with_values(&param.id)?,
+                    Expr::Literal(value, None) => value.clone().into(),
+                    _ => continue,
+                };
+                if value.metadata.is_some() || !matches!(value.value, ScalarValue::List(_) | ScalarValue::LargeList(_)) {
+                    continue;
+                }
+                let name = format!("column{}", columns.len() + 1);
+                *input = Expr::Column(datafusion::common::Column::from_name(&name));
+                columns.push((name, value.value.to_array()?));
+            }
+            if columns.is_empty() {
+                return Ok(Transformed::no(node));
+            }
+            let batch = RecordBatch::try_from_iter(columns)?;
+            let mem = MemTable::try_new(batch.schema(), vec![vec![batch]])?;
+            let source = LogicalPlanBuilder::scan("__tf_arrays", provider_as_source(Arc::new(mem)), None)?.build()?;
+            Ok(Transformed::yes(LogicalPlan::Projection(Projection::try_new(exprs, Arc::new(source))?)))
+        })?
+        .data;
+    fold_literal_casts(plan.replace_params_with_values(params)?)
 }
 
 /// pgwire-INSERT bypass: recognise `Dml(Insert) → [Projection →] Values(literals)`
@@ -408,8 +421,7 @@ async fn run_simple_query(
 /// Substitute + constant-fold a prepared DML plan, then take the fast INSERT
 /// path if the shape allows it, else the regular executor.
 async fn run_extended_dml(logical_plan: &LogicalPlan, params: &ParamValues, session_context: &SessionContext) -> PgWireResult<Response> {
-    let substituted = logical_plan.clone().replace_params_with_values(params).map_err(api_err)?;
-    let folded = fold_literal_casts(substituted).map_err(api_err)?;
+    let folded = bind_params(logical_plan.clone(), params).map_err(api_err)?;
     if let Some(rows) = try_fast_path_insert(&folded, session_context).await.map_err(api_err)? {
         return Ok(Response::Execution(Tag::new("INSERT").with_oid(0).with_rows(rows as usize)));
     }
@@ -812,8 +824,7 @@ impl PlanCacheHook {
         let entry = self.get_or_build_shape(&param_stmt.to_string(), param_stmt, values.len(), session_context).await?;
         let cast_values: Vec<ScalarValue> =
             values.into_iter().zip(entry.param_types.iter()).map(|(v, ty)| ty.as_ref().and_then(|t| v.cast_to(t).ok()).unwrap_or(v)).collect();
-        let plan = entry.plan.replace_params_with_values(&ParamValues::List(cast_values.into_iter().map(Into::into).collect())).ok()?;
-        let plan = fold_literal_casts(plan).ok()?;
+        let plan = bind_params(entry.plan, &ParamValues::List(cast_values.into_iter().map(Into::into).collect())).ok()?;
         self.mark_served(canonical);
         Some(plan)
     }
@@ -1015,28 +1026,25 @@ impl QueryHook for PlanCacheHook {
 
 #[cfg(test)]
 mod tests {
-    /// A bound array parameter must not stay a literal under an alias: every schema
-    /// recompute renders it as a name. Hoisted into VALUES, the plan names no array and
-    /// still yields the same rows in the same order.
+    #[test_case("select event_id, tag from (select unnest($1::text[]) as event_id, unnest($2::text[]) as tag) raw order by event_id" ; "select list")]
+    #[test_case("select event_id, tag from unnest($1::text[], $2::text[]) as raw(event_id, tag) order by event_id" ; "table function")]
     #[tokio::test]
-    async fn bound_arrays_leave_the_projection_for_values() {
+    async fn bound_arrays_stay_out_of_plan_expressions(sql: &str) {
         let ctx = SessionContext::new();
-        let sql = "select event_id, tag from (select unnest($1::text[]) as event_id, unnest($2::text[]) as tag) raw order by event_id";
         let plan = ctx.state().create_logical_plan(sql).await.unwrap();
-        let list = |p: &str| {
-            ScalarValue::List(ScalarValue::new_list_nullable(
-                &(0..50).rev().map(|i| ScalarValue::from(format!("{p}{i:03}"))).collect::<Vec<_>>(),
-                &DataType::Utf8,
-            ))
+        let list = |p: &str, count: usize| {
+            let values = (0..count).rev().map(|i| ScalarValue::Utf8((i != 1).then(|| format!("{p}{i:03}")))).collect::<Vec<_>>();
+            ScalarValue::List(ScalarValue::new_list_nullable(&values, &DataType::Utf8))
         };
-        let bound = plan.replace_params_with_values(&ParamValues::List(vec![list("e").into(), list("t").into()])).unwrap();
-        let hoisted = fold_literal_casts(bound.clone()).unwrap();
+        let params = ParamValues::List(vec![list("e", 50).into(), list("t", 36).into()]);
+        let bound = plan.clone().replace_params_with_values(&params).unwrap();
+        let hoisted = bind_params(plan.clone(), &params).unwrap();
         let names_an_array = |plan: &LogicalPlan| {
-            let list_literal = |e: &Expr| e.exists(|x| Ok(matches!(x, Expr::Literal(ScalarValue::List(_), _)))).unwrap();
-            plan.exists(|node| Ok(matches!(node, LogicalPlan::Projection(_)) && node.expressions().iter().any(list_literal))).unwrap()
+            let list_literal = |e: &Expr| e.exists(|x| Ok(matches!(x, Expr::Literal(ScalarValue::List(_) | ScalarValue::LargeList(_), _)))).unwrap();
+            plan.exists(|node| Ok(node.expressions().iter().any(list_literal))).unwrap()
         };
-        assert!(names_an_array(&bound), "precondition: the bound plan holds the array in a projection");
-        assert!(!names_an_array(&hoisted), "after the hoist no projection holds the array");
+        assert!(names_an_array(&bound));
+        assert!(!names_an_array(&hoisted), "schema recomputation would render a list: {plan}");
         let rows = async |plan: LogicalPlan| ctx.execute_logical_plan(plan).await.unwrap().collect().await.unwrap();
         assert_eq!(rows(hoisted).await, rows(bound).await);
     }

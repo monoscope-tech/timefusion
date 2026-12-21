@@ -21,6 +21,8 @@ pub(crate) enum TaskSelection<'a> {
     Exact(&'a crate::maintenance_coordinator::TaskKey),
 }
 
+type TierSlices = HashMap<String, Vec<((i64, i64), Option<u64>)>>;
+
 type CoordinatorClaim =
     (crate::maintenance_coordinator::MaintenanceTask, Option<tokio::sync::OwnedSemaphorePermit>, Option<crate::maintenance_coordinator::AdmissionPermit>);
 
@@ -2762,38 +2764,46 @@ impl Database {
         add.tags.as_ref()?.get(name)?.as_deref()
     }
 
-    /// Reads back the `(start, end)` slice an `Add` was tagged with.
+    fn tagged_range(tags: &HashMap<String, Option<String>>) -> Option<(i64, i64)> {
+        let read = |key: &str| tags.get(key)?.as_deref()?.parse().ok();
+        Some((read(crate::maintenance_coordinator::TAG_SLICE_START)?, read(crate::maintenance_coordinator::TAG_SLICE_END)?))
+    }
+
     fn slice_tag_range(add: &deltalake::kernel::Add) -> Option<(i64, i64)> {
-        Some((
-            Self::add_tag(add, crate::maintenance_coordinator::TAG_SLICE_START)?.parse().ok()?,
-            Self::add_tag(add, crate::maintenance_coordinator::TAG_SLICE_END)?.parse().ok()?,
-        ))
+        Self::tagged_range(add.tags.as_ref()?)
     }
 
     fn tag_project(add: &deltalake::kernel::Add) -> Option<&str> {
         Self::add_tag(add, crate::maintenance_coordinator::TAG_PROJECT)
     }
 
-    /// The `(slice, output rows)` a published rollup file carries, which is what
-    /// [`crate::maintenance_coordinator::prior_output_rows`] prices from.
-    fn published_rows(add: &deltalake::kernel::Add) -> Option<((i64, i64), u64)> {
-        Some((Self::slice_tag_range(add)?, Self::add_tag(add, crate::maintenance_coordinator::TAG_OUTPUT_ROWS)?.parse().ok()?))
+    /// A legacy slice with no row count still constrains the split and retirement boundaries.
+    pub(super) fn published_slices(table: &DeltaTable) -> Result<Arc<TierSlices>> {
+        use crate::maintenance_coordinator::{TAG_OUTPUT_ROWS, TAG_PROJECT};
+        let snapshot = table.snapshot()?;
+        per_version(table, format!("published:{}", snapshot.metadata().id()), || {
+            let mut slices = TierSlices::new();
+            for file in snapshot.log_data().iter() {
+                let mut tags = file.tags();
+                let (Some(Some(project)), Some(range)) = (tags.remove(TAG_PROJECT), Self::tagged_range(&tags)) else { continue };
+                let rows = tags.get(TAG_OUTPUT_ROWS).and_then(Option::as_deref).and_then(|s| s.parse().ok());
+                slices.entry(project).or_default().push((range, rows));
+            }
+            Ok(slices)
+        })
     }
 
-    /// The slice of `add`, when it is the same project's and STRICTLY wider than
-    /// `key`'s — the condition that makes publishing `key` a double count, since
-    /// the replace-set only removes files CONTAINED in the slice.
-    ///
-    /// One spelling for both call sites of [`Self::settle_covered_by_wider`]: a
-    /// second copy of this rule is how the pre-scan check and the post-write
-    /// safety net drift apart, and the disagreeing one double counts.
-    fn covering_slice_for(add: &deltalake::kernel::Add, key: &crate::maintenance_coordinator::TaskKey) -> Option<(i64, i64)> {
-        let (start, end) = Self::slice_tag_range(add)?;
-        (Self::tag_project(add) == Some(key.project_id.as_str())
-            && (start, end) != (key.slice.start_micros, key.slice.end_micros)
-            && start <= key.slice.start_micros
-            && end >= key.slice.end_micros)
-            .then_some((start, end))
+    fn prior_rows(slices: &TierSlices, key: &crate::maintenance_coordinator::TaskKey) -> Option<u64> {
+        let rows = slices.get(&key.project_id)?.iter().filter_map(|&(range, rows)| Some((range, rows?)));
+        crate::maintenance_coordinator::prior_output_rows(rows, key.slice)
+    }
+
+    /// Publishing over a strictly wider file double counts because the replace set
+    /// removes only contained files. Check both before the scan and before the commit.
+    fn covering_slice_for(mut slices: impl Iterator<Item = (i64, i64)>, key: &crate::maintenance_coordinator::TaskKey) -> Option<(i64, i64)> {
+        slices.find(|&(start, end)| {
+            (start, end) != (key.slice.start_micros, key.slice.end_micros) && start <= key.slice.start_micros && end >= key.slice.end_micros
+        })
     }
 
     /// Decoded bytes a unit reads from one file, narrowed to the columns it
@@ -3419,14 +3429,12 @@ impl Database {
         // leaves that file contained by no child, so no publish could ever retire it.
         let (mut live_slices, mut prior_rows) = (Vec::new(), None);
         if let Ok(target_ref) = self.resolve_table(&key.project_id, &key.physical_table).await {
-            let live_adds: Vec<_> = {
-                let target = target_ref.read().await;
-                target.snapshot().ok().map(|snapshot| snapshot.log_data().iter().map(|file| add_action(&file)).collect()).unwrap_or_default()
-            };
-            let project_adds = || live_adds.iter().filter(|add| Self::tag_project(add) == Some(key.project_id.as_str()));
-            live_slices = project_adds().filter_map(Self::slice_tag_range).collect();
-            prior_rows = crate::maintenance_coordinator::prior_output_rows(project_adds().filter_map(Self::published_rows), key.slice);
-            if let Some(covering) = live_adds.iter().find_map(|add| Self::covering_slice_for(add, &key))
+            let index = Self::published_slices(&*target_ref.read().await);
+            if let Ok(slices) = index {
+                live_slices.extend(slices.get(&key.project_id).into_iter().flatten().map(|(range, _)| *range));
+                prior_rows = Self::prior_rows(&slices, &key);
+            }
+            if let Some(covering) = Self::covering_slice_for(live_slices.iter().copied(), &key)
                 && self.settle_covered_by_wider(&key, covering, (source_rows, source_epoch), &from_table, witness_table.as_ref(), date).await?
             {
                 return Ok(true);
@@ -3437,11 +3445,7 @@ impl Database {
         if prior_rows.is_none() {
             for sibling in spec.prior_siblings(&source_schema.rollups) {
                 let Ok(table) = self.resolve_table(&key.project_id, &sibling.table_name(&key.source)).await else { continue };
-                let adds: Vec<_> = table.read().await.snapshot().ok().map(|s| s.log_data().iter().map(|file| add_action(&file)).collect()).unwrap_or_default();
-                prior_rows = crate::maintenance_coordinator::prior_output_rows(
-                    adds.iter().filter(|add| Self::tag_project(add) == Some(key.project_id.as_str())).filter_map(Self::published_rows),
-                    key.slice,
-                );
+                prior_rows = Self::published_slices(&*table.read().await).ok().and_then(|slices| Self::prior_rows(&slices, &key));
                 if prior_rows.is_some() {
                     break;
                 }
@@ -3724,7 +3728,8 @@ impl Database {
         let leaves_partition_clean = !live_adds.iter().filter(|add| in_partition(add) && !replaced.iter().any(|gone| gone.path == add.path)).any(no_identity);
         // Applies to BOTH tiers — see `covering_slice_for` for why publishing over a
         // wider live file double counts.
-        if let Some(covering) = live_adds.iter().find_map(|add| Self::covering_slice_for(add, &key)) {
+        let project_slices = live_adds.iter().filter(|add| Self::tag_project(add) == Some(key.project_id.as_str())).filter_map(Self::slice_tag_range);
+        if let Some(covering) = Self::covering_slice_for(project_slices, &key) {
             // The SAFETY NET. The same decision is made before the scan (see the
             // other `settle_covered_by_wider` call site), but a wider slice can be
             // committed by another worker while this unit was aggregating, so the
@@ -4072,46 +4077,55 @@ impl Database {
 
     /// Rechecking every empty publication at boot must not walk both logs per slice.
     /// Match `dedup_partition_paths`: a custom table omits the project segment entirely.
-    fn overlapping_files(table: &DeltaTable, project: &str, date: &str, slice: crate::maintenance_coordinator::TimeSlice) -> Result<Option<u64>> {
+    fn file_overlap_matches(
+        table: &DeltaTable, project: &str, date: &str, slice: crate::maintenance_coordinator::TimeSlice, expected: Option<u64>,
+    ) -> Result<bool> {
         let snapshot = table.snapshot()?;
         let dates = per_version(table, format!("empty:{}", snapshot.metadata().id()), || {
             let mut dates = HashMap::<String, HashMap<Option<String>, Vec<FileContent>>>::new();
             for file in snapshot.log_data().iter() {
-                let path = file.path();
-                let Some(day) = path_partition_value(&path, "date") else { continue };
-                let project = path_partition_value(&path, "project_id").map(str::to_owned);
                 let add = add_action(&file);
+                let part = |name| add.partition_values.get(name).and_then(Option::as_deref).or_else(|| path_partition_value(&add.path, name));
+                let Some(day) = part("date") else { return Ok(None) };
+                let project = part("project_id").map(str::to_owned);
                 dates
                     .entry(day.to_owned())
                     .or_default()
                     .entry(project)
                     .or_default()
-                    .push((add_ts_bounds(&add), file_content_hash(&path, add.deletion_vector.as_ref())));
+                    .push((add_ts_bounds(&add), file_content_hash(&add.path, add.deletion_vector.as_ref())));
             }
-            Ok(dates)
+            Ok(Some(dates))
         })?;
-        let Some(day) = dates.get(date) else { return Ok(None) };
-        let key = if day.len() == 1 && day.contains_key(&None) { None } else { Some(project.to_owned()) };
-        Ok(day.get(&key).and_then(|files| overlapping_content(files, slice)))
+        let Some(dates) = dates.as_ref() else { return Ok(false) };
+        let mut files = None;
+        if let Some(day) = dates.get(date) {
+            if day.contains_key(&None) && day.len() > 1 {
+                return Ok(false);
+            }
+            files = day.get(&Some(project.to_owned())).or_else(|| day.get(&None));
+        }
+        let current = files.and_then(|files| overlapping_content(files, slice));
+        Ok(expected.map_or(current.is_none(), |fp| current.unwrap_or_default() == fp))
     }
 
-    /// Empty base output has no Add tags: prove unchanged input and no old output.
-    async fn empty_base_rollup_current(
+    /// Base publications fingerprint raw input. A derived fingerprint belongs to
+    /// the parent tier, so require a provably empty raw interval on recovery.
+    async fn empty_rollup_current(
         &self, key: &crate::maintenance_coordinator::TaskKey, publication: &crate::maintenance_coordinator::Publication,
     ) -> Result<bool> {
         use crate::maintenance_coordinator::Operation;
-        let Some(proof) = publication.evidence.as_ref().filter(|_| publication.rows == 0 && key.operation == Operation::BaseRollup) else {
-            return Ok(false);
+        let Some(proof) = publication.evidence.as_ref().filter(|_| publication.rows == 0) else { return Ok(false) };
+        let expected = match key.operation {
+            Operation::BaseRollup => Some(proof.content_fp),
+            Operation::DerivedRollup if !self.source_buffered(&key.project_id, &key.source, key.slice) => None,
+            _ => return Ok(false),
         };
         let Some(date) = chrono::DateTime::from_timestamp_micros(key.slice.start_micros).map(|time| time.date_naive().to_string()) else {
             return Ok(false);
         };
         let source = self.resolve_table(&key.project_id, &key.source).await?;
-        let current = {
-            let table = source.read().await;
-            Self::overlapping_files(&table, &key.project_id, &date, key.slice)?.unwrap_or_default()
-        };
-        if current != proof.content_fp {
+        if !Self::file_overlap_matches(&*source.read().await, &key.project_id, &date, key.slice, expected)? {
             return Ok(false);
         }
         self.empty_rollup_output_current(key, &date).await
@@ -4129,7 +4143,7 @@ impl Database {
         let buckets = TimeSlice::new(key.slice.start_micros.div_euclid(grain) * grain, key.slice.end_micros)?;
         let target = self.resolve_table(&key.project_id, &key.physical_table).await?;
         let table = target.read().await;
-        Ok(Self::overlapping_files(&table, &key.project_id, date, buckets)?.is_none())
+        Self::file_overlap_matches(&table, &key.project_id, date, buckets, None)
     }
 
     /// The `RuntimeEnv` a coordinator compaction unit stages under. Repair gets its own
@@ -4752,25 +4766,19 @@ impl Database {
             }
             // Each tier's prior output per project, from its live tags, so a fusion is
             // priced exactly as the runner will price the fused unit.
-            // (sketches, [(slice, output rows)]) per (tier, project).
-            type Published = (usize, Vec<((i64, i64), u64)>);
-            let mut published: HashMap<(String, String), Published> = HashMap::new();
+            let mut published = HashMap::new();
             for source in crate::schema::registry().list_tables() {
                 for spec in get_schema(&source).map(|schema| schema.rollups.clone()).unwrap_or_default() {
                     let tier = spec.table_name(&source);
                     let Ok(table_ref) = self.resolve_table("default", &tier).await else { continue };
-                    let table = table_ref.read().await;
-                    let Ok(snapshot) = table.snapshot() else { continue };
-                    for add in snapshot.log_data().iter().map(|file| add_action(&file)) {
-                        if let (Some(project), Some(rows)) = (Self::tag_project(&add), Self::published_rows(&add)) {
-                            published.entry((tier.clone(), project.to_owned())).or_insert_with(|| (spec.sketches(), Vec::new())).1.push(rows);
-                        }
+                    if let Ok(slices) = Self::published_slices(&*table_ref.read().await) {
+                        published.insert(tier, (spec.sketches(), slices));
                     }
                 }
             }
             let state_price = |key: &crate::maintenance_coordinator::TaskKey| {
-                let (sketches, rows) = published.get(&(key.physical_table.clone(), key.project_id.clone()))?;
-                let prior = crate::maintenance_coordinator::prior_output_rows(rows.iter().copied(), key.slice)?;
+                let (sketches, slices) = published.get(&key.physical_table)?;
+                let prior = Self::prior_rows(slices, key)?;
                 Some(crate::maintenance_coordinator::rollup_state_bytes(*sketches, Some(prior), 0))
             };
             let report = {
@@ -6543,7 +6551,7 @@ impl Database {
                 let source_key = (key.project_id.clone(), source.to_string(), date.clone());
                 let epoch = || self.rollup_source_epochs.get(&source_key).map_or(0, |entry| *entry.value());
                 let before = epoch();
-                if !self.empty_base_rollup_current(key, publication).await? {
+                if !self.empty_rollup_current(key, publication).await? {
                     let _guard = crate::support::lock_off_worker(&self.rollup_journal_lock);
                     self.rollup_slice_coverage
                         .remove_if(&(key.project_id.clone(), source.to_string(), target.clone(), key.slice.start_micros, key.slice.end_micros), |_, held| {

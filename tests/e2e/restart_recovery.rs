@@ -29,6 +29,13 @@ async fn flushed_rows_survive_restart() -> anyhow::Result<()> {
         insert_n(&client, "f", 5).await?;
         let stats = env.force_flush().await?;
         assert!(stats.buckets_flushed > 0, "expected at least one bucket flushed, got {stats:?}");
+        client.simple_query("HANDOFF").await?;
+        let insert = insert_at(&client, "refused", FROZEN_START_MICROS).await.unwrap_err().downcast::<tokio_postgres::Error>()?;
+        let delete = client.simple_query("DELETE FROM otel_logs_and_spans WHERE project_id = 'e2e_project'").await.unwrap_err();
+        for refusal in [insert, delete] {
+            assert_eq!(refusal.code(), Some(&tokio_postgres::error::SqlState::CANNOT_CONNECT_NOW), "{refusal:?}");
+        }
+        assert_eq!(count_rows(&client, "e2e_project").await?, 5);
         // Client must drop before restart: pgwire shutdown fights in-flight queries.
     }
 

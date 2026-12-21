@@ -204,7 +204,8 @@ impl ProjectRoutingTable {
                 })
             })
             .collect::<DFResult<Vec<_>>>()?;
-        futures::future::try_join_all(writes).await?;
+        crate::write::BufferedWriteLayer::write_statement(self.database.buffered_layer().filter(|_| !self.skip_queue), futures::future::try_join_all(writes))
+            .await?;
         Ok(total_rows)
     }
 
@@ -2076,7 +2077,8 @@ impl DataSink for ProjectRoutingTable {
                     .map_err(|e| DataFusionError::Execution(format!("Insert error for project {} table {}: {}", project_id, self.table_name, e)))
             }
         });
-        futures::future::try_join_all(writes).await?;
+        crate::write::BufferedWriteLayer::write_statement(self.database.buffered_layer().filter(|_| !self.skip_queue), futures::future::try_join_all(writes))
+            .await?;
 
         debug!("write_all: completed insertion of {} total rows", total_row_count);
         Ok(total_row_count as u64)
