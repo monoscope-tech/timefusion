@@ -706,6 +706,10 @@ impl ExecutionPlan for DmlExec {
 
         let future = async move {
             let DmlExec { op_type, table_name, project_id, predicate, assignments, source, database, buffered_layer, session, .. } = this;
+            // Two updates to different fields still replace the whole winner. Serialize
+            // the target read through the last append so neither can restore stale fields.
+            let append = is_version_append(&table_name);
+            let _versions = if append { Some(database.dml_lock(&project_id, &table_name).await.lock_owned().await) } else { None };
             let _histogram_dml = database.histogram_dml_guard(
                 &project_id,
                 &table_name,
@@ -715,7 +719,7 @@ impl ExecutionPlan for DmlExec {
             // in, so invalidating here would only be broader — except when the
             // statement ASSIGNS `timestamp`, which moves rows to a new date and
             // leaves the old partition covering a superseded version.
-            if !is_version_append(&table_name) || assignments.iter().any(|(column, _)| column == "timestamp") {
+            if !append || assignments.iter().any(|(column, _)| column == "timestamp") {
                 database.invalidate_rollup_dml(&project_id, &table_name, predicate.as_ref(), &assignments)?;
             }
             let result = match op_type {
@@ -1030,12 +1034,30 @@ async fn perform_version_append(
     // only, so Variant columns round-trip as raw Structs rather than being
     // wrapped in `variant_to_json` for the wire and re-parsed on the way back.
     let physical = session.create_physical_plan(&plan).await?;
-    let mut stream = datafusion::physical_plan::execute_stream(physical, session.task_ctx())?;
+    let stream = datafusion::physical_plan::execute_stream(physical, session.task_ctx())?.peekable();
+    futures::pin_mut!(stream);
     let mut rows = 0u64;
     let mut suppressed = 0u64;
     let mut retracted = 0u64;
     while let Some(batch) = stream.next().await {
         let mut batch = batch?;
+        // Wide-row decode stays at 2048. Group small enrichment outputs so we scan the
+        // live bucket for superseded versions once per group, without widening the join.
+        if layer.is_some() && source.is_some() && overwrites.is_some() {
+            let mut remaining = (16usize << 20).saturating_sub(batch.get_array_memory_size());
+            let mut group = vec![];
+            while remaining > 0
+                && group.len() < 7
+                && let Some(next) = stream.as_mut().next_if(|r| r.as_ref().is_ok_and(|b| b.get_array_memory_size() <= remaining)).await
+            {
+                let next = next?;
+                remaining -= next.get_array_memory_size();
+                group.push(next);
+            }
+            if !group.is_empty() {
+                batch = concat_batches(&batch.schema(), std::iter::once(&batch).chain(&group))?;
+            }
+        }
         // Marker columns pop in reverse of their push order.
         if overwrites.is_some() && batch.num_columns() > 0 {
             let (rest, overwrite) = pop_marker(&batch)?;
@@ -1139,7 +1161,7 @@ fn pop_marker(batch: &RecordBatch) -> Result<(RecordBatch, datafusion::arrow::ar
 /// Merge-on-read is a property of the SCHEMA alone — never also of whether a
 /// buffered layer is attached, or the same data would resolve differently
 /// across deployments.
-fn is_version_append(table_name: &str) -> bool {
+pub(crate) fn is_version_append(table_name: &str) -> bool {
     crate::schema::get_schema(table_name).is_some_and(|s| s.version_append)
 }
 

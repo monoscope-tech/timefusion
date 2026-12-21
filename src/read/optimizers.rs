@@ -146,6 +146,24 @@ pub fn extract_project_id_from_expr(expr: &Expr) -> Option<String> {
     find_project_id_eq(expr, extract_utf8_string)
 }
 
+/// Only an explicit finite set can admit more than one project's buffered rows.
+/// This is not a single-project proof for pruning, storage routing or admission.
+pub(crate) fn project_set(expr: &Expr) -> Option<Vec<String>> {
+    match expr {
+        Expr::InList(InList { expr, list, negated: false }) if matches!(expr.as_ref(), Expr::Column(c) if c.name == "project_id") => list
+            .iter()
+            .map(|e| match e {
+                Expr::Literal(v, _) => extract_utf8_string(v),
+                _ => None,
+            })
+            .collect(),
+        Expr::BinaryExpr(BinaryExpr { op: Operator::Or, .. }) => {
+            datafusion::logical_expr::utils::split_binary(expr, Operator::Or).into_iter().map(extract_project_id_from_expr).collect()
+        }
+        _ => None,
+    }
+}
+
 pub struct ProjectIdPushdown;
 
 impl ProjectIdPushdown {
@@ -651,7 +669,7 @@ fn wrap_with_variant_to_json(expr: &Expr) -> Expr {
 }
 
 /// Peephole: `json_as_text(variant_to_json(v), 'k')` → the Variant-native
-/// extraction `json_to_pg_text(variant_to_json(variant_get(v, "['k']")))`,
+/// extraction `json_to_pg_text(variant_get(v, "['k']"))`,
 /// avoiding a whole-Variant serialize + re-parse per row.
 ///
 /// Rewritten: an outer `json_as_text` over any chain of `json_get` calls whose
@@ -725,9 +743,7 @@ fn variant_native_extraction(expr: &Expr) -> Option<Expr> {
         return None;
     }
     let leaf = call_udf(&variant_get_udf(), vec![variant.clone(), Expr::Literal(ScalarValue::Utf8(Some(build_variant_path(&path))), None)]);
-    // `variant_get` cannot stringify numeric/boolean leaves, so reuse the
-    // composition `VariantAwareExprPlanner` emits for `->>`.
-    Some(call_udf(&json_to_pg_text_udf(), vec![call_udf(&variant_to_json_udf(), vec![leaf])]))
+    Some(call_udf(&json_to_pg_text_udf(), vec![leaf]))
 }
 
 #[cfg(test)]
@@ -1139,7 +1155,7 @@ pub(crate) fn variant_values(expr: &Expr) -> Option<(&str, &[Expr])> {
         _ => return None,
     };
     let [json] = call(lookup, "json_to_pg_text")?.args.as_slice() else { return None };
-    let mut leaf = call(json, "variant_to_json")?.args.first()?;
+    let mut leaf = call(json, "variant_to_json").and_then(|f| f.args.first()).unwrap_or(json);
     loop {
         let [base, _] = call(leaf, "variant_get").or_else(|| call(leaf, "variant_get_step"))?.args.as_slice() else { return None };
         if let Expr::Column(c) = peel_alias(base) {
@@ -1151,26 +1167,32 @@ pub(crate) fn variant_values(expr: &Expr) -> Option<(&str, &[Expr])> {
 
 /// Safe string leaves appear verbatim in both JSON and flattened indexes. Grams from other keys
 /// can add candidates. The original SQL checks the path and case.
-pub(crate) fn variant_needle(table: &str, expr: &Expr) -> Option<crate::tantivy::udf::PredNode> {
+pub(crate) fn variant_needles(table: &str, filters: &[Expr], cached: bool) -> Option<crate::tantivy::udf::PredNode> {
     use crate::tantivy::udf::{PredNode, TextMatchPred};
-    let (column, values) = variant_values(expr)?;
-    let &(NGRAM3_TOKENIZER, Stored::VariantKv | Stored::VariantJson) = indexed_columns_for(table)?.get(column)? else { return None };
-    // Keep the same gram budget across the whole IN list. If any value
-    // (including a number whose rendering can change) is unsafe, skip it all.
     let mut budget = 128usize;
-    let mut needle = |value: &Expr| {
-        let Expr::Literal(value, _) = value else { return None };
-        let query = utf8_scalar(value)?;
-        budget = budget.checked_sub(query.len())?;
-        (query.len() >= NGRAM_MIN_QUERY_LEN
-            && query.parse::<f64>().is_err()
-            && query.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/')))
-        .then(|| PredNode::Leaf(TextMatchPred { column: column.into(), query: query.clone() }))
-    };
-    match values {
-        [v] => needle(v),
-        _ => Some(PredNode::Or(values.iter().map(needle).collect::<Option<_>>()?)),
-    }
+    let mut nodes = filters.iter().filter_map(|expr| {
+        let (column, values) = variant_values(expr)?;
+        let &(NGRAM3_TOKENIZER, Stored::VariantKv | Stored::VariantJson) = indexed_columns_for(table)?.get(column)? else { return None };
+        // A list must be safe in full. Charge only accepted conjuncts to the shared budget.
+        let mut remaining = budget;
+        let mut needle = |value: &Expr| {
+            let Expr::Literal(value, _) = value else { return None };
+            let query = utf8_scalar(value)?;
+            remaining = remaining.checked_sub(query.len())?;
+            (query.len() >= NGRAM_MIN_QUERY_LEN
+                && query.parse::<f64>().is_err()
+                && query.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/')))
+            .then(|| PredNode::Leaf(TextMatchPred { column: column.into(), query: query.clone() }))
+        };
+        let node = match values {
+            [v] => needle(v)?,
+            _ => PredNode::Or(values.iter().map(needle).collect::<Option<_>>()?),
+        };
+        budget = remaining;
+        Some(node)
+    });
+    // With uncached Parquet the extra round trips to intersect and fetch sparse rows outweigh the saved decode.
+    if cached { crate::tantivy::udf::combine(true, nodes) } else { nodes.next() }
 }
 
 /// The indexed column `e` reads as exactly the text its index holds, with its tokenizer:

@@ -443,7 +443,9 @@ impl Database {
     }
 
     pub(crate) async fn dml_lock(&self, project_id: &str, table_name: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.dml_locks.entry(self.table_lock_key(project_id, table_name).await).or_default().clone()
+        // A merge rewrites a physical log. Version appends only read and replace one project's rows.
+        let key = if crate::dml::is_version_append(table_name) { table_key(project_id, table_name) } else { self.table_lock_key(project_id, table_name).await };
+        self.dml_locks.entry(key).or_default().clone()
     }
 
     /// Per-physical-table Delta commit lock.
@@ -948,6 +950,7 @@ impl Database {
                             added(&committed),
                             committed,
                             watermark.is_some(),
+                            Some(commit_guard),
                         )
                         .await;
                     return Ok(added);
@@ -984,6 +987,7 @@ impl Database {
                                     added(&committed),
                                     committed,
                                     true,
+                                    None,
                                 )
                                 .await);
                         }
@@ -1070,9 +1074,8 @@ impl Database {
                     {
                         journal.note_committed(version);
                     }
-                    drop(commit_guard);
                     let t_record = std::time::Instant::now();
-                    let added = self.record_committed_write(table_ref, projects, table_name, added(&new_table), new_table, warm).await;
+                    let added = self.record_committed_write(table_ref, projects, table_name, added(&new_table), new_table, warm, Some(commit_guard)).await;
                     info!(
                         "commit_timing project={} table={} refresh_ms={} build_ms={} record_ms={} files={}",
                         projects[0].0,
@@ -1118,7 +1121,7 @@ impl Database {
                         CommitProbe::Landed => {
                             warn!("{subject} reported an error but LANDED (post-commit hook failed) — draining bucket: {e}");
                             let post = { table_ref.read().await.clone() };
-                            Ok(self.record_committed_write(table_ref, projects, table_name, added(&post), post, warm).await)
+                            Ok(self.record_committed_write(table_ref, projects, table_name, added(&post), post, warm, None).await)
                         }
                         CommitProbe::NotLanded => Err(anyhow::anyhow!("staged commit failed: {}", e)),
                         CommitProbe::Inconclusive => {
@@ -1247,7 +1250,7 @@ impl Database {
     #[allow(clippy::too_many_arguments)]
     async fn record_committed_write(
         &self, table_ref: &Arc<RwLock<DeltaTable>>, projects: &[(&str, &[(String, i64)])], table_name: &str, added: Vec<String>, new_table: DeltaTable,
-        warm: bool,
+        warm: bool, commit_guard: Option<tokio::sync::MutexGuard<'_, ()>>,
     ) -> Vec<String> {
         // Jitter anchor + logging identity: any member of the physical group is
         // equivalent, since they all commit to the same log.
@@ -1271,6 +1274,8 @@ impl Database {
                 *shared = new_table;
             }
         }
+        // A queued writer must clone the published version. Cache warming can overlap the next commit.
+        drop(commit_guard);
         // Warm freshly-flushed files, which are queried next. Gated on `warm` (only the
         // BufferedWriteLayer flush path sets it): direct inserts from tests and tools must
         // not spawn detached warm tasks whose in-flight connections outlive a short-lived

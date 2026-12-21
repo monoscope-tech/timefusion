@@ -247,3 +247,13 @@ SELECT COALESCE(SUM(value::bigint) FILTER (WHERE key IN ('a', 'b')), 0) || '/' |
 FROM metrics
 ----
 3/1
+
+# A window orders the DISTINCT input after a soft limit was installed.
+query TI rowsort
+WITH events(tid, id, matched) AS (VALUES ('a',1,true), ('a',1,true), ('a',2,false), ('b',3,true), ('c',4,false)),
+     evidence AS (SELECT *, bool_or(matched) OVER (PARTITION BY tid) AS relevant FROM events)
+SELECT DISTINCT tid, id FROM evidence WHERE relevant LIMIT 1025
+----
+a 1
+a 2
+b 3

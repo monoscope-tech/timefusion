@@ -969,7 +969,7 @@ impl ProjectRoutingTable {
         use crate::tantivy::udf::{PredNode, collect_text_match_tree};
         let text = project.and_then(|_| collect_text_match_tree(&self.apply_time_series_optimizations(routed_filters)));
         let variant = if project.is_some() && mutable.is_some() && self.database.config.tantivy.route_equality() {
-            routed_filters.iter().find_map(|f| crate::read::optimizers::variant_needle(&self.table_name, f))
+            crate::read::optimizers::variant_needles(&self.table_name, routed_filters, self.database.object_store_cache().is_some())
         } else {
             None
         };
@@ -1025,7 +1025,7 @@ impl ProjectRoutingTable {
             let mut min_sel_pct = tcfg.prefilter_min_selectivity_pct() as u64;
             // Dense attribute lists cost more to materialize than reading a
             // recent page directly. Reuse the refusal cache for wider windows.
-            if variant_only && matches!(tree, PredNode::Or(_)) {
+            if variant_only && !matches!(tree, PredNode::Leaf(_)) {
                 max_hits = max_hits.min(1024);
                 min_sel_pct = min_sel_pct.min(1);
             }
@@ -1322,11 +1322,33 @@ impl ProjectRoutingTable {
         // version's row while its match-bearing sibling is in another leg breaks keep-greatest.
         let mem_tree = text_match_tree.as_ref().filter(|_| mutable.is_none());
         let mem_plan_started = std::time::Instant::now();
+        // A shared version-append scan can union memory partitions before dedup.
+        // Never import a custom table's buffer into the unified Delta snapshot.
+        let projects = if project.is_none()
+            && mutable.is_some()
+            && let Some(mut ids) = optimized_filters.iter().find_map(crate::read::optimizers::project_set)
+        {
+            let storage = self.database.storage_configs.read().await;
+            ids.retain(|p| !storage.contains_key(&table_key(p, &self.table_name)));
+            Some(ids)
+        } else {
+            None
+        };
         let scan_mem = |keep: Option<&[usize]>| {
-            layer.query_partitioned_with_text_match(project_id, &self.table_name, &optimized_filters, mem_tree, keep).unwrap_or_else(|e| {
-                warn!("Failed to query mem buffer: {}", e);
-                Default::default()
-            })
+            let read = |pid: &str| {
+                layer.query_partitioned_with_text_match(pid, &self.table_name, &optimized_filters, mem_tree, keep).unwrap_or_else(|e| {
+                    warn!("Failed to query mem buffer: {}", e);
+                    Default::default()
+                })
+            };
+            let Some(ids) = &projects else { return read(project_id) };
+            let mut leg = crate::write::mem_buffer::MemLeg { sorted: true, ..Default::default() };
+            for p in ids.iter().unique() {
+                let part = read(p);
+                leg.sorted &= part.sorted;
+                leg.partitions.extend(part.partitions);
+            }
+            leg
         };
         let narrow = self.mem_leg_columns(projection);
         let narrowed = scan_mem(narrow.as_deref());
