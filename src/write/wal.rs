@@ -1392,7 +1392,11 @@ pub(crate) fn deserialize_record_batch(data: &[u8]) -> Result<RecordBatch, WalEr
 }
 
 fn serialize_wal_entry(entry: &WalEntry) -> Result<Vec<u8>, WalError> {
-    Ok([&WAL_MAGIC[..], &[WAL_VERSION, entry.operation as u8], &bincode::encode_to_vec(entry, BINCODE_CONFIG)?[..]].concat())
+    let mut frame = Vec::with_capacity(entry.data.len() + entry.project_id.len() + entry.table_name.len() + 64);
+    frame.extend_from_slice(&WAL_MAGIC);
+    frame.extend_from_slice(&[WAL_VERSION, entry.operation as u8]);
+    bincode::encode_into_std_write(entry, &mut frame, BINCODE_CONFIG)?;
+    Ok(frame)
 }
 
 fn deserialize_wal_entry(data: &[u8]) -> Result<WalEntry, WalError> {
@@ -2159,7 +2163,9 @@ mod tests {
         assert_eq!(batch.num_columns(), deserialized.num_columns());
 
         let entry = WalEntry::new("project-123", "test_table", WalOperation::Insert, vec![1, 2, 3, 4, 5]);
-        let back = deserialize_wal_entry(&serialize_wal_entry(&entry).unwrap()).unwrap();
+        let encoded = serialize_wal_entry(&entry).unwrap();
+        assert_eq!(&encoded[6..], bincode::encode_to_vec(&entry, BINCODE_CONFIG).unwrap());
+        let back = deserialize_wal_entry(&encoded).unwrap();
         assert_eq!(
             (back.timestamp_micros, back.project_id, back.table_name, back.operation, back.data),
             (entry.timestamp_micros, entry.project_id, entry.table_name, entry.operation, entry.data)

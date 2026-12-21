@@ -781,18 +781,17 @@ type RollupSourceKey = (String, String, String);
 type RollupCoverageKey = (String, String, String, String);
 type RollupSliceCoverageKey = (String, String, String, i64, i64);
 
+type TierSliceKey = (i64, i64, String);
+
 /// Rollup slice coverage, plus each `(project, source)`'s keys in order. Reads deref to the
 /// map; mutations go through the shadowing methods below, which keep the index in step, so
 /// the per-insert invalidation can visit one project's slices instead of every slice held.
-/// The index is written before the map on insert and after it on removal, and neither lock
-/// is held across the other.
-/// One `(project, source)`'s slices as `(start, end, tier)`.
-type SlicesOf = std::collections::BTreeSet<(i64, i64, String)>;
-
+/// Writers update the index under the map entry lock, so concurrent removal and
+/// republication cannot leave a live slice unindexed. Readers snapshot index keys first.
 #[derive(Debug)]
 struct CoverageBySource<V = RollupCoverage> {
     map: dashmap::DashMap<RollupSliceCoverageKey, V>,
-    index: dashmap::DashMap<(String, String), SlicesOf>,
+    index: dashmap::DashMap<(String, String), std::collections::BTreeSet<TierSliceKey>>,
 }
 
 impl<V> Default for CoverageBySource<V> {
@@ -809,7 +808,7 @@ impl<V> std::ops::Deref for CoverageBySource<V> {
 }
 
 impl<V> CoverageBySource<V> {
-    fn split(key: &RollupSliceCoverageKey) -> ((String, String), (i64, i64, String)) {
+    fn split(key: &RollupSliceCoverageKey) -> ((String, String), TierSliceKey) {
         ((key.0.clone(), key.1.clone()), (key.3, key.4, key.2.clone()))
     }
 
@@ -822,29 +821,39 @@ impl<V> CoverageBySource<V> {
     }
 
     fn insert(&self, key: RollupSliceCoverageKey, value: V) -> Option<V> {
-        let (pair, slice) = Self::split(&key);
+        let slot = self.map.entry(key);
+        if let dashmap::mapref::entry::Entry::Occupied(mut held) = slot {
+            return Some(held.insert(value));
+        }
+        let (pair, slice) = Self::split(slot.key());
         self.index.entry(pair).or_default().insert(slice);
-        self.map.insert(key, value)
+        slot.insert(value);
+        None
     }
 
     fn remove(&self, key: &RollupSliceCoverageKey) -> Option<(RollupSliceCoverageKey, V)> {
-        self.map.remove(key).inspect(|_| self.unindex(key))
+        self.remove_if(key, |_, _| true)
     }
 
     fn remove_if(&self, key: &RollupSliceCoverageKey, f: impl FnOnce(&RollupSliceCoverageKey, &V) -> bool) -> Option<(RollupSliceCoverageKey, V)> {
-        self.map.remove_if(key, f).inspect(|_| self.unindex(key))
+        self.map.remove_if(key, |k, v| {
+            let remove = f(k, v);
+            if remove {
+                self.unindex(k);
+            }
+            remove
+        })
     }
 
+    #[cfg(test)]
     fn retain(&self, mut f: impl FnMut(&RollupSliceCoverageKey, &mut V) -> bool) {
-        let mut dropped = vec![];
         self.map.retain(|key, value| {
             let keep = f(key, value);
             if !keep {
-                dropped.push(key.clone());
+                self.unindex(key);
             }
             keep
         });
-        dropped.iter().for_each(|key| self.unindex(key));
     }
 
     #[cfg(test)]
@@ -854,16 +863,32 @@ impl<V> CoverageBySource<V> {
     }
 
     /// `(project, source)`'s keys, ordered by slice start: the hot paths' view.
-    fn keys_in(&self, project: &str, source: &str) -> Vec<RollupSliceCoverageKey> {
+    fn keys_in(&self, project: &str, source: &str, mut select: impl FnMut(&TierSliceKey) -> bool) -> Vec<RollupSliceCoverageKey> {
         self.index
             .get(&(project.to_owned(), source.to_owned()))
-            .map(|slices| slices.iter().map(|(start, end, tier)| (project.to_owned(), source.to_owned(), tier.clone(), *start, *end)).collect())
+            .map(|slices| {
+                slices.iter().filter(|s| select(s)).map(|(start, end, tier)| (project.to_owned(), source.to_owned(), tier.clone(), *start, *end)).collect()
+            })
             .unwrap_or_default()
     }
 
-    /// [`Self::retain`] over one `(project, source)`.
-    fn retain_in(&self, project: &str, source: &str, mut keep: impl FnMut(&RollupSliceCoverageKey) -> bool) {
-        for key in self.keys_in(project, source).into_iter().filter(|key| !keep(key)) {
+    fn filter_slices<T>(
+        &self, only: Option<&str>, source: &str, select: impl Fn(&str, i64, i64) -> bool, mut map: impl FnMut(&RollupSliceCoverageKey, &V) -> Option<T>,
+    ) -> impl Iterator<Item = T> {
+        if let Some(project) = only {
+            let keys = self.keys_in(project, source, |(start, end, tier)| select(tier, *start, *end));
+            itertools::Either::Left(keys.into_iter().filter_map(move |key| map(&key, self.get(&key)?.value())))
+        } else {
+            itertools::Either::Right(self.iter().filter_map(move |entry| {
+                let key = entry.key();
+                (key.1 == source && select(&key.2, key.3, key.4)).then(|| map(key, entry.value()))?
+            }))
+        }
+    }
+
+    /// Remove only matching keys from one project and source.
+    fn retain_in(&self, project: &str, source: &str, mut keep: impl FnMut(&TierSliceKey) -> bool) {
+        for key in self.keys_in(project, source, |k| !keep(k)) {
             self.remove(&key);
         }
     }
@@ -887,15 +912,22 @@ mod coverage_by_source_tests {
         let mut visited = 0;
         coverage.retain_in("p7", "logs", |k| {
             visited += 1;
-            k.3 >= 300
+            k.0 >= 300
         });
         assert_eq!(visited, 10, "only p7's slices are visited, not all 1,000");
-        coverage.remove_if(&key(8, 0), |_, _| true);
+        assert_eq!(coverage.keys_in("p7", "logs", |(start, ..)| *start < 360), [key(7, 300)]);
+        assert_eq!(coverage.insert(key(8, 0), 1), Some(0));
+        assert!(coverage.remove_if(&key(8, 0), |_, held| *held == 0).is_none());
+        assert_eq!(coverage.remove_if(&key(8, 0), |_, held| *held == 1), Some((key(8, 0), 1)));
         coverage.retain(|k, _| k.0 != "p9");
-        let indexed = |c: &CoverageBySource<u32>| (0..100).flat_map(|p| c.keys_in(&format!("p{p}"), "logs")).collect::<std::collections::BTreeSet<_>>();
+        let indexed =
+            |c: &CoverageBySource<u32>| (0..100).flat_map(|p| c.keys_in(&format!("p{p}"), "logs", |_| true)).collect::<std::collections::BTreeSet<_>>();
         let held = coverage.iter().map(|e| e.key().clone()).collect::<std::collections::BTreeSet<_>>();
         assert_eq!(indexed(&coverage), held);
         assert_eq!(held.len(), 1_000 - 5 - 1 - 10);
+        let matching =
+            |project| coverage.filter_slices(project, "logs", |tier, start, end| tier == "1m" && start < 360 && end > 240, |k, _| Some(k.clone())).count();
+        assert_eq!((matching(Some("p7")), matching(Some("p9")), matching(None)), (1, 0, 197));
         coverage.clear();
         assert!(indexed(&coverage).is_empty());
     }
@@ -3810,11 +3842,12 @@ impl Database {
 
         let record_metrics = self.config.memory.timefusion_tracing_record_metrics;
 
-        // Cell-capped preview formatter — the default renders whole cell values,
-        // which can be arbitrarily large.
+        // A preview pins a slice of each partition's first wide batch until the
+        // operator finishes. Keep plan metrics, sample row values only at TRACE.
+        let preview = tracing::enabled!(target: "timefusion::preview", tracing::Level::TRACE);
         let tracing_options = InstrumentationOptions::builder()
             .record_metrics(record_metrics)
-            .preview_limit(5)
+            .preview_limit(if preview { 5 } else { 0 })
             .preview_fn(Arc::new(crate::observability::capped_preview_fn))
             .build();
 

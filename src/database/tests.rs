@@ -10155,6 +10155,37 @@ async fn count_of(ctx: &SessionContext, sql: &str) -> Result<i64> {
     Ok(batches[0].column(0).as_any().downcast_ref::<arrow::array::Int64Array>().expect("an Int64 aggregate").value(0))
 }
 
+async fn scan_whole_files(ctx: &SessionContext, query: &str) -> Result<Vec<RecordBatch>> {
+    let plan = ctx.sql(query).await?.create_physical_plan().await?;
+    let nodes = plan_nodes(&plan);
+    let files: Vec<_> = nodes
+        .iter()
+        .filter_map(|node| node.downcast_ref::<DataSourceExec>()?.data_source().downcast_ref::<FileScanConfig>())
+        .flat_map(|scan| scan.file_groups.iter().flat_map(|group| group.iter()))
+        .collect();
+    assert!(!files.is_empty(), "must inspect the actual Parquet scan");
+    assert!(files.iter().all(|file| file.range.is_none()), "deletion masks and physical ordinals require whole-file scans");
+    Ok(datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?)
+}
+
+#[tokio::test]
+async fn first_dv_uses_physical_positions_across_row_groups() -> Result<()> {
+    let (_, _, table) = mem_table("first_dv", int_id_cols()).await?;
+    let props = WriterProperties::builder().set_max_row_group_row_count(Some(1021)).build();
+    let table = table.write(vec![int_id_batch((1..=16_384).collect())]).with_writer_properties(props).await?;
+    let snapshot = Arc::new(table.snapshot()?.snapshot().clone());
+    let files = snapshot.log_data().iter().map(|f| f.path().to_string()).collect_vec();
+    assert_eq!(files.len(), 1);
+    let provider = Database::narrow_provider(table.log_store(), snapshot, files, Some("file_id"), Some("row_ordinal")).await?;
+    let mut config = datafusion::prelude::SessionConfig::new().with_batch_size(256).with_target_partitions(4);
+    config.options_mut().optimizer.repartition_file_min_size = 0;
+    let ctx = SessionContext::new_with_config(config);
+    ctx.register_table("dv", provider)?;
+    let rows = scan_whole_files(&ctx, "SELECT COUNT(*) FROM dv WHERE id >= 3 AND id = row_ordinal").await?;
+    assert_eq!(rows[0].column(0).as_any().downcast_ref::<arrow::array::Int64Array>().unwrap().value(0), 16_382);
+    Ok(())
+}
+
 #[tokio::test]
 async fn dv_scan_preserves_physical_positions_under_file_repartitioning() -> Result<()> {
     use deltalake::delta_datafusion::TableProviderBuilder;
@@ -10192,16 +10223,7 @@ async fn dv_scan_preserves_physical_positions_under_file_repartitioning() -> Res
             "+----+-------------+\n| id | row_ordinal |\n+----+-------------+\n| 1  | 1           |\n| 3  | 3           |\n| 4  | 4           |\n+----+-------------+",
         ),
     ] {
-        let plan = ctx.sql(query).await?.create_physical_plan().await?;
-        let nodes = plan_nodes(&plan);
-        let files: Vec<_> = nodes
-            .iter()
-            .filter_map(|node| node.downcast_ref::<DataSourceExec>()?.data_source().downcast_ref::<FileScanConfig>())
-            .flat_map(|scan| scan.file_groups.iter().flat_map(|group| group.iter()))
-            .collect();
-        assert!(!files.is_empty(), "must inspect the actual Parquet scan");
-        assert!(files.iter().all(|file| file.range.is_none()), "deletion masks and physical ordinals require whole-file scans");
-        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+        let batches = scan_whole_files(&ctx, query).await?;
         assert_eq!(datafusion::arrow::util::pretty::pretty_format_batches(&batches)?.to_string(), expected);
     }
     assert_eq!(count_of(&ctx, "SELECT COUNT(*) FROM dv WHERE id >= 2").await?, 2, "filtered count must exclude the deleted row");

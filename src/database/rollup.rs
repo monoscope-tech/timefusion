@@ -334,13 +334,15 @@ impl Database {
             // witnessed the partition as it stands now.
             let by_date: HashMap<String, Vec<(RollupSliceCoverageKey, RollupCoverage)>> = self
                 .rollup_slice_coverage
-                .iter()
-                .filter_map(|entry| {
-                    let (slice_project, source, target, start, end) = entry.key();
-                    let overlaps = slice_project == project && source == &route.source && target == &route.target && *start < route.hi && *end > route.lo;
-                    let date = overlaps.then(|| chrono::DateTime::from_timestamp_micros(*start))??.date_naive().to_string();
-                    Some((date, (entry.key().clone(), entry.value().clone())))
-                })
+                .filter_slices(
+                    Some(project),
+                    &route.source,
+                    |target, start, end| target == route.target && start < route.hi && end > route.lo,
+                    |key, coverage| {
+                        let date = chrono::DateTime::from_timestamp_micros(key.3)?.date_naive().to_string();
+                        Some((date, (key.clone(), coverage.clone())))
+                    },
+                )
                 .into_group_map();
             for (date, slices) in by_date {
                 let day = chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d").map_err(|_| crate::rollup::MissReason::IncompleteCoverage)?;

@@ -1133,38 +1133,28 @@ impl MemBuffer {
         })
     }
 
-    /// Project every bucket whose id passes `filter`, across all tables,
-    /// through `mk`. The per-table `collect` is load-bearing — the DashMap
-    /// refs cannot outlive the closure.
-    fn buckets_where<T>(&self, filter: impl Fn(i64) -> bool, mk: impl Fn(&TableKey, i64, &TimeBucket) -> T) -> Vec<T> {
-        self.tables
-            .iter()
-            .flat_map(|t| t.value().buckets.iter().filter(|b| filter(*b.key())).map(|b| mk(t.key(), *b.key(), b.value())).collect::<Vec<_>>())
-            .collect()
+    // Keep the per-table collect inside the closure so no DashMap guard escapes.
+    fn buckets_where<T>(&self, select: impl Fn(&TableKey, i64, &TimeBucket) -> Option<T>) -> Vec<T> {
+        self.tables.iter().flat_map(|t| t.value().buckets.iter().filter_map(|b| select(t.key(), *b.key(), b.value())).collect::<Vec<_>>()).collect()
     }
 
-    /// `(bucket_id, created_micros, memory_bytes)` for every bucket matching
-    /// `filter`. The same id can appear once per (project, table).
+    /// The same id can appear once per (project, table).
     pub fn bucket_flush_meta(&self, filter: impl Fn(i64) -> bool) -> Vec<(i64, i64, usize)> {
-        self.buckets_where(filter, |_, id, b| (id, b.created_micros.load(Ordering::Relaxed), b.memory_bytes.load(Ordering::Relaxed)))
+        self.buckets_where(|_, id, b| filter(id).then(|| b.flush_meta(id)))
+    }
+
+    pub(super) fn selected_bucket_keys(&self, filter: impl Fn(i64, &TimeBucket) -> bool) -> Vec<(String, String, i64)> {
+        self.buckets_where(|(project, table), id, b| filter(id, b).then(|| (project.to_string(), table.to_string(), id)))
     }
 
     /// Buckets whose last `min_dirty` snapshot flushes all finished dirty.
     pub fn dirty_livelocked_keys(&self, min_dirty: u32) -> Vec<(String, String, i64)> {
-        self.buckets_where(
-            |_| true,
-            |(project_id, table_name), id, b| {
-                (b.dirty_flushes.load(Ordering::Relaxed) >= min_dirty).then(|| (project_id.to_string(), table_name.to_string(), id))
-            },
-        )
-        .into_iter()
-        .flatten()
-        .collect()
+        self.selected_bucket_keys(|_, b| b.dirty_flushes.load(Ordering::Relaxed) >= min_dirty)
     }
 
     /// (project_id, table_name, bucket_id) for every bucket whose id passes `filter`.
     pub fn bucket_keys(&self, filter: impl Fn(i64) -> bool) -> Vec<(String, String, i64)> {
-        self.buckets_where(filter, |(project_id, table_name), id, _| (project_id.to_string(), table_name.to_string(), id))
+        self.selected_bucket_keys(|id, _| filter(id))
     }
 
     #[instrument(skip(self, batches), fields(project_id, table_name, batch_count))]
@@ -2518,6 +2508,10 @@ impl TableBuffer {
 }
 
 impl TimeBucket {
+    pub(super) fn flush_meta(&self, id: i64) -> (i64, i64, usize) {
+        (id, self.created_micros.load(Ordering::Relaxed), self.memory_bytes.load(Ordering::Relaxed))
+    }
+
     fn new() -> Self {
         Self {
             batches: Mutex::new(Vec::new()),
