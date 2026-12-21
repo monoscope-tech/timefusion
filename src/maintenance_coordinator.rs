@@ -1933,15 +1933,7 @@ impl TaskJournal {
             // slice would outrank them forever. Only with no live descendant is this fresh
             // debt, and then it is a NEW unit: attempts start over.
             if self.snapshot.tasks[index].state == TaskState::Superseded {
-                let parent = &self.snapshot.tasks[index].key;
-                let live_descendant = self.snapshot.tasks.iter().any(|task| {
-                    task.key != *parent
-                        && Self::same_cell(&task.key, parent)
-                        && task.key.slice.start_micros >= parent.slice.start_micros
-                        && task.key.slice.end_micros <= parent.slice.end_micros
-                        && task.state.is_active()
-                });
-                if live_descendant {
+                if self.active_children(&key).next().is_some() {
                     return false;
                 }
                 repend(&mut self.snapshot.tasks[index], deadline_micros, true);
@@ -2185,28 +2177,38 @@ impl TaskJournal {
         true
     }
 
+    fn active_overlaps<'a>(&'a self, key: &'a TaskKey) -> impl Iterator<Item = &'a MaintenanceTask> {
+        // Within each operation TaskKey sorts by table, source, project and then slice.
+        let first = TaskKey { slice: TimeSlice { start_micros: i64::MIN, end_micros: i64::MIN + 1 }, ..key.clone() };
+        self.claimable
+            .get(&key.operation)
+            .into_iter()
+            .flat_map(move |keys| keys.range(&first..))
+            .take_while(move |k| Self::same_cell(k, key) && k.slice.start_micros < key.slice.end_micros)
+            .filter(move |k| *k != key && k.slice.end_micros > key.slice.start_micros)
+            .filter_map(|k| self.task(k))
+            .filter(|t| t.state.is_active())
+    }
+
+    fn active_children<'a>(&'a self, key: &'a TaskKey) -> impl Iterator<Item = &'a MaintenanceTask> {
+        self.active_overlaps(key).filter(move |t| key.slice.start_micros <= t.key.slice.start_micros && t.key.slice.end_micros <= key.slice.end_micros)
+    }
+
     /// A base unit reads all current source for its slice, so queued base units strictly inside
     /// it are redundant; left queued they block derived claims over work already being done. If
     /// the covering unit fails it retries (or splits) as the superset, and dirt landing after the
     /// claim re-pends through invalidation.
     fn supersede_contained_base_units(&mut self, key: &TaskKey) {
         let mut absorbed = Vec::new();
-        self.edit_tasks(
-            |task| {
-                task.key != *key
-                    && task.key.operation == Operation::BaseRollup
-                    && task.state.is_waiting()
-                    && Self::same_cell(&task.key, key)
-                    && key.slice.start_micros <= task.key.slice.start_micros
-                    && task.key.slice.end_micros <= key.slice.end_micros
-            },
-            |task| {
-                absorbed.extend(task.required());
-                task.dirty.clear();
-                task.state = TaskState::Superseded;
-                task.retry_reason = Some("covered_by_running_base_unit".to_owned());
-            },
-        );
+        let children: Vec<_> = self.active_children(key).filter(|t| t.state.is_waiting()).map(|t| t.key.clone()).collect();
+        for child in children {
+            let Some(task) = self.task_mut(&child) else { continue };
+            absorbed.extend(task.required());
+            task.dirty.clear();
+            task.state = TaskState::Superseded;
+            task.retry_reason = Some("covered_by_running_base_unit".to_owned());
+            self.mark_dirty(child);
+        }
         // Only a covering unit that knows its own dirt: an empty one already requires all of it.
         if let Some(task) = self.task_mut(key).filter(|task| !task.dirty.is_empty())
             && task.add_dirty(absorbed)
@@ -2317,7 +2319,6 @@ impl TaskJournal {
         // Only compaction admits on the queued estimate. Dedup reprices after preflight.
         let compaction = matches!(operation, Operation::HotPacking | Operation::SealedConsolidation | Operation::Repair);
         for (index, task) in self.claim_candidates(operation) {
-            // Recheck even stale prices before the fairness reservation can expire.
             if task.refused_state_bytes > budget.sealed
                 && (task.refused_state_bytes > budget.frontier || !is_live_frontier(task.key.slice, now_micros))
                 && task.state == TaskState::Retry
@@ -2395,14 +2396,16 @@ impl TaskJournal {
             })
         };
         let (mut fallback, mut next): (Option<&MaintenanceTask>, Option<&MaintenanceTask>) = (None, None);
-        for task in
-            ranked.iter().filter(|(candidate, ..)| *candidate == class).map(|(_, index, ..)| task_at(*index)).filter(|task| self.dependencies_complete(task))
-        {
-            if beats(task, fallback) {
-                fallback = Some(task);
-            }
-            if task.key.project_id.as_str() > cursor && beats(task, next) {
-                next = Some(task);
+        for task in ranked.iter().filter(|(candidate, ..)| *candidate == class).map(|(_, index, ..)| task_at(*index)) {
+            let slot = if task.key.project_id.as_str() > cursor {
+                &mut next
+            } else if next.is_none() {
+                &mut fallback
+            } else {
+                continue;
+            };
+            if beats(task, *slot) && self.dependencies_complete(task) {
+                *slot = Some(task);
             }
         }
         Some(next.or(fallback)?.key.clone())
@@ -2446,6 +2449,10 @@ impl TaskJournal {
     fn dependencies_complete(&self, task: &MaintenanceTask) -> bool {
         if task.key.operation != Operation::DerivedRollup {
             return true;
+        }
+        // An hour and its enclosing day would race to replace the same tier files.
+        if self.active_overlaps(&task.key).any(|t| t.state == TaskState::Running) {
+            return false;
         }
         let base_table = Self::required_parent_table(task);
         // Historical coverage need not have retained completed build tasks.
@@ -6126,6 +6133,30 @@ mod tests {
     /// A derived-rollup key on the 1h tier — the shape `invalidate` mints.
     fn derived_key(project: &str, start: i64, width: i64) -> TaskKey {
         task_in("rollup_1h", project, start, start + width, Operation::DerivedRollup).key
+    }
+
+    #[test_case::test_case((0, 24), (5, 1) ; "day already running")]
+    #[test_case::test_case((5, 1), (0, 24) ; "hour already running")]
+    #[test_case::test_case((5, 2), (6, 2) ; "partial overlap")]
+    fn concurrent_derived_publications_are_disjoint((at, width): (i64, i64), (next, span): (i64, i64)) {
+        let (_dir, mut journal) = new_journal();
+        let hour = DAY_MICROS / 24;
+        let running = derived_key("a", at * hour, width * hour);
+        let waiting = derived_key("a", next * hour, span * hour);
+        let adjacent = derived_key("a", (at + width) * hour, hour);
+        let other = derived_key("b", at * hour, width * hour);
+        for key in [&running, &waiting, &adjacent, &other] {
+            journal.enqueue_with_base_tier(key.clone(), 0, 1, 0, true);
+        }
+        journal.claim_exact(&running, 0, false).unwrap();
+        journal.rebuild_claimable();
+        assert_eq!(journal.refusal_reason(journal.task(&waiting).unwrap(), 0), Some("dependencies"));
+        assert!(journal.claim_exact(&waiting, 0, false).is_none());
+        let keys = std::iter::from_fn(|| journal.claim_next(Operation::DerivedRollup, 0, false).map(|t| t.key)).collect::<HashSet<_>>();
+        assert_eq!(keys, HashSet::from([adjacent.clone(), other]));
+        journal.complete(&running);
+        journal.complete(&adjacent);
+        assert_eq!(journal.claim_next(Operation::DerivedRollup, 0, false).unwrap().key, waiting);
     }
 
     /// A tier unit as the planner just minted it: named tier, due now, and freshly

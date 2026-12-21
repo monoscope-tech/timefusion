@@ -51,8 +51,7 @@ use crate::{
 /// Reject larger `UPDATE ... FROM` sources before materializing them.
 const MAX_UPDATE_SOURCE_ROWS: usize = 1_000_000;
 const SLOW_DML_PHASE_US: u64 = 1_000_000;
-// Keep composite joins at 256 rows. A single-key join fits twice as many rows
-// in the same 512 literals.
+// Keep composite joins at 256 rows. A single trace can fan out to thousands of rows.
 const MOR_KEY_PUSHDOWN_ROWS: usize = 256;
 
 fn log_slow_phase(phase: &'static str, table_name: &str, project_id: &str, started: Instant, rows: Option<u64>) {
@@ -709,7 +708,14 @@ impl ExecutionPlan for DmlExec {
             // Two updates to different fields still replace the whole winner. Serialize
             // the target read through the last append so neither can restore stale fields.
             let append = is_version_append(&table_name);
-            let _versions = if append { Some(database.dml_lock(&project_id, &table_name).await.lock_owned().await) } else { None };
+            let _versions = if append {
+                let started = Instant::now();
+                let guard = database.dml_lock(&project_id, &table_name).await.lock_owned().await;
+                log_slow_phase("version_lock_wait", &table_name, &project_id, started, None);
+                Some(guard)
+            } else {
+                None
+            };
             let _histogram_dml = database.histogram_dml_guard(
                 &project_id,
                 &table_name,
@@ -722,16 +728,18 @@ impl ExecutionPlan for DmlExec {
             if !append || assignments.iter().any(|(column, _)| column == "timestamp") {
                 database.invalidate_rollup_dml(&project_id, &table_name, predicate.as_ref(), &assignments)?;
             }
-            let result = match op_type {
-                DmlOperation::Update => {
-                    perform_update_with_buffer(&database, buffered_layer.as_ref(), &table_name, &project_id, predicate, assignments, source, session, &span)
-                        .await
+            let result = BufferedWriteLayer::write_statement(buffered_layer.as_ref().filter(|_| append), async {
+                match op_type {
+                    DmlOperation::Update => {
+                        perform_update_with_buffer(&database, buffered_layer.as_ref(), &table_name, &project_id, predicate, assignments, source, session, &span)
+                            .await
+                    }
+                    DmlOperation::Delete => {
+                        perform_delete_with_buffer(&database, buffered_layer.as_ref(), &table_name, &project_id, predicate, session, &span).await
+                    }
                 }
-                DmlOperation::Delete => {
-                    perform_delete_with_buffer(&database, buffered_layer.as_ref(), &table_name, &project_id, predicate, session, &span).await
-                }
-            };
-
+            })
+            .await;
             result
                 .inspect(|rows| {
                     span.record("rows.affected", rows);
@@ -1279,7 +1287,11 @@ async fn perform_update_with_buffer(
 
 fn bounded_mor_source_chunks(source: UpdateSource) -> Vec<UpdateSource> {
     let rows = source.batch.num_rows();
-    let cap = if source.join_keys.len() == 1 { MOR_KEY_PUSHDOWN_ROWS * 2 } else { MOR_KEY_PUSHDOWN_ROWS };
+    let cap = match source.join_keys.as_slice() {
+        [(target, _)] if target == "id" => MOR_KEY_PUSHDOWN_ROWS * 4,
+        [_] => MOR_KEY_PUSHDOWN_ROWS * 2,
+        _ => MOR_KEY_PUSHDOWN_ROWS,
+    };
     if rows <= cap {
         return vec![source];
     }
@@ -3251,18 +3263,16 @@ mod tests {
         assert_eq!(session.config().options().execution.batch_size.get(), want, "a DML rewrite must not decode at a wider batch than a query does");
     }
 
-    #[test]
-    fn large_mor_sources_stay_inside_the_key_pushdown_bound() {
-        let rows = MOR_KEY_PUSHDOWN_ROWS * 2 + 17;
+    #[test_case::test_case(&["id"], 1024)]
+    #[test_case::test_case(&["context___span_id"], 512)]
+    #[test_case::test_case(&["context___span_id", "context___trace_id"], 256)]
+    fn large_mor_sources_stay_inside_the_key_pushdown_bound(keys: &[&str], cap: usize) {
+        let rows = cap + 17;
         let batch = RecordBatch::try_from_iter(vec![("span_id", Arc::new(StringArray::from_iter_values((0..rows).map(|i| format!("span-{i}")))) as _)])
             .expect("source batch");
-        let mut source = UpdateSource { schema: batch.schema(), batch, join_keys: vec![("context___span_id".into(), "span_id".into())] };
-        for cap in [MOR_KEY_PUSHDOWN_ROWS * 2, MOR_KEY_PUSHDOWN_ROWS] {
-            let counts = bounded_mor_source_chunks(source.clone()).iter().map(|chunk| chunk.batch.num_rows()).collect::<Vec<_>>();
-            assert_tiles(&counts, cap, rows);
-            assert_eq!(counts.last(), Some(&17));
-            source.join_keys.push(("context___trace_id".into(), "trace_id".into()));
-        }
+        let join_keys = keys.iter().map(|k| (k.to_string(), "span_id".into())).collect();
+        let chunks = bounded_mor_source_chunks(UpdateSource { schema: batch.schema(), batch, join_keys });
+        assert_eq!(chunks.iter().map(|c| c.batch.num_rows()).collect::<Vec<_>>(), [cap, 17]);
     }
 }
 

@@ -1434,6 +1434,48 @@ fn days_window(project: &str, days: &[chrono::NaiveDate]) -> String {
     format!("project_id = '{project}' AND timestamp >= to_timestamp_micros({lo}) AND timestamp < to_timestamp_micros({hi})")
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn comparing_periods_splits_a_bucket_without_losing_the_boundary_row() -> Result<()> {
+    let (db, project, days) = unbuilt_days("periods", 3..=3).await?;
+    let at = midnight_micros(days[0]) + 43_200_000_000;
+    let spans = [-3_600_000_000i64, -1, 0, 1, 3_600_000_000].map(|offset| {
+        let mut row = test_span_ts(&format!("t{offset}"), "op", &project, at + offset);
+        row["level"] = "ERROR".into();
+        row["resource___service___name"] = "svc".into();
+        row
+    });
+    db.insert_records_batch(&project, "otel_logs_and_spans", vec![json_to_batch(spans.into())?], true, None).await?;
+    build_base_tier(&db, "otel_logs_and_spans", &project, "dashboard_1m_v4", days[0]).await?;
+    let mut ctx = Arc::clone(&db).create_session_context();
+    db.setup_session_context(&mut ctx)?;
+    let state = ctx.state();
+    let show = |rows: Vec<RecordBatch>| datafusion::arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string();
+    for cut in [at, at - 1, at + 1] {
+        let period = format!("CASE WHEN timestamp > to_timestamp_micros({cut}) THEN 'current' ELSE 'previous' END");
+        let sql = format!(
+            "SELECT jsonb_build_array({period}, resource___service___name, count(*)::float, count(*) OVER ()) \
+             FROM otel_logs_and_spans WHERE {} AND level = 'ERROR' GROUP BY {period}, resource___service___name ORDER BY {period} DESC LIMIT 100",
+            days_window(&project, &days)
+        );
+        let original = state.optimize(&state.create_logical_plan(&sql).await?)?;
+        assert!(matches!(db.rollup_sql(&original, &state).await, Err(crate::rollup::MissReason::TinyInterior)));
+        // Exercise the same rewrite on this small fixture even though a raw scan costs less.
+        let route = crate::rollup::match_aggregates(&original, &state).await.unwrap().pop().unwrap();
+        let range = (route.lo, route.hi);
+        let interiors = route.interiors(route.hi, &[range]);
+        assert_eq!(interiors.len(), if cut == at - 1 { 1 } else { 2 });
+        let generation = db.rollup_slice_coverage.iter().find(|e| e.key().2 == route.target).unwrap().generation.clone();
+        let published = crate::rollup::GenerationRange { project: project.clone(), date: days[0].to_string(), generation, range };
+        let generated = route.sql(&[published], &interiors, &Default::default());
+        let replacement = crate::dml::requalified(state.create_logical_plan(&generated).await?, route.matched.schema())?;
+        let plan = crate::dml::substitute(&original, &route.matched, replacement)?;
+        let routed = show(ctx.execute_logical_plan(plan).await?.collect().await?);
+        assert!(routed.contains("previous") && routed.contains("current"), "{routed}");
+        assert_eq!(routed, show(db.query_delta_only(&sql).await?));
+    }
+    Ok(())
+}
+
 /// The tier covers the last two of three days, so the answer is a hybrid that must equal
 /// raw. Then the tier loses the digest on its last day: the partial measure decline is
 /// counted once per query.
@@ -2043,6 +2085,40 @@ async fn an_empty_source_day_publishes_a_zero_row_witness_and_is_not_requeued() 
     db.recover_rollup_coverage("otel_logs_and_spans").await?;
     let requeued: Vec<_> = pending_tier_slices(&db, &project, &tier).into_iter().filter(on_empty).collect();
     assert!(requeued.is_empty(), "a witnessed empty day must not be queued for republish, got {requeued:?}");
+    Ok(())
+}
+
+#[test_case(false; "late row")]
+#[test_case(true; "unknown timestamps")]
+#[tokio::test]
+async fn an_empty_hour_inside_a_populated_base_day_recovers_only_while_empty(unknown: bool) -> Result<()> {
+    use crate::maintenance_coordinator::{Operation, TaskState};
+
+    let cfg = rollup_backfill_config("derived-empty-hour", 35);
+    let (db, project, day, _) = published_base_day(cfg.clone(), "derived_empty").await?;
+    let start = midnight_micros(day) + 11 * 3_600_000_000;
+    let key = (project.clone(), "otel_logs_and_spans".to_owned(), rollup_tier(true), start, start + 3_600_000_000);
+    let report = db.run_unit_once(&key.1, &project, day, Operation::DerivedRollup, 1, 11, None).await?;
+    assert_eq!(report.state, Some(TaskState::Complete), "{:?}", report.retry_reason);
+    assert_eq!(db.rollup_slice_coverage.get(&key).unwrap().output, RollupOutputEvidence::Empty);
+    drop(db);
+
+    let db = Database::with_config(cfg.clone()).await?;
+    db.cancel_maintenance();
+    db.recover_rollup_coverage(&key.1).await?;
+    assert!(db.rollup_slice_coverage.get(&key).is_some_and(|c| c.output == RollupOutputEvidence::Empty));
+    if unknown {
+        let table = db.resolve_table(&project, &key.1).await?;
+        fork_live_files(&table, true, |add| vec![deltalake::kernel::Add { path: sibling_path(&add.path, "unknown"), stats: None, ..add.clone() }]).await?;
+    } else {
+        insert_a_span(&db, &project, "late", start).await?;
+    }
+    drop(db);
+
+    let db = Database::with_config(cfg).await?;
+    db.cancel_maintenance();
+    db.recover_rollup_coverage(&key.1).await?;
+    assert!(!db.rollup_slice_coverage.contains_key(&key));
     Ok(())
 }
 
@@ -9037,6 +9113,32 @@ async fn mem_table(name: &str, cols: Vec<deltalake::kernel::StructField>) -> Res
     let url = Url::parse(&format!("memory:///{name}"))?;
     let table = mem_backend(store.clone(), &url).build()?.create().with_columns(cols).await?;
     Ok((store, url, table))
+}
+
+#[tokio::test]
+async fn published_slices_follow_the_table_and_snapshot_even_when_row_counts_are_missing() -> Result<()> {
+    use crate::maintenance_coordinator::{TAG_OUTPUT_ROWS, TAG_PROJECT, TAG_SLICE_END, TAG_SLICE_START};
+    let entry = |project: &str, rows: Option<&str>| {
+        let mut add = test_add(&format!("{project}.parquet"));
+        add.tags = Some(
+            [(TAG_PROJECT, Some(project)), (TAG_SLICE_START, Some("0")), (TAG_SLICE_END, Some("5")), (TAG_OUTPUT_ROWS, rows)]
+                .map(|(k, v)| (k.to_owned(), v.map(str::to_owned)))
+                .into(),
+        );
+        deltalake::kernel::Action::Add(add)
+    };
+    for count in ["10", "20"] {
+        let (_, _, t) = mem_table("published", int_id_cols()).await?;
+        let target = Arc::new(RwLock::new(t));
+        commit_to(&target, vec![entry("a", Some(count)), entry("b", None)], append_op(false)).await?;
+        let before = Database::published_slices(&*target.read().await)?;
+        assert_eq!(before["a"], [((0, 5), Some(count.parse()?))]);
+        assert_eq!(before["b"], [((0, 5), None)]);
+        commit_to(&target, vec![entry("c", Some("0"))], append_op(false)).await?;
+        assert_eq!(Database::published_slices(&*target.read().await)?["c"], [((0, 5), Some(0))]);
+        assert!(!before.contains_key("c"));
+    }
+    Ok(())
 }
 
 /// A remote publication can finish after its local await times out. An absent

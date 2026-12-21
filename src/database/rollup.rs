@@ -214,6 +214,14 @@ impl Database {
         fn stats_of<'a>(fingerprints: &'a HashMap<(String, String), PartitionStats>, project: &str, date: &str) -> Option<&'a PartitionStats> {
             fingerprints.get(&(project.to_string(), date.to_string())).or_else(|| fingerprints.get(&("default".to_string(), date.to_string())))
         }
+        // A period comparison adds a middle raw scan. Below half a million rows
+        // the extra planning and scan setup cost more than the saved decoding.
+        if !route.period_edges.is_empty()
+            && let Some(project) = route.project_id.as_deref()
+            && dates.iter().filter_map(|date| stats_of(&fingerprints, project, &date.to_string())).map(|s| s.rows).fold(0, i64::saturating_add) < 500_000
+        {
+            return Err(crate::rollup::MissReason::TinyInterior);
+        }
         // Per-file `(max_ts, rows)` for the bounded-witness rescue. Loaded lazily, at
         // most once per route call, and only when some slice fails the cheap
         // whole-partition compare while carrying a bounded witness.
@@ -457,7 +465,7 @@ impl Database {
                 "a project in the window contributed NO covered range; with coverage intersected across the set this refuses the whole query"
             );
         }
-        let interiors = crate::rollup::interiors(route.lo, route.hi, route.grain, horizon, &covered);
+        let interiors = route.interiors(horizon, &covered);
         if interiors.is_empty() {
             if crate::observability::sample_rollup_miss("rollup_empty_interior") {
                 warn!(
@@ -491,7 +499,7 @@ impl Database {
         let mode = if interiors == [(route.lo, route.hi)] { "full" } else { "hybrid" };
         Ok(RollupRewrite {
             covered_micros: interiors.iter().map(|(start, end)| end - start).sum(),
-            saturated: interiors == crate::rollup::interiors(route.lo, route.hi, route.grain, horizon, &[(route.lo, route.hi)]),
+            saturated: interiors == route.interiors(horizon, &[(route.lo, route.hi)]),
             measure_declined,
             sql: route.sql(&generations, &interiors, &split),
             grain: format!("{}us", route.grain),

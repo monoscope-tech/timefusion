@@ -795,6 +795,7 @@ pub(crate) struct RoutedRollup {
     /// interior may use it; the trailing raw range may NOT, or the rewrite drops
     /// every row after it — the newest rows.
     open_end: bool,
+    pub period_edges: Vec<(i64, i64)>,
     pub grain: i64,
     pub target: String,
     /// The `Aggregate` node this route replaces, verbatim; the caller substitutes
@@ -1159,6 +1160,11 @@ const MEASURES_ABSENT_FROM_LEGACY_CELLS: [&str; 8] = [
 ];
 
 impl RoutedRollup {
+    pub(crate) fn interiors(&self, horizon: i64, covered: &[(i64, i64)]) -> Vec<(i64, i64)> {
+        let select = |ranges: &[(i64, i64)]| interiors(self.lo, self.hi, self.grain, horizon, ranges);
+        if self.period_edges.is_empty() { select(covered) } else { select(&uncovered_gaps(covered, &self.period_edges)) }
+    }
+
     /// Every tier column this rewrite reads a state out of, the `HAVING` guard
     /// included — a cell missing the guard drops groups, not just a column.
     pub(crate) fn needed_measure_columns(&self) -> impl Iterator<Item = &str> {
@@ -1421,6 +1427,30 @@ fn timestamp_literal(expr: &datafusion::logical_expr::Expr) -> Option<i64> {
         },
         _ => None,
     }
+}
+
+/// First microsecond of the new period and the same expression for both legs.
+fn period_group(expr: &datafusion::logical_expr::Expr) -> Option<(i64, String)> {
+    use datafusion::{
+        logical_expr::{Expr, Operator},
+        scalar::ScalarValue,
+    };
+    if let Expr::Alias(alias) = expr {
+        return period_group(&alias.expr);
+    }
+    let Expr::Case(case) = expr else { return None };
+    let [(when, then)] = case.when_then_expr.as_slice() else { return None };
+    let Expr::BinaryExpr(test) = when.as_ref() else { return None };
+    if case.expr.is_some() || test.op != Operator::Gt || !matches!(test.left.as_ref(), Expr::Column(c) if c.name == "timestamp") {
+        return None;
+    }
+    let Expr::Literal(ScalarValue::TimestampMicrosecond(Some(at), _), _) = test.right.as_ref() else { return None };
+    let cut = at.checked_add(1)?;
+    let label = |e: &Expr| match e {
+        Expr::Literal(_, _) => string_literal(e).map(sql_literal),
+        _ => None,
+    };
+    Some((cut, format!("CASE WHEN timestamp >= to_timestamp_micros({cut}) THEN {} ELSE {} END", label(then)?, label(case.else_expr.as_deref()?)?)))
 }
 
 /// A pushable filter as `(tier SQL, raw-source SQL)`; they differ only for an unnest tier.
@@ -2378,6 +2408,7 @@ async fn route_with_spec(
     // `project_id` is the partition column rather than a declared dimension, but
     // it groups exactly like one.
     let is_dimension = |column: &str| column == "project_id" || spec.dimensions.iter().any(|dimension| dimension == column);
+    let mut period_edges = Vec::new();
     let groups = aggregate
         .group_expr
         .iter()
@@ -2423,6 +2454,13 @@ async fn route_with_spec(
                 other if let Some(seconds) = epoch_bucket_seconds(other) => {
                     whole_grains(seconds.checked_mul(1_000_000).ok_or(MissReason::UnsupportedShape)?)?;
                     unparsed()?
+                }
+                Expr::Case(_) if let Some((cut, group)) = period_group(expression) => {
+                    // A stored grain spanning both periods cannot be assigned to either one.
+                    let offset = cut.rem_euclid(grain);
+                    let start = cut.saturating_sub(offset);
+                    period_edges.push((start, if offset == 0 { cut } else { start.saturating_add(grain) }));
+                    group
                 }
                 // A deterministic expression over declared dimensions only (say
                 // `COALESCE(dim, lit)`) is a function of them, so partitioning by
@@ -2536,6 +2574,7 @@ async fn route_with_spec(
         lo,
         hi,
         open_end,
+        period_edges,
         grain,
         target: spec.table_name(table_name),
         matched: datafusion::logical_expr::LogicalPlan::Aggregate(aggregate.clone()),
@@ -4063,6 +4102,20 @@ mod tests {
         let state = session().await;
         assert_eq!(targets(&state, &sql).await.map(|t| t.first().cloned()), Ok(Some("llm_1h".to_owned())), "{sql}");
         assert_substitutes(&state, &sql, None).await;
+    }
+
+    #[test_case::test_case("count(*)", "level = 'ERROR'" ; "error counts")]
+    #[test_case::test_case("coalesce(approx_percentile(0.95, percentile_agg(cast(duration as double precision))), 0)", "kind = 'server'" ; "service latency")]
+    #[tokio::test]
+    async fn comparing_periods_routes_at_both_dashboard_grains(measure: &str, predicate: &str) {
+        let state = session().await;
+        let period = "CASE WHEN timestamp > now() - interval '7 days' THEN 'current' ELSE 'previous' END";
+        let sql = format!(
+            "SELECT jsonb_build_array({period}, resource___service___name, {measure}::float, count(*) OVER ()) \
+             FROM {SOURCE} WHERE project_id = 'project' AND timestamp BETWEEN now() - interval '14 days' AND now() AND {predicate} \
+             GROUP BY {period}, resource___service___name ORDER BY {period} DESC LIMIT 100"
+        );
+        assert_eq!(targets(&state, &sql).await, Ok(vec!["dashboard_1h_v3".to_owned(), "dashboard_1m_v4".to_owned()]));
     }
 
     /// Prod's `1h_by_1m` probe verbatim.

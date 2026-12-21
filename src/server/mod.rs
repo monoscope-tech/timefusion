@@ -344,6 +344,13 @@ impl ErrorHandler for LoggingErrorHandler {
     where
         C: ClientInfo,
     {
+        use datafusion::error::DataFusionError;
+        if let PgWireError::ApiError(inner) = error
+            && let Some(e) = inner.downcast_ref::<DataFusionError>()
+            && matches!(e.find_root(), DataFusionError::Execution(msg) if msg == crate::write::DRAINING)
+        {
+            *error = PgWireError::UserError(Box::new(ErrorInfo::new("ERROR".into(), "57P03".into(), crate::write::DRAINING.into())));
+        }
         // `ApiError` wraps an internal failure (a bug) — unless the client's own SQL was
         // rejected; everything else is client error or connection noise.
         match error {

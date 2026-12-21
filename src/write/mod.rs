@@ -692,31 +692,39 @@ impl Drop for WriteAdmission<'_> {
 /// The retryable refusal every write gets once a deploy handoff closes admission.
 pub(crate) const DRAINING: &str = "TimeFusion is draining for deployment; retry on the replacement";
 
+// Only appends polled inside the admitted statement share its permit. Other
+// tasks and other databases must still pass their own admission check.
+tokio::task_local! { static STATEMENT_WRITER: Arc<BufferedWriteLayer>; }
+
 impl BufferedWriteLayer {
     pub(crate) fn writes_fenced(&self) -> bool {
         !self.accepting_writes.load(Ordering::Acquire)
     }
 
+    pub(crate) async fn write_statement<T>(
+        layer: Option<&Arc<Self>>, action: impl Future<Output = datafusion::error::Result<T>>,
+    ) -> datafusion::error::Result<T> {
+        let Some(layer) = layer else { return action.await };
+        let _admission = layer.admit_write().map_err(|msg| datafusion::error::DataFusionError::Execution(msg.into()))?;
+        STATEMENT_WRITER.scope(layer.clone(), action).await
+    }
+
     fn admit_write(&self) -> Result<WriteAdmission<'_>, &'static str> {
+        // Register under the same lock that closes the fence before counting writers.
+        let _generation = self.handoff_generation.lock();
         if self.writes_fenced() {
             return Err(DRAINING);
         }
         self.active_writes.fetch_add(1, Ordering::AcqRel);
-        let admission = WriteAdmission { layer: self };
-        // Close-vs-increment race: shutdown stores false before waiting on this
-        // counter, so this recheck after the increment is required — every
-        // admitted writer is then either visible to that wait or rejected here.
-        if self.writes_fenced() {
-            return Err(DRAINING);
-        }
-        Ok(admission)
+        Ok(WriteAdmission { layer: self })
     }
 
     /// Close write admission before network-server drain. Idempotent. In-flight
     /// reads may finish; new INSERT/UPDATE/DELETE calls fail retryably instead
     /// of racing the final WAL cursor snapshot.
     pub fn stop_accepting_writes(&self) {
-        *self.handoff_generation.lock() = None;
+        let mut generation = self.handoff_generation.lock();
+        *generation = None;
         self.deploy_handoff_ready.store(false, Ordering::Release);
         self.accepting_writes.store(false, Ordering::Release);
     }
@@ -1091,7 +1099,8 @@ impl BufferedWriteLayer {
     /// which may legitimately lie outside the bound.
     #[instrument(skip(self, batches), fields(project_id, table_name, batch_count))]
     pub async fn insert_bounded(&self, project_id: &str, table_name: &str, batches: Vec<RecordBatch>, bound: bool) -> anyhow::Result<()> {
-        let _admission = self.admit_write().map_err(anyhow::Error::msg)?;
+        let admitted = STATEMENT_WRITER.try_with(|active| std::ptr::eq(active.as_ref(), self)).unwrap_or(false);
+        let _admission = (!admitted).then(|| self.admit_write()).transpose().map_err(anyhow::Error::msg)?;
         // Fail fast over the WAL hard cap; the producer's DLQ replays.
         if self.wal_hard_backpressure.load(Ordering::Relaxed) {
             crate::observability::record_ingest_error(project_id, table_name);
@@ -4590,9 +4599,20 @@ mod tests {
         let (_dir, cfg, ..) = test_env_with("hf", |c| c.buffer.timefusion_stop_grace_secs = 70);
         let layer = layer_with(Arc::clone(&cfg), noop_delta());
         let batch = json_to_batch(vec![test_span("handoff", "span", "p")]).unwrap();
-        layer.insert("p", "otel_logs_and_spans", vec![batch.clone()]).await.unwrap();
+        let mut handoff = std::pin::pin!(layer.prepare_deploy_handoff());
+        BufferedWriteLayer::write_statement(Some(&layer), async {
+            layer.insert("p", "otel_logs_and_spans", vec![batch.clone()]).await.unwrap();
+            assert!(futures::poll!(handoff.as_mut()).is_pending());
+            assert!(layer.writes_fenced());
+            let other = json_to_batch(vec![test_span("tail", "span", "p")]).unwrap();
+            layer.insert("p", "otel_logs_and_spans", vec![other]).await.unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
 
-        let stats = layer.prepare_deploy_handoff().await.unwrap();
+        let stats = handoff.await.unwrap();
+        assert_eq!(stats.total_rows, 2);
         assert_eq!(stats.buckets_failed, 0);
         assert!(layer.is_drained());
         assert!(layer.is_deploy_handoff_ready(), "drained write fence must authorize start-first ownership request");
