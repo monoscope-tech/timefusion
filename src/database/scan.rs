@@ -648,7 +648,7 @@ impl ProjectRoutingTable {
 
     /// Delta-only scan shared by `scan()`'s two Delta-alone callers.
     ///
-    /// Re-derives `skip_dedup` against the resolved table so the verdict applies to the exact
+    /// Checks the resolved table so the verdict applies to the exact
     /// snapshot being read. When granted, restores the pushed `limit` — sound because nothing
     /// above a Delta-only scan drops rows except the tombstone filter.
     /// `readmit_mutable_filters` re-admits version-mutable-column predicates, safe only because
@@ -656,14 +656,16 @@ impl ProjectRoutingTable {
     #[allow(clippy::too_many_arguments)]
     async fn scan_delta_only(
         &self, state: &dyn Session, projection: Option<&Vec<usize>>, optimized_filters: &[Expr], unstripped_filters: &[Expr], project_id: &str,
-        query_time_range: Option<(i64, i64)>, dedup_keys: &[String], pre_skip_dedup: bool, tombstone: &Option<String>, orig_limit: Option<usize>,
-        limit: Option<usize>, readmit_mutable_filters: bool, tantivy_id_filter: Option<&Expr>, tantivy_covered_files: Option<&HashSet<String>>,
-        tantivy_exclude: Option<&HashSet<String>>, tantivy_row_selections: Option<&HashMap<String, Vec<u64>>>, bloom_rejected: Option<&HashSet<String>>,
-    ) -> DFResult<(bool, Vec<Arc<dyn ExecutionPlan>>, Vec<Arc<dyn ExecutionPlan>>)> {
+        query_time_range: Option<(i64, i64)>, dedup_keys: &[String], clean_projection: Option<&Vec<usize>>, tombstone: &Option<String>,
+        orig_limit: Option<usize>, limit: Option<usize>, readmit_mutable_filters: bool, tantivy_id_filter: Option<&Expr>,
+        tantivy_covered_files: Option<&HashSet<String>>, tantivy_exclude: Option<&HashSet<String>>, tantivy_row_selections: Option<&HashMap<String, Vec<u64>>>,
+        bloom_rejected: Option<&HashSet<String>>,
+    ) -> DFResult<(DedupSkipVerdict, Vec<Arc<dyn ExecutionPlan>>, Vec<Arc<dyn ExecutionPlan>>)> {
         let delta_table = self.database.resolve_table(project_id, &self.table_name).await?;
         let table = delta_table.read().await;
-        let (verdict, certified_dates) = self.dedup_skip_certified(&table, project_id, query_time_range, dedup_keys);
-        let skip_dedup = pre_skip_dedup && verdict.granted();
+        let window = Database::certification_window(&table, query_time_range);
+        let (verdict, certified_dates) = self.dedup_skip_certified(&table, project_id, window, dedup_keys);
+        let skip_dedup = verdict.granted();
         // Partial certification → the certified dates still skip. Only sound on
         // the Delta-only path, where no MemBuffer leg can hold an uncertified
         // newer version.
@@ -675,7 +677,7 @@ impl ProjectRoutingTable {
         // Complement within the window: what the DedupExec leg must still read.
         // Uses the same `window_dates` enumeration as certification, so the two
         // sides provably partition the window's dates.
-        let uncertified_dates = window_dates_except(query_time_range, &per_date_dates);
+        let uncertified_dates = window_dates_except(window, &per_date_dates);
         // Per-FILE split, tried only where the per-DATE one did not claim the
         // window: within an uncertified date, files a sweep proved clean can still
         // skip when no uncertified file overlaps them.
@@ -703,11 +705,11 @@ impl ProjectRoutingTable {
         // restrictions. A macro, not a closure: the closure form needs an HRTB
         // over the borrowed restriction sets.
         macro_rules! scan_side {
-            ($dates:expr, $files:expr) => {
+            ($proj:expr, $dates:expr, $files:expr) => {
                 self.scan_delta_with_tantivy(
                     &table,
                     state,
-                    projection,
+                    $proj,
                     &delta_only_filters,
                     eff_limit,
                     tantivy_id_filter,
@@ -721,13 +723,17 @@ impl ProjectRoutingTable {
                 )
             };
         }
+        let projection = if skip_dedup { clean_projection } else { projection };
         let mut plans =
-            scan_side!((!per_date_dates.is_empty()).then_some(&uncertified_dates), (!certified_files.is_empty()).then_some(&uncertified_files)).await?;
+            scan_side!(projection, (!per_date_dates.is_empty()).then_some(&uncertified_dates), (!certified_files.is_empty()).then_some(&uncertified_files))
+                .await?;
         // Returned separately so the caller can union the certified side ABOVE
         // DedupExec instead of feeding it through.
         let certified_plans = match (per_date_dates.is_empty(), certified_files.is_empty()) {
             (true, true) => Vec::new(),
-            (by_date_empty, _) => scan_side!((!by_date_empty).then_some(&per_date_dates), (!certified_files.is_empty()).then_some(&certified_files)).await?,
+            (by_date_empty, _) => {
+                scan_side!(clean_projection, (!by_date_empty).then_some(&per_date_dates), (!certified_files.is_empty()).then_some(&certified_files)).await?
+            }
         };
         if !certified_plans.is_empty() {
             let metric = if per_date_dates.is_empty() { scan_metric_names::DEDUP_SKIPPED_PER_FILE } else { scan_metric_names::DEDUP_SKIPPED_PER_DATE };
@@ -742,7 +748,7 @@ impl ProjectRoutingTable {
             };
             plans.push(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(schema)));
         }
-        Ok((skip_dedup, plans, certified_plans))
+        Ok((verdict, plans, certified_plans))
     }
 
     /// Parquet's row-group bloom check reads `col = lit` / `col IN (..)` only on a bare
@@ -1021,9 +1027,9 @@ impl ProjectRoutingTable {
                 debug!("Tantivy prefilter skipped for {}/{}: {}", project_id, self.table_name, reason);
                 Default::default()
             };
-            // Attribute equality uses the trigram dictionary. Raw trace IDs
-            // still need the wider window to pay for their term dictionary.
-            if query_time_range.is_some_and(|(lo, hi)| hi.saturating_sub(lo) < if variant_only { 900_000_000 } else { PREFILTER_WINDOW_US }) {
+            // On large files, selective trigram probes repay the index cost sooner than raw trace IDs.
+            let trigram = variant_only || matches!(tree, PredNode::Literal(p) if p.column == "body");
+            if query_time_range.is_some_and(|(lo, hi)| hi.saturating_sub(lo) < if trigram { 900_000_000 } else { PREFILTER_WINDOW_US }) {
                 skip("narrow_window")
             } else {
                 // ONE pass over the in-window index set: the predicate tree compiles to a single
@@ -1100,76 +1106,35 @@ impl ProjectRoutingTable {
         }
         crate::observability::record_plan_phase(crate::observability::PlanPhase::ScanTantivy, tantivy_started);
 
-        // Read-side dedup setup: collapse physical duplicates of dedup-key rows
-        // over the routed/pruned union at query time, so COUNT(*) is correct
-        // regardless of sweep timing. The pushed projection is augmented with
-        // any dedup-key columns the query projected away; `output_projection`
-        // restores the requested set. No-op without declared dedup_keys.
         let table_schema = crate::schema::get_schema(&self.table_name);
         let dedup_keys: Vec<String> = table_schema.as_ref().map(|s| s.dedup_keys.clone()).unwrap_or_default();
-        // The tiebreak rides in with the keys ONLY for merge-on-read tables (DedupExec keeps
-        // the greatest version per key and must see the column). Elsewhere keep-greatest cannot
-        // engage, so the column would be read and never used.
         let dedup_tiebreak: Option<String> = table_schema.as_ref().filter(|s| s.version_append).and_then(|s| s.dedup_tiebreak.clone());
-        // Merge-on-read DELETE: a tombstone version must reach the filter ABOVE
-        // the dedup, so its marker column rides in with the keys and is stripped
-        // again afterwards. `None` on every table that declares none.
         let tombstone: Option<String> = table_schema.and_then(|s| s.tombstone_column.clone());
-        // `tombstone_keep` is the requested width when the marker rode in purely for the filter
-        // (one trailing column the post-filter projection removes). The dedup skip must be
-        // decided BEFORE the projection is built, or augmenting with the keys disables it.
-        // A fast-resolve miss simply declines — the skip is an optimisation, never correctness.
-        let skip_verdict = match dedup_keys.is_empty() {
-            true => DedupSkipVerdict::Disabled,
-            false => self
-                .database
-                .try_fast_resolve(&project_id, &self.table_name)
-                .and_then(|t| t.try_read().ok().map(|table| self.dedup_skip_certified(&table, &project_id, query_time_range, &dedup_keys).0))
-                // A resolve miss is its own denial reason (cold provider cache), not an
-                // uncertified partition.
-                .unwrap_or(DedupSkipVerdict::Unresolved),
-        };
-        let pre_skip_dedup = skip_verdict.granted();
-        let (scan_projection, output_projection, tombstone_keep): (Option<Vec<usize>>, Option<Vec<usize>>, Option<usize>) = match projection {
-            Some(p) if !dedup_keys.is_empty() || tombstone.is_some() => {
-                let full_schema = self.schema();
-                // The dedup keys ALWAYS ride in, even when `pre_skip_dedup` says the window is
-                // certified: the skip is granted PER LEG below and the mem ∪ delta union path
-                // never grants it, so dropping the keys here yields DedupExecs over scans that
-                // cannot feed them.
-                let augment = dedup_keys.iter().chain(dedup_tiebreak.iter()).chain(tombstone.iter());
-                let missing: Vec<usize> = augment.filter_map(|k| full_schema.index_of(k).ok()).filter(|i| !p.contains(i)).collect();
-                if missing.is_empty() {
-                    (Some(p.clone()), None, None)
-                } else {
-                    let aug: Vec<usize> = p.iter().chain(&missing).copied().collect();
-                    // The marker alone must survive DedupExec's projection restore; its index is
-                    // in `missing`, hence in `aug`, by construction. Requested columns occupy the
-                    // first p.len() positions of the augmented output.
-                    let extra = tombstone.as_ref().and_then(|t| full_schema.index_of(t).ok()).filter(|i| !p.contains(i));
-                    let out: Vec<usize> = (0..p.len()).chain(extra.and_then(|ti| aug.iter().position(|&i| i == ti))).collect();
-                    (Some(aug), Some(out), extra.map(|_| p.len()))
-                }
+        // Only DedupExec needs keys and the tiebreaker. Both sides need the tombstone
+        // until after they are united, including a certified side with no dedup.
+        let mut clean_projection = projection.cloned();
+        let mut tombstone_keep = None;
+        let mut output_projection: Option<Vec<usize>> = None;
+        let mut scan_projection = None;
+        if let Some(clean) = &mut clean_projection {
+            let schema = self.schema();
+            if let Some(marker) = tombstone.as_ref().and_then(|k| schema.index_of(k).ok()).filter(|i| !clean.contains(i)) {
+                tombstone_keep = Some(clean.len());
+                clean.push(marker);
             }
-            _ => (projection.cloned(), None, None),
-        };
+            let missing = dedup_keys.iter().chain(&dedup_tiebreak).filter_map(|k| schema.index_of(k).ok()).filter(|i| !clean.contains(i));
+            let augmented: Vec<_> = clean.iter().copied().chain(missing).collect();
+            if augmented.len() > clean.len() {
+                output_projection = Some((0..clean.len()).collect());
+            }
+            scan_projection = Some(augmented);
+        }
         let projection = scan_projection.as_ref();
-        // DedupExec drops rows AFTER the scan, so a pushed `limit` must NOT truncate the
-        // underlying scans — the deduped result could then yield < limit rows even when more
-        // exist below the cut. The outer limit still caps; `orig_limit` is restored on
-        // Delta-only paths that skip DedupExec. The tombstone filter suppresses it for the
-        // same reason even where dedup doesn't.
+        let clean_projection = clean_projection.as_ref();
         let orig_limit = limit;
         let limit = limit.filter(|_| dedup_keys.is_empty() && tombstone.is_none());
 
         let scan_state = parking_lot::Mutex::new(ScanShape::default());
-        // DedupExec restores the requested columns when it runs; every leg that bypasses it
-        // still owes that debt, or augmented key columns leak into the result and the two
-        // sides of a union disagree on schema.
-        let pay_projection = |leg: Arc<dyn ExecutionPlan>| match &output_projection {
-            Some(idxs) => Self::project_indices(leg, idxs),
-            None => Ok(leg),
-        };
         let finish = |plan: Arc<dyn ExecutionPlan>| match &tombstone {
             Some(marker) => Self::filter_tombstones(plan, marker, tombstone_keep),
             None => Ok(plan),
@@ -1179,7 +1144,7 @@ impl ProjectRoutingTable {
         // fed through it. Sound because `date` derives from `timestamp` and DML re-appends
         // preserve it, so no dedup key spans a date boundary.
         let wrap_result_split =
-            |mut legs: Vec<(Arc<dyn ExecutionPlan>, crate::read::LegKind)>, skip_legs: Vec<Arc<dyn ExecutionPlan>>| -> DFResult<Arc<dyn ExecutionPlan>> {
+            |mut legs: Vec<(Arc<dyn ExecutionPlan>, crate::read::LegKind)>, skip_legs: Vec<Arc<dyn ExecutionPlan>>, verdict| -> DFResult<_> {
                 fn union_or_single(mut plans: Vec<Arc<dyn ExecutionPlan>>) -> DFResult<Arc<dyn ExecutionPlan>> {
                     Ok(if plans.len() == 1 { plans.remove(0) } else { UnionExec::try_new(plans)? as Arc<dyn ExecutionPlan> })
                 }
@@ -1197,14 +1162,11 @@ impl ProjectRoutingTable {
                         false => legs.truncate(1),
                     }
                 }
-                // Under a per-date split the deduped side can end up with NO legs while the
-                // certified side carries every row (file-level pruning removes the uncertified
-                // dates' files entirely). Everything below indexes `plans[0]`, so without this
-                // the scan panics. The certified legs need no dedup, only the projection debt.
+                // Pruning may leave only certified dates.
                 let shape = ScanShape { partial_skip: !skip_legs.is_empty(), ..*scan_state.lock() };
-                scan_metrics.record_scan(scan_start.elapsed().as_micros() as u64, shape, skip_verdict);
+                scan_metrics.record_scan(scan_start.elapsed().as_micros() as u64, shape, verdict);
                 if legs.is_empty() && !skip_legs.is_empty() {
-                    return finish(union_or_single(skip_legs.into_iter().map(&pay_projection).collect::<DFResult<Vec<_>>>()?)?);
+                    return finish(union_or_single(skip_legs)?);
                 }
                 let leg_sortable: Vec<bool> = legs.iter().map(|(_, k)| k.sortable()).collect();
                 let legs: Vec<Arc<dyn ExecutionPlan>> = legs
@@ -1275,20 +1237,18 @@ impl ProjectRoutingTable {
                             // Declaring it REQUIRED stops EnforceSorting deleting the merge above.
                             .requiring(merge_req.clone()),
                     ) as Arc<dyn ExecutionPlan>,
-                    false => pay_projection(plan)?,
+                    false => plan,
                 };
-                // Union the certified-date legs on top; they owe the same
-                // projection debt as the `dedup_on == false` branch above.
                 let plan = match skip_legs.is_empty() {
                     true => plan,
-                    false => union_or_single(std::iter::once(Ok(plan)).chain(skip_legs.into_iter().map(&pay_projection)).collect::<DFResult<Vec<_>>>()?)?,
+                    false => union_or_single(std::iter::once(plan).chain(skip_legs).collect())?,
                 };
                 finish(plan)
             };
         // Both Delta-only exits are the same scan and the same bookkeeping; they differ only in
         // whether mutable filters are readmitted.
         let delta_only = async |readmit_mutable_filters: bool| -> DFResult<Arc<dyn ExecutionPlan>> {
-            let (skip_dedup, plans, certified_plans) = self
+            let (verdict, plans, certified_plans) = self
                 .scan_delta_only(
                     state,
                     projection,
@@ -1297,7 +1257,7 @@ impl ProjectRoutingTable {
                     &project_id,
                     query_time_range,
                     &dedup_keys,
-                    pre_skip_dedup,
+                    clean_projection,
                     &tombstone,
                     orig_limit,
                     limit,
@@ -1311,10 +1271,10 @@ impl ProjectRoutingTable {
                 .await?;
             {
                 let mut shape = scan_state.lock();
-                shape.skip_dedup |= skip_dedup;
+                shape.skip_dedup = verdict.granted();
                 shape.has_delta = true;
             }
-            wrap_result_split(plans.into_iter().map(|plan| (plan, crate::read::LegKind::Delta)).collect(), certified_plans)
+            wrap_result_split(plans.into_iter().map(|plan| (plan, crate::read::LegKind::Delta)).collect(), certified_plans, verdict)
         };
         let layer = self.database.buffered_layer();
         debug!("ProjectRoutingTable::scan - buffered_layer present: {}, project_id: {}", layer.is_some(), project_id);
@@ -1382,7 +1342,7 @@ impl ProjectRoutingTable {
         if skip_delta {
             span.record("scan.skipped_delta", true);
             debug!("Skipping Delta scan - query time range entirely within MemBuffer for {}/{}", project_id, self.table_name);
-            return wrap_result_split(vec![(mem_plan, crate::read::LegKind::Mem)], Vec::new());
+            return wrap_result_split(vec![(mem_plan, crate::read::LegKind::Mem)], Vec::new(), DedupSkipVerdict::Disabled);
         }
 
         // Build Delta filters with per-bucket exclusion so the union doesn't double-count:
@@ -1419,20 +1379,20 @@ impl ProjectRoutingTable {
         // after its batch. Without this, a window reaching into today deduped every sealed
         // day too (shipbubble 7d status chart: 21-90 s vs 0.5 s for the sealed days alone).
         let mem_floor = layer.min_row_micros(&project_id, &self.table_name).into_iter().chain(earliest_row(&mem_partitions)).min();
-        let skip_dates: HashSet<String> = match (query_time_range, mem_floor) {
-            (Some(window), Some(floor)) if !dedup_keys.is_empty() && self.database.config.maintenance.timefusion_read_dedup_skip_per_date => {
-                let (_, certified) = self.dedup_skip_certified(&table, &project_id, Some(window), &dedup_keys);
-                certified.into_iter().filter(|date| date_start_micros(date).is_some_and(|start| start.saturating_add(DAY_MICROS) <= floor)).collect()
-            }
-            _ => HashSet::new(),
-        };
-        let kept_dates = window_dates_except(query_time_range, &skip_dates);
+        let window = Database::certification_window(&table, query_time_range);
+        let (verdict, mut skip_dates) = self.dedup_skip_certified(&table, &project_id, window, &dedup_keys);
+        if let Some(floor) = mem_floor.filter(|_| self.database.config.maintenance.timefusion_read_dedup_skip_per_date) {
+            skip_dates.retain(|date| date_start_micros(date).is_some_and(|start| start.saturating_add(DAY_MICROS) <= floor));
+        } else {
+            skip_dates.clear();
+        }
+        let kept_dates = window_dates_except(window, &skip_dates);
         macro_rules! delta_side {
-            ($dates:expr) => {
+            ($proj:expr, $dates:expr) => {
                 self.scan_delta_with_tantivy(
                     &table,
                     state,
-                    projection,
+                    $proj,
                     &delta_filters,
                     limit,
                     tantivy_id_filter.as_ref(),
@@ -1446,12 +1406,12 @@ impl ProjectRoutingTable {
                 )
             };
         }
-        let delta_plans = delta_side!((!skip_dates.is_empty()).then_some(&kept_dates)).await?;
+        let delta_plans = delta_side!(projection, (!skip_dates.is_empty()).then_some(&kept_dates)).await?;
         let skip_plans = match skip_dates.is_empty() {
             true => Vec::new(),
             false => {
                 metrics::counter!(scan_metric_names::DEDUP_SKIPPED_PER_DATE).increment(1);
-                delta_side!(Some(&skip_dates)).await?
+                delta_side!(clean_projection, Some(&skip_dates)).await?
             }
         };
         scan_state.lock().has_delta = true;
@@ -1459,7 +1419,7 @@ impl ProjectRoutingTable {
         // Union the legs in recency order — mem, then Delta — so DedupExec's keep-first
         // favours the freshest copy of a row.
         use crate::read::LegKind;
-        wrap_result_split(std::iter::once((mem_plan, LegKind::Mem)).chain(delta_plans.into_iter().map(|p| (p, LegKind::Delta))).collect(), skip_plans)
+        wrap_result_split(std::iter::once((mem_plan, LegKind::Mem)).chain(delta_plans.into_iter().map(|p| (p, LegKind::Delta))).collect(), skip_plans, verdict)
     }
 
     /// Runs of consecutive window dates split by layout, while a table whose sort leads with a

@@ -376,6 +376,8 @@ pub struct MaintenanceTask {
     /// Memoised claim rank — see [`TaskJournal::rank`]. Runtime only.
     #[serde(skip)]
     pub(crate) rank_cache: RankCache,
+    #[serde(skip)]
+    pub(crate) refused_state_bytes: u64,
 }
 
 #[derive(Clone, Serialize)]
@@ -436,6 +438,7 @@ impl MaintenanceTask {
             built_micros: None,
             built: None,
             rank_cache: RankCache::default(),
+            refused_state_bytes: 0,
         }
     }
 
@@ -828,7 +831,7 @@ pub struct TaskJournal {
     /// Every idle worker polls every lane each second under the journal mutex, and
     /// a walk that finds nothing finds nothing again until the queue or the clock
     /// moves or more CPU becomes available. Runtime only.
-    idle_claims: HashMap<(Operation, bool), (i64, u32)>,
+    idle_claims: HashMap<(Operation, bool), (i64, ClaimBudget)>,
 }
 
 /// Ensures a claimed task cannot remain stuck in `Running` when its worker
@@ -2176,6 +2179,7 @@ impl TaskJournal {
             return false;
         }
         task.state = TaskState::Running;
+        task.refused_state_bytes = 0;
         task.preflight_decoded_bytes = None;
         task.attempts = task.attempts.saturating_add(1);
         if key.operation == Operation::BaseRollup {
@@ -2249,18 +2253,24 @@ impl TaskJournal {
     /// [`Self::QUARANTINE_ATTEMPTS`] times; the caller must gate it on a small occupancy
     /// permit so proven-unfittable work cannot hold the whole pool.
     pub fn claim_next(&mut self, operation: Operation, now_micros: i64, allow_quarantined: bool) -> Option<MaintenanceTask> {
-        self.claim_next_with_cpu(operation, now_micros, allow_quarantined, u32::MAX)
+        self.claim_next_with_budget(operation, now_micros, allow_quarantined, ClaimBudget::cpu(u32::MAX))
     }
 
-    pub(crate) fn claim_next_with_cpu(&mut self, operation: Operation, now_micros: i64, allow_quarantined: bool, cpu: u32) -> Option<MaintenanceTask> {
+    pub(crate) fn claim_next_with_budget(
+        &mut self, operation: Operation, now_micros: i64, allow_quarantined: bool, budget: ClaimBudget,
+    ) -> Option<MaintenanceTask> {
         let started = std::time::Instant::now();
-        let claimed = self.claim_next_timed(operation, now_micros, allow_quarantined, cpu);
+        let claimed = self.claim_next_timed(operation, now_micros, allow_quarantined, budget);
         crate::observability::record_maintenance_claim(operation, u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
         claimed
     }
 
-    fn claim_next_timed(&mut self, operation: Operation, now_micros: i64, allow_quarantined: bool, cpu: u32) -> Option<MaintenanceTask> {
-        if self.idle_claims.get(&(operation, allow_quarantined)).is_some_and(|&(until, budget)| now_micros < until && cpu <= budget) {
+    fn claim_next_timed(&mut self, operation: Operation, now_micros: i64, allow_quarantined: bool, budget: ClaimBudget) -> Option<MaintenanceTask> {
+        if self
+            .idle_claims
+            .get(&(operation, allow_quarantined))
+            .is_some_and(|&(until, old)| now_micros < until && budget.cpu <= old.cpu && budget.frontier <= old.frontier && budget.sealed <= old.sealed)
+        {
             return None;
         }
         #[cfg(test)]
@@ -2310,7 +2320,15 @@ impl TaskJournal {
         // Only compaction admits on the queued estimate. Dedup reprices after preflight.
         let compaction = matches!(operation, Operation::HotPacking | Operation::SealedConsolidation | Operation::Repair);
         for (index, task) in self.claim_candidates(operation) {
-            if compaction && Resources::rewrite(task.estimated_decoded_bytes).cpu > cpu {
+            // Recheck even stale prices before the fairness reservation can expire.
+            if task.refused_state_bytes > budget.sealed
+                && (task.refused_state_bytes > budget.frontier || !is_live_frontier(task.key.slice, now_micros))
+                && task.state == TaskState::Retry
+                && now_micros.saturating_sub(task.deadline_micros) < STATE_WAITER_STALE_MICROS / 2
+            {
+                continue;
+            }
+            if compaction && Resources::rewrite(task.estimated_decoded_bytes).cpu > budget.cpu {
                 continue;
             }
             if !self.task_can_be_claimed(task, now_micros, allow_quarantined) {
@@ -2339,7 +2357,7 @@ impl TaskJournal {
         ranked.clear();
         self.claim_scratch = ranked;
         let Some(key) = selected else {
-            self.idle_claims.insert((operation, allow_quarantined), (idle_until, cpu));
+            self.idle_claims.insert((operation, allow_quarantined), (idle_until, budget));
             return None;
         };
         self.fair_cursors.insert(operation, key.project_id.clone());
@@ -2482,6 +2500,12 @@ impl TaskJournal {
 
     pub fn attempts(&self, key: &TaskKey) -> u32 {
         self.task(key).map_or(0, |task| task.attempts)
+    }
+
+    pub(crate) fn note_state_refusal(&mut self, key: &TaskKey, bytes: u64) {
+        if let Some(task) = self.task_mut(key) {
+            task.refused_state_bytes = bytes;
+        }
     }
 
     pub fn retry(&mut self, key: &TaskKey, reason: String, not_before_micros: i64) -> bool {
@@ -3575,6 +3599,19 @@ pub const STATE_WAITER_STALE_MICROS: i64 = 120 * 1_000_000;
 /// ~0.7 GiB ten-minute cells measured 2026-09-27.
 const FRONTIER_STATE_RESERVE_DIVISOR: u64 = 10;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClaimBudget {
+    pub(crate) cpu: u32,
+    frontier: u64,
+    sealed: u64,
+}
+
+impl ClaimBudget {
+    pub(crate) fn cpu(cpu: u32) -> Self {
+        Self { cpu, frontier: u64::MAX, sealed: u64::MAX }
+    }
+}
+
 /// Who is asking for rollup state: an identity to hold the waiter reservation, and
 /// whether it is live-frontier work entitled to the reserve.
 #[derive(Clone, Copy, Debug)]
@@ -3603,6 +3640,10 @@ impl Refused {
     pub const READS: Self = Self(1 << 4);
     pub const WRITES: Self = Self(1 << 5);
     pub const MEMORY: Self = Self(1 << 6);
+
+    pub(crate) fn state_limited(self) -> bool {
+        self.0 & Self::STATE.0 != 0
+    }
 
     fn add(&mut self, dim: Self, stat: Option<&AtomicU64>) {
         self.0 |= dim.0;
@@ -3642,6 +3683,15 @@ impl AdmissionState {
             AdmissionLane::Rollup => global_ceiling,
             AdmissionLane::Other => global_ceiling.saturating_sub(reserved).max(1),
         }
+    }
+
+    fn state_limit(&self) -> u64 {
+        self.capacity.state_bytes - self.capacity.state_bytes / FRONTIER_STATE_RESERVE_DIVISOR
+    }
+
+    fn state_room(&self, frontier: bool) -> u64 {
+        let free = self.capacity.state_bytes.saturating_sub(self.used.state_bytes);
+        if frontier { free } else { free.min(self.state_limit().saturating_sub(self.used.state_bytes - self.frontier_state)) }
     }
 
     fn available(&self) -> Resources {
@@ -3797,8 +3847,7 @@ impl AdmissionController {
         // because those are what actually bind.
         // Rollup state likewise: a unit priced above everything outside the frontier
         // reserve waits for the rest of the pool to drain, then runs beside the frontier.
-        let reserve = state.capacity.state_bytes / FRONTIER_STATE_RESERVE_DIVISOR;
-        let request = Resources { cpu: request.cpu.min(lane_ceiling), state_bytes: request.state_bytes.min(state.capacity.state_bytes - reserve), ..request };
+        let request = Resources { cpu: request.cpu.min(lane_ceiling), state_bytes: request.state_bytes.min(state.state_limit()), ..request };
         if used.cpu.saturating_add(request.cpu) > lane_ceiling {
             refused.add(Refused::CPU, Some(&stats.maintenance_admission_refused_cpu));
         }
@@ -3832,9 +3881,7 @@ impl AdmissionController {
             }
             _ => {}
         }
-        let class_room =
-            if frontier { available.state_bytes } else { (state.capacity.state_bytes - reserve).saturating_sub(used.state_bytes - state.frontier_state) };
-        if request.state_bytes > available.state_bytes.min(class_room) {
+        if request.state_bytes > state.state_room(frontier) {
             refused.add(Refused::STATE, Some(&stats.maintenance_admission_refused_state_bytes));
             if let Some(id) = id.filter(|_| !frontier && used.state_bytes > 0 && state.waiter.is_none()) {
                 state.waiter = Some(StateWaiter { id, state_bytes: request.state_bytes, last_seen_micros: now_micros });
@@ -3858,11 +3905,30 @@ impl AdmissionController {
         }
         // Every field was checked above; failure is now an internal invariant,
         // not an unclassified admission refusal.
-        state.used = resources_zip!(saturating_add, state.used, request);
-        let frontier_state = if frontier { request.state_bytes } else { 0 };
+        Ok(self.grant(&mut state, request, if frontier { request.state_bytes } else { 0 }))
+    }
+
+    fn grant(&self, state: &mut AdmissionState, resources: Resources, frontier_state: u64) -> AdmissionPermit {
+        state.used = resources_zip!(saturating_add, state.used, resources);
         state.frontier_state += frontier_state;
-        Self::publish_utilization(&state);
-        Ok(AdmissionPermit { controller: self.clone(), resources: request, frontier_state })
+        Self::publish_utilization(state);
+        AdmissionPermit { controller: self.clone(), resources, frontier_state }
+    }
+
+    /// Charge the one CPU before opening files. Otherwise every awakened worker
+    /// can plan and journal a different rollup against the same last token.
+    pub(crate) fn plan_rollup(&self) -> Option<(AdmissionPermit, ClaimBudget)> {
+        let mut state = lock(&self.0);
+        if state.used.cpu >= state.cpu_limit(AdmissionLane::Rollup) {
+            return None;
+        }
+        // A request larger than the pool is clamped at admission.
+        let room = |frontier| {
+            let bytes = state.state_room(frontier);
+            if bytes >= state.state_limit() { u64::MAX } else { bytes }
+        };
+        let budget = ClaimBudget { cpu: 1, frontier: room(true), sealed: room(false) };
+        Some((self.grant(&mut state, Resources { cpu: 1, ..Resources::default() }, 0), budget))
     }
 
     /// A hint for dispatch. Admission rechecks every resource and clamps an oversized job to the whole lane when idle.
@@ -7986,6 +8052,22 @@ mod tests {
     #[test_case::test_case(&[((0, 24), 240)] => Some(120) ; "a wider prior prorates")]
     fn prior_output_rows_extrapolates_by_density(published: &[((i64, i64), u64)]) -> Option<u64> {
         prior_output_rows(published.iter().copied(), TimeSlice::new(0, 12).unwrap())
+    }
+
+    #[test]
+    fn state_contention_skips_repeated_planning_until_capacity_returns_or_the_estimate_expires() {
+        let (_dir, mut journal) = new_journal();
+        let op = Operation::BaseRollup;
+        let key = upserted(&mut journal, task("p", 0, NORMAL_SLICE_MICROS, op));
+        let now = DAY_MICROS;
+        let pick = |journal: &mut TaskJournal, t, room| journal.claim_next_with_budget(op, t, true, ClaimBudget { cpu: 1, frontier: room, sealed: room });
+        assert!(pick(&mut journal, now, 0).is_some(), "unpriced work still needs preflight");
+        for (t, room) in [(now, 51), (now + STATE_WAITER_STALE_MICROS, 0)] {
+            journal.note_state_refusal(&key, 51);
+            journal.retry(&key, "admission_busy:state".into(), now);
+            assert!(pick(&mut journal, now, 50).is_none());
+            assert!(pick(&mut journal, t, room).is_some());
+        }
     }
 
     /// Output state no pool tracks: big units must not be admitted together, one

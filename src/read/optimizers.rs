@@ -1110,9 +1110,14 @@ fn match_indexed_predicate(expr: &Expr, indexed_columns: &IndexedCols, allow_eq:
             if tok != NGRAM3_TOKENIZER {
                 return None;
             }
+            let deferred = || Route::Deferred { rhs: right.as_ref().clone(), kind: "regex".into() };
             let route = match right.as_ref() {
-                Expr::Literal(s, _) => Route::Ready(regex_required_words(utf8_scalar(s)?)?),
-                Expr::Placeholder(_) => Route::Deferred { rhs: right.as_ref().clone(), kind: "regex".into() },
+                Expr::Literal(s, _) => {
+                    let pattern = utf8_scalar(s)?;
+                    let words = regex_required_words(pattern)?;
+                    if pattern.contains(' ') { deferred() } else { Route::Ready(words) }
+                }
+                Expr::Placeholder(_) => deferred(),
                 _ => return None,
             };
             Some((c.name.clone(), route))
@@ -1422,7 +1427,7 @@ mod tantivy_rewriter_tests {
         fn go(n: &PredNode) -> String {
             let kids = |k: &[PredNode]| k.iter().map(go).collect::<Vec<_>>().join(",");
             match n {
-                PredNode::Leaf(p) => format!("{}:{}", p.column, p.query),
+                PredNode::Leaf(p) | PredNode::Literal(p) => format!("{}:{}", p.column, p.query),
                 PredNode::And(k) => format!("and({})", kids(k)),
                 PredNode::Or(k) => format!("or({})", kids(k)),
             }

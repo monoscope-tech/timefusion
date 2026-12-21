@@ -322,6 +322,10 @@ pub fn text_match_udf() -> ScalarUDF {
 /// name and tantivy query; 3-arg (placeholder-routed) calls are classified
 /// here. `None` = not routable, and the collector treats it as opaque.
 pub fn extract_text_match(expr: &datafusion::logical_expr::Expr) -> Option<TextMatchPred> {
+    search_leaf(expr).map(|(pred, _)| pred)
+}
+
+fn search_leaf(expr: &datafusion::logical_expr::Expr) -> Option<(TextMatchPred, bool)> {
     use datafusion::{logical_expr::Expr, scalar::ScalarValue};
     fn utf8_lit(e: &Expr) -> Option<String> {
         match e {
@@ -334,16 +338,15 @@ pub fn extract_text_match(expr: &datafusion::logical_expr::Expr) -> Option<TextM
         return None;
     }
     let Some(Expr::Column(c)) = sf.args.first() else { return None };
-    let query = match sf.args.as_slice() {
-        [_, q] => utf8_lit(q)?,
-        // a `$N` still un-substituted fails `utf8_lit` → opaque
+    let (query, contiguous) = match sf.args.as_slice() {
+        [_, q] => (utf8_lit(q)?, false),
         [_, value, kind] => match (sf.func.name(), utf8_lit(kind)?.as_str(), utf8_lit(value)?) {
-            (ROUTING_HINT_NAME, "regex", value) => regex_required_words(&value)?,
-            (_, kind, value) => classify_deferred(kind, &value)?,
+            (ROUTING_HINT_NAME, "regex", value) => (regex_required_words(&value)?, value.contains(' ') && !value.contains(WORD_SEPARATOR)),
+            (_, kind, value) => (classify_deferred(kind, &value)?, false),
         },
         _ => return None,
     };
-    Some(TextMatchPred { column: c.name.clone(), query })
+    Some((TextMatchPred { column: c.name.clone(), query }, contiguous))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -359,13 +362,15 @@ pub enum PredNode {
     And(Vec<PredNode>),
     Or(Vec<PredNode>),
     Leaf(TextMatchPred),
+    /// Literal spaces constrain positions. A user text_match or a word separator does not.
+    Literal(TextMatchPred),
 }
 
 impl PredNode {
     /// Every column referenced by a leaf (for field-coverage checks).
     pub fn columns(&self) -> Vec<&str> {
         match self {
-            PredNode::Leaf(p) => vec![p.column.as_str()],
+            PredNode::Leaf(p) | PredNode::Literal(p) => vec![p.column.as_str()],
             PredNode::And(kids) | PredNode::Or(kids) => kids.iter().flat_map(|k| k.columns()).collect(),
         }
     }
@@ -419,8 +424,9 @@ pub fn collect_text_match_tree(filters: &[datafusion::logical_expr::Expr]) -> Op
 
 fn expr_node(e: &datafusion::logical_expr::Expr) -> NodeRes {
     use datafusion::logical_expr::{BinaryExpr, Expr, Operator};
-    if let Some(p) = extract_text_match(e) {
-        return NodeRes { node: Some(PredNode::Leaf(p)), complete: true };
+    if let Some((p, contiguous)) = search_leaf(e) {
+        let node = if contiguous { PredNode::Literal(p) } else { PredNode::Leaf(p) };
+        return NodeRes { node: Some(node), complete: true };
     }
     match e {
         Expr::BinaryExpr(BinaryExpr { left, op: Operator::And, right }) => {

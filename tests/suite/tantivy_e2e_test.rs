@@ -2373,6 +2373,7 @@ async fn a_body_text_search_routes_through_the_json_index(fillers: i64, narrow: 
     }
     for (predicate, expected, routed) in [
         ("body::text ~* 'timeout'", &["hit-buffered", "hit-upper", "hit-nested"][..], true),
+        ("(body::text ~* 'job re' OR body::text ~* 'job xx')", &["hit-buffered", "hit-upper"], true),
         ("body::text ~* 'failed: job retry'", &["hit-buffered", "hit-upper"], true),
         ("body::text ~ 'failed: job retry'", &["hit-buffered"], true),
         ("body::text ILIKE '%timeout%'", &["hit-buffered", "hit-upper", "hit-nested"], true),
@@ -2417,12 +2418,14 @@ async fn a_body_text_search_routes_through_the_json_index(fillers: i64, narrow: 
 
     for (mins, routed) in [(5, false), (15, narrow), (59, narrow), (60, true)] {
         let start = now - mins * 60_000_000i64;
-        let sql = format!(
-            "SELECT id FROM {TABLE} WHERE project_id='{p}' AND timestamp BETWEEN to_timestamp_micros({start}) AND to_timestamp_micros({now}) AND attributes->'err'->>'kind' = 'timeout' ORDER BY timestamp DESC LIMIT 5000"
-        );
-        let before = counter_value(PREFILTER_USED);
-        assert_eq!(ordered_ids(&ctx, &sql).await?, ordered_ids(&ctx_off, &sql).await?);
-        assert_eq!(counter_value(PREFILTER_USED) - before, u64::from(routed), "{mins} minute attribute window");
+        for predicate in ["attributes->'err'->>'kind' = 'timeout'", "body::text ~* 'job re'"] {
+            let sql = format!(
+                "SELECT id FROM {TABLE} WHERE project_id='{p}' AND timestamp BETWEEN to_timestamp_micros({start}) AND to_timestamp_micros({now}) AND {predicate} ORDER BY timestamp DESC LIMIT 5000"
+            );
+            let before = counter_value(PREFILTER_USED);
+            assert_eq!(ordered_ids(&ctx, &sql).await?, ordered_ids(&ctx_off, &sql).await?);
+            assert_eq!(counter_value(PREFILTER_USED) - before, u64::from(routed), "{mins} minute window, {predicate}");
+        }
     }
 
     // Bind after optimization, as the pgwire plan cache does.
