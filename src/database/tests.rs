@@ -10393,6 +10393,19 @@ async fn wave_rejects_a_superseded_deletion_vector() -> Result<()> {
         (1, 0, version),
         "an exact DV match recognizes our prior commit without repeating it"
     );
+
+    // Compaction can also replace the parquet while a mask is being staged.
+    let pending =
+        bin(write_deletion_vectors(log_store.as_ref(), log_store.root_url(), vec![FileDeletion { add: target.clone(), deleted_indexes: vec![2] }]).await?);
+    let pending_sidecar = object_store::path::Path::from(pending.discardable_paths[0].as_str());
+    let rewritten = table_ref.read().await.clone().write(vec![int_id_batch(vec![1, 3, 4])]).with_save_mode(deltalake::protocol::SaveMode::Overwrite).await?;
+    *table_ref.write().await = rewritten;
+    let original = object_store::path::Path::from(target.path.as_str());
+    let contents = stage_store.get(&original).await?.bytes().await?;
+    let result = db.commit_wave(&table_ref, "otel_logs_and_spans", &[], true, vec![pending], 0).await;
+    assert_eq!(result.failed.len(), 1);
+    assert!(stage_store.head(&pending_sidecar).await.is_err(), "unused mask should be reclaimed");
+    assert_eq!(stage_store.get(&original).await.expect("retain the historical parquet until vacuum").bytes().await?, contents);
     Ok(())
 }
 
