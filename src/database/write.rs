@@ -1255,7 +1255,9 @@ impl Database {
     pub(crate) async fn cleanup_orphaned_parquet(store: &Arc<dyn object_store::ObjectStore>, adds: &[deltalake::kernel::Action]) {
         use object_store::ObjectStoreExt; // dyn-safe `delete` wrapper
         for action in adds {
+            // A new deletion vector reuses historical parquet, even if compaction has since replaced it.
             if let deltalake::kernel::Action::Add(add) = action
+                && add.deletion_vector.is_none()
                 && let Err(e) = store.delete(&object_store::path::Path::from(add.path.as_str())).await
             {
                 warn!("orphaned staged parquet (manual cleanup needed): {} — delete failed: {}", add.path, e);
