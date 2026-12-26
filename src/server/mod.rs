@@ -142,7 +142,7 @@ pub fn tantivy_index_callback(db: &Database, indexer: Arc<crate::tantivy::search
                 return Ok(());
             }
             let table = db.resolve_table(&project_id, &table_name).await?;
-            let store = table.read().await.log_store().object_store(None);
+            let store = table.read().await.log_store().object_store();
             // One streamed build at a time per callback keeps multi-file commits bounded.
             for uri in added_files {
                 let relative = crate::tantivy::search::parquet_rel_of_uri(&uri).context("committed file has no relative Parquet path")?;

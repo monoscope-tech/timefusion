@@ -12,11 +12,11 @@ autotests = false
 tokio = { version = "1.48", features = ["full"] }
 # Only for the boot-time RLIMIT_NOFILE raise; already in the tree transitively.
 libc = "0.2"
-datafusion = "55.1"
-datafusion-datasource = "55.1"
-arrow = "59"
-arrow-ipc = "59"
-arrow-json = "59"
+datafusion = "56"
+datafusion-datasource = "56"
+arrow = "60"
+arrow-ipc = "60"
+arrow-json = "60"
 uuid = { version = "1.17", features = ["v4", "serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0.141", features = ["raw_value"] }
@@ -26,7 +26,7 @@ serde_with = "3.14"
 serde_yaml = "0.9"
 async-trait = "0.1.86"
 log = "0.4.27"
-arrow-schema = "59"
+arrow-schema = "60"
 regex = "1.11.1"
 # delta-rs main + local Variant DML fixes + parquet sort-order pushdown. Fork
 # `timefusion-variant-dml` (rebased onto upstream DataFusion 54). Pinned to a
@@ -34,13 +34,13 @@ regex = "1.11.1"
 # push, which busts cargo-chef's recipe.json and forces a full dependency
 # recompile in CI. Bump deliberately to pick up fork changes:
 #   cargo update -p deltalake --precise <new-sha>   (then update this rev)
-deltalake = { git = "https://github.com/tonyalaribe/delta-rs-timefusion.git", rev = "43870643845420b2778cfd429b3169ba8942bcca", features = [
+deltalake = { path = "/Users/tonyalaribe/Projects/apitoolkit/delta-rs-tf56/crates/deltalake", features = [
   "datafusion",
   "s3",
 ] }
-buoyant_kernel = { version = "0.28.1", features = [
+buoyant_kernel = { version = "0.31.0", features = [
   "arrow-conversion",
-  "arrow-59",
+  "arrow-60",
 ] }
 chrono = { version = "0.4.39", features = ["serde"] }
 chrono-tz = "0.10"
@@ -52,8 +52,8 @@ sqlx = { version = "0.8", features = [
 ] }
 futures = { version = "0.3.31", features = ["alloc", "thread-pool"] }
 bytes = { version = "1.4", features = ["serde"] }
-datafusion-postgres = "0.18"
-datafusion-functions-json = "0.55.4"
+datafusion-postgres = "0.19"
+datafusion-functions-json = "0.56"
 anyhow = "1.0.100"
 rustls = "0.23"
 rustls-pemfile = "2.2"
@@ -74,8 +74,8 @@ metrics = "0.24"
 # 0.2.1 (latest release) pins opentelemetry 0.31; upstream main is on 0.33.
 metrics-exporter-opentelemetry = { git = "https://github.com/Noelware/metrics-exporter-opentelemetry.git", rev = "b93abba878a51cd9e2ce62df554142be6f02764d" }
 metrics-util = "0.20"
-datafusion-tracing = "55.0.0"
-instrumented-object-store = "54.0.0"
+datafusion-tracing = "56"
+instrumented-object-store = "56"
 dotenv = "0.15.0"
 include_dir = "0.7"
 aws-config = { version = "1.6.0", features = ["behavior-version-latest"] }
@@ -85,7 +85,7 @@ url = "2.5.4"
 # spawn_cron_job) rather than tokio-cron-scheduler, which silently stopped
 # dispatching ticks in prod (2026-07-13: 0 maintenance runs over 14h uptime).
 croner = "3"
-object_store = "0.13.2"
+object_store = "0.14"
 # Delta stores `Add.path` URL-ENCODED while `LogicalFile::path()` decodes. Every
 # path set in this crate is keyed on the decoded form, so the write side has to
 # decode to match. See `mark_written_sorted`.
@@ -106,10 +106,10 @@ strum = { version = "0.27", features = ["derive"] }
 derive_more = { version = "2", features = ["add", "debug", "display", "deref", "deref_mut"] }
 # Official datafusion-contrib/datafusion-variant — supports DataFusion 54 / arrow
 # 58.3 as of #62. We carry no local changes, so use upstream directly (pinned).
-datafusion-variant = { git = "https://github.com/tonyalaribe/datafusion-variant.git", rev = "2928998edca981ad0c2152e79757c0d6ab3555a1" }
-parquet-variant-compute = "59"
-parquet-variant-json = "59"
-parquet-variant = "59"
+datafusion-variant = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-variant-tf56" }
+parquet-variant-compute = "60"
+parquet-variant-json = "60"
+parquet-variant = "60"
 # PG-compatible SQL/JSON path engine (RisingWave). Parser is effectively
 # identical to Postgres's jsonpath parser — accepts/rejects the same grammar —
 # so jsonb_path_exists matches Timescale by construction. Replaces serde_json_path
@@ -140,7 +140,7 @@ opentelemetry_sdk = { version = "0.33", features = ["experimental_metrics_custom
 sqllogictest = { git = "https://github.com/risinglightdb/sqllogictest-rs.git" }
 serial_test = "3.2.0"
 tokio = { version = "1.48", features = ["test-util"] }
-datafusion-common = "55.1"
+datafusion-common = "56"
 tokio-postgres = { version = "0.7.10", features = ["with-chrono-0_4", "with-serde_json-1"] }
 rand = "0.10.0"
 tempfile = "3"
@@ -273,43 +273,44 @@ foyer-storage = { path = "vendor/foyer-storage" }
 # Patching datafusion-postgres alone pulls its sibling
 # arrow-pg/datafusion-pg-catalog from the same git workspace, so those need no
 # separate patch.
-datafusion-postgres = { git = "https://github.com/apitoolkit/datafusion-postgres.git", rev = "29bdb324cd3defa3ef3d34058f8696993ed17855" }
+datafusion-postgres = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-postgres-tf56/datafusion-postgres" }
 # DataFusion 54.1 with shared sort-buffer reservations, positional Parquet scan protection, SQL DEALLOCATE ALL,
 # a Boolean interleave fast path in the sort-merge builder, limits kept above windows (apache#26719), and the existing UPDATE FROM support.
 # Keep the workspace crates on one source so their public Rust types agree.
-datafusion = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-catalog = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-catalog-listing = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-common = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-common-runtime = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-datasource = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-datasource-arrow = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-datasource-csv = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-datasource-json = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-datasource-parquet = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-doc = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-execution = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-expr = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-expr-common = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-functions = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-functions-aggregate = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-functions-aggregate-common = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-functions-nested = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-functions-table = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-functions-window = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-functions-window-common = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-macros = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-optimizer = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-physical-expr = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-physical-expr-adapter = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-physical-expr-common = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-physical-optimizer = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-physical-plan = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-proto = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-proto-common = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-pruning = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-session = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
-datafusion-sql = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "17125d87281bcb0c3d0f89245d6a6729c71078d6" }
+datafusion = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/core" }
+datafusion-catalog = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/catalog" }
+datafusion-catalog-listing = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/catalog-listing" }
+datafusion-common = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/common" }
+datafusion-common-runtime = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/common-runtime" }
+datafusion-datasource = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/datasource" }
+datafusion-datasource-arrow = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/datasource-arrow" }
+datafusion-datasource-csv = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/datasource-csv" }
+datafusion-datasource-json = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/datasource-json" }
+datafusion-datasource-parquet = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/datasource-parquet" }
+datafusion-doc = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/doc" }
+datafusion-execution = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/execution" }
+datafusion-expr = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/expr" }
+datafusion-expr-common = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/expr-common" }
+datafusion-functions = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/functions" }
+datafusion-functions-aggregate = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/functions-aggregate" }
+datafusion-functions-aggregate-common = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/functions-aggregate-common" }
+datafusion-functions-nested = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/functions-nested" }
+datafusion-functions-table = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/functions-table" }
+datafusion-functions-window = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/functions-window" }
+datafusion-functions-window-common = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/functions-window-common" }
+datafusion-macros = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/macros" }
+datafusion-optimizer = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/optimizer" }
+datafusion-physical-expr = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/physical-expr" }
+datafusion-physical-expr-adapter = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/physical-expr-adapter" }
+datafusion-physical-expr-common = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/physical-expr-common" }
+datafusion-physical-optimizer = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/physical-optimizer" }
+datafusion-physical-plan = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/physical-plan" }
+datafusion-proto = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/proto" }
+datafusion-proto-common = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/proto-common" }
+datafusion-pruning = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/pruning" }
+datafusion-session = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/session" }
+datafusion-sql = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/sql" }
+datafusion-proto-models = { path = "/Users/tonyalaribe/Projects/apitoolkit/datafusion-tf56/datafusion/proto-models" }
 # tikv-jemalloc-sys 0.6.1 vendored with a single build.rs delta: honour
 # `JEMALLOC_SYS_PROF_BACKTRACE` so the heap profiler can be built with a working
 # unwinder (`--enable-prof-libunwind`). Upstream passes `--enable-prof` alone and

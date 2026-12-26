@@ -1869,7 +1869,6 @@ impl Database {
                         let values = file.partition_values().map(|values| {
                             values
                                 .fields()
-                                .iter()
                                 .zip(values.values())
                                 .map(|(field, value)| {
                                     (field.name().to_owned(), (!value.is_null()).then(|| deltalake::kernel::scalars::ScalarExt::serialize(value)))
@@ -3641,7 +3640,7 @@ impl Database {
         // schema or newly declared measures are dropped. Additive, nullable, metadata-only.
         crate::database::evolve_table_columns(&target_ref, target_schema.schema_ref().fields()).await?;
         let staging_table = target_ref.read().await.clone();
-        let stage_store = staging_table.log_store().object_store(None);
+        let stage_store = staging_table.log_store().object_store();
         let (batches, sorted) = self.sort_flush_group(target_schema, batches, UnsortedFallback::Forbid).await?;
         let mut writer = deltalake::writer::RecordBatchWriter::for_table(&staging_table)?.with_writer_properties(self.create_writer_properties(
             target_schema,
@@ -7922,7 +7921,6 @@ impl Database {
                 let values = file.partition_values().map(|values| {
                     values
                         .fields()
-                        .iter()
                         .zip(values.values())
                         .map(|(field, value)| (field.name().to_owned(), (!value.is_null()).then(|| deltalake::kernel::scalars::ScalarExt::serialize(value))))
                         .collect::<HashMap<_, _>>()
@@ -8857,7 +8855,7 @@ impl Database {
             permit_wait_ms,
             event = "wave_bin_staging_started"
         );
-        let stage_store = staging_table.log_store().object_store(None);
+        let stage_store = staging_table.log_store().object_store();
         let mut adds: Vec<Action> = Vec::new();
         // Hoisted out of the staging block so the StagedBin below can carry
         // `sorted` to `mark_written_sorted`; recomputing it there would duplicate
@@ -9508,7 +9506,7 @@ impl Database {
         }
         // Until this returns the outputs look uncovered; backfill must not index them too.
         let _claims: Vec<_> = files.iter().filter_map(|(_, _, uri)| svc.claim(uri)).collect();
-        let store = { table_ref.read().await.log_store().object_store(None) };
+        let store = { table_ref.read().await.log_store().object_store() };
         let table = table_name.to_owned();
         // Carry coverage forward first. A wave output holds exactly its inputs'
         // rows under the same ids (dedup only DROPS versions, leaving the index a
@@ -9901,7 +9899,7 @@ impl Database {
                     (add.path.clone(), (slice, add))
                 })
                 .collect();
-            (partition, table.log_store().object_store(None), table.version())
+            (partition, table.log_store().object_store(), table.version())
         };
         let live_view: HashMap<&str, Option<(i64, i64)>> = partition.iter().map(|(path, (slice, _))| (path.as_str(), *slice)).collect();
         let now_secs = crate::support::now_secs();
@@ -10064,7 +10062,7 @@ impl Database {
                     ((file_path.clone(), rows), (file_path, add_action(&file)))
                 })
                 .unzip();
-            (live, target_adds, table.log_store().object_store(None))
+            (live, target_adds, table.log_store().object_store())
         };
         let live_view: HashMap<&str, Option<i64>> = live.iter().map(|(k, v)| (k.as_str(), *v)).collect();
         let now_secs = crate::support::now_secs();
@@ -10173,7 +10171,7 @@ impl Database {
                     (file.path().into_owned(), file.num_records().and_then(|rows| i64::try_from(rows).ok()).map(|rows| rows - dropped))
                 })
                 .collect();
-            (referenced, live, table.log_store().object_store(None))
+            (referenced, live, table.log_store().object_store())
         };
         let now_secs = crate::support::now_secs();
         let live_view: HashMap<&str, Option<i64>> = live.iter().map(|(path, rows)| (path.as_str(), *rows)).collect();
@@ -10306,7 +10304,7 @@ impl Database {
     /// Records the bin in `repair_verified_sorted` when true so admission stops offering it.
     /// Unreadable footer is not evidence of sortedness, so returns false.
     pub(super) async fn repair_bin_already_sorted(&self, table_ref: &Arc<RwLock<DeltaTable>>, schema: &crate::schema::TableSchema, files: &[String]) -> bool {
-        let object_store = { table_ref.read().await.log_store().object_store(None) };
+        let object_store = { table_ref.read().await.log_store().object_store() };
         for path in files {
             if !Self::footer_sorted_as(&object_store, path, schema).await {
                 return false;
@@ -10368,7 +10366,7 @@ impl Database {
                     .collect();
                 candidates += paths.len();
                 if !paths.is_empty() {
-                    unknown.push((table.log_store().object_store(None), schema_or_default(&source), paths));
+                    unknown.push((table.log_store().object_store(), schema_or_default(&source), paths));
                 }
             }
             if candidates >= limit {
@@ -10667,7 +10665,7 @@ impl Database {
         // sweep. 600s is far above any real catch-up, so hitting it means a stuck backend.
         // Dropping the future mid-checkpoint is safe: the PUT is atomic and retried next tick.
         const CHECKPOINT_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
-        match tokio::time::timeout(CHECKPOINT_OP_TIMEOUT, deltalake::checkpoints::create_checkpoint(&table, None)).await {
+        match tokio::time::timeout(CHECKPOINT_OP_TIMEOUT, deltalake::checkpoints::create_checkpoint(&table)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 crate::observability::record_checkpoint_failed();
@@ -10683,7 +10681,7 @@ impl Database {
         // Verify the checkpoint is readable Parquet before advancing the boundary or letting
         // cleanup prune JSON behind it: a foreign/corrupt checkpoint object must never gate
         // cleanup, since the JSON log is the only recovery source.
-        let store = table.log_store().object_store(None);
+        let store = table.log_store().object_store();
         match last_checkpoint_readable(&store).await {
             Ok(true) => {
                 self.checkpoint_versions.insert(url, version);
@@ -10705,7 +10703,7 @@ impl Database {
         }
         // Log cleanup prunes only up to a checkpoint boundary, so it must follow a successful
         // checkpoint. Uses the table's logRetentionDuration.
-        match tokio::time::timeout(CHECKPOINT_OP_TIMEOUT, deltalake::checkpoints::cleanup_metadata(&table, None)).await {
+        match tokio::time::timeout(CHECKPOINT_OP_TIMEOUT, deltalake::checkpoints::cleanup_metadata(&table)).await {
             Ok(Ok(n)) if n > 0 => {
                 crate::observability::maintenance_stats().log_files_cleaned.fetch_add(n as u64, Relaxed);
                 debug!("out-of-band log cleanup removed {} expired files for '{}'", n, table_name);
@@ -10793,7 +10791,7 @@ impl Database {
     pub async fn test_checkpoint_file_count(&self, project_id: &str, table_name: &str) -> Result<usize> {
         use futures::StreamExt;
         let table_ref = self.get_or_create_table(project_id, table_name).await?;
-        let store = { table_ref.read().await.log_store().object_store(None) };
+        let store = { table_ref.read().await.log_store().object_store() };
         let prefix = object_store::path::Path::from("_delta_log");
         let mut n = 0;
         let mut stream = store.list(Some(&prefix));
@@ -10814,7 +10812,7 @@ impl Database {
         let guard = table_ref.read().await;
         let snap = guard.snapshot()?;
         let path = snap.log_data().iter().next().map(|f| f.path().into_owned()).ok_or_else(|| anyhow::anyhow!("no active files to delete"))?;
-        guard.log_store().object_store(None).delete(&object_store::path::Path::from(path.as_str())).await?;
+        guard.log_store().object_store().delete(&object_store::path::Path::from(path.as_str())).await?;
         Ok(path)
     }
 
@@ -11514,7 +11512,7 @@ mod certify_on_completion_tests {
             inputs.push(db.list_file_uris(&project, TABLE).await?.into_iter().find(|uri| !inputs.contains(uri)).expect("one new source file"));
         }
         let table = db.resolve_table(&project, TABLE).await?;
-        let store = table.read().await.log_store().object_store(None);
+        let store = table.read().await.log_store().object_store();
         indexer.build_index_for_file(TABLE, &project, parquet_rel_of_uri(&inputs[0]).unwrap(), &inputs[0], store).await?;
         let mut bins = Vec::new();
         for uri in &inputs {
@@ -11566,7 +11564,7 @@ mod certify_on_completion_tests {
         let search = Arc::new(TantivySearchService::new(indexes.clone(), scratch.path().join("cache"), config));
         indexer.with_reader(&search);
         let db = db.with_tantivy_indexer(indexer.clone()).with_tantivy_search(search);
-        let store = table.read().await.log_store().object_store(None);
+        let store = table.read().await.log_store().object_store();
         for uri in db.list_file_uris(&project, TABLE).await?.iter().filter(|uri| uri.contains(&project)) {
             indexer.build_index_for_file(TABLE, &project, parquet_rel_of_uri(uri).unwrap(), uri, store.clone()).await?;
         }
@@ -12491,7 +12489,7 @@ mod rollup_noop_skip_tests {
                         .map(|file| add_action(&file))
                         .find(|add| Database::slice_tag_range(add) == Some(sibling))
                         .expect("live");
-                    let store = table.log_store().object_store(None);
+                    let store = table.log_store().object_store();
                     let copy = original.path.replace(".parquet", "-remainder.parquet");
                     store.copy(&object_store::path::Path::from(original.path.as_str()), &object_store::path::Path::from(copy.as_str())).await?;
                     // Same tags and row count: only the path tells it apart from the proof.
@@ -13006,6 +13004,13 @@ mod rollup_noop_skip_tests {
         }
         dedup_unified(&db).await?;
         assert_eq!(partition().await?, (if strip { 1 } else { 2 }, 1, 3), "precondition: one deletion vector over three physical rows");
+        // `file_spans` turns an unreadable add-actions view into `None`, so assert it read every
+        // file, including beside one that has no deletion vector.
+        let routing = ProjectRoutingTable::new(project_id.clone(), db.clone(), get_schema("otel_logs_and_spans").expect("schema").schema_ref(), None, "otel_logs_and_spans".into());
+        let mut spans = routing.file_spans(&[col("project_id").eq(lit(project_id.as_str()))], "timestamp").await.expect("readable file spans");
+        spans.sort();
+        // Delta statistics hold milliseconds, so the row one microsecond later does not show.
+        assert_eq!(spans, if strip { vec![(noon, noon, 3)] } else { vec![(noon, noon, 1), (noon, noon, 2)] });
         db.plan_rollup_backfill().await?;
         assert!(advance_and_drain(&db).await? > 0, "the fixture needs a built slice");
         db.recover_rollup_coverage("otel_logs_and_spans").await?;
@@ -13888,7 +13893,7 @@ mod rollup_noop_skip_tests {
                 .map(|file| add_action(&file))
                 .find(|add| Database::slice_tag_range(add) == Some((start + 4 * hour, start + 5 * hour)))
                 .expect("the sibling slice is live");
-            let store = table.log_store().object_store(None);
+            let store = table.log_store().object_store();
             let copy = original.path.replace(".parquet", "-sibling.parquet");
             store.copy(&object_store::path::Path::from(original.path.as_str()), &object_store::path::Path::from(copy.as_str())).await?;
             deltalake::kernel::transaction::CommitBuilder::default()

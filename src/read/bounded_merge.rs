@@ -545,6 +545,8 @@ impl PhysicalOptimizerRule for BoundedMergeForFetch {
                 && agg.limit_options().is_some_and(|limit| limit.descending().is_none())
                 && !agg.is_unordered_unfiltered_group_by_distinct()
             {
+                // DataFusion 56 deprecates this without a public replacement for clearing the hint.
+                #[allow(deprecated)]
                 return Ok(Transformed::yes(Arc::new(agg.with_new_limit_options(None)) as Arc<dyn ExecutionPlan>));
             }
             match node.fetch() {

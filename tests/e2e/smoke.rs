@@ -110,7 +110,7 @@ async fn harness_object_store_enforces_atomic_commits() -> anyhow::Result<()> {
     use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions};
 
     let env = E2eEnv::builder().start().await?;
-    let store = env.db().resolve_table("e2e_project", "otel_logs_and_spans").await?.read().await.log_store().object_store(None);
+    let store = env.db().resolve_table("e2e_project", "otel_logs_and_spans").await?.read().await.log_store().object_store();
     let path = object_store::path::Path::from("_delta_log/put_if_absent_probe.json");
     let create = || PutOptions { mode: PutMode::Create, ..Default::default() };
 

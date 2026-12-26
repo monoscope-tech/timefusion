@@ -470,7 +470,7 @@ impl ScalarUDFImpl for JsonToPgTextUdf {
 /// Rebuild `f` carrying one extra metadata key.
 fn with_meta(f: &Field, key: &str, val: &str) -> FieldRef {
     let mut md = f.metadata().clone();
-    md.insert(key.into(), val.into());
+    md.insert(key, val);
     Arc::new(f.clone().with_metadata(md))
 }
 

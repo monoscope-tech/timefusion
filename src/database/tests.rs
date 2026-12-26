@@ -1336,7 +1336,7 @@ async fn rollup_routing_rejects_legacy_materialization_generations() -> Result<(
 async fn rewrite_tier_files(tier: &Arc<RwLock<DeltaTable>>, suffix: &str, edit: impl Fn(&mut deltalake::kernel::Add)) -> Result<Vec<String>> {
     use deltalake::kernel::Action;
     use object_store::ObjectStoreExt as _;
-    let store = { tier.read().await.log_store().object_store(None) };
+    let store = { tier.read().await.log_store().object_store() };
     let adds = live_adds(tier).await;
     let file_count = adds.len();
     assert!(file_count > 0, "the fixture must have files to rewrite");
@@ -1744,7 +1744,7 @@ async fn strip_rollup_measure(db: &Database, project: &str, day: chrono::NaiveDa
     let source = "otel_logs_and_spans";
     for spec in get_schema(source).expect("source schema").rollups.iter().filter(|spec| tier.is_none_or(|tier| spec.is_table(source, tier))) {
         let tier = db.get_or_create_table(project, &spec.table_name(source)).await?;
-        let store = { tier.read().await.log_store().object_store(None) };
+        let store = { tier.read().await.log_store().object_store() };
         let adds = live_adds(&tier).await;
         let file_count = adds.len();
         let mut actions = Vec::new();
@@ -3011,7 +3011,7 @@ async fn a_resumed_rollup_rechecks_the_target_it_will_replace(changed: bool, pro
     use object_store::ObjectStoreExt as _;
     let KilledUnit { db, key, staged, source_rows, source_epoch, project, tier } = staged_but_uncommitted_rollup("resume-replaced-evidence").await?;
     let target = db.get_or_create_table(&project, &tier).await?;
-    let store = target.read().await.log_store().object_store(None);
+    let store = target.read().await.log_store().object_store();
     let mut originals = Vec::new();
     for add in &staged {
         let path = sibling_path(&add.path, "old-target");
@@ -3091,7 +3091,7 @@ async fn a_resumed_rollup_does_not_publish_over_an_external_target_commit(case: 
         commit_actions(&target, staged.iter().cloned().map(deltalake::kernel::Action::Add).collect()).await?;
     }
     let external = Arc::new(RwLock::new(target.read().await.clone()));
-    let store = external.read().await.log_store().object_store(None);
+    let store = external.read().await.log_store().object_store();
     let mut replacements =
         if already_landed { staged.iter().map(|add| deltalake::kernel::Action::Remove(super::remove_for_add(add, true))).collect() } else { Vec::new() };
     for add in &staged {
@@ -3341,7 +3341,7 @@ async fn a_resume_whose_staged_parquet_is_gone_stages_normally() -> Result<()> {
     use std::sync::atomic::Ordering::Relaxed;
     let killed = staged_but_uncommitted_bin("repair-resume-gone").await?;
     killed.record_intent(true, true)?;
-    let store = { killed.table_ref.read().await.log_store().object_store(None) };
+    let store = { killed.table_ref.read().await.log_store().object_store() };
     for add in &killed.staged {
         store.delete(&object_store::path::Path::from(add.path.as_str())).await?;
     }
@@ -3543,7 +3543,7 @@ async fn fork_live_files(
     use object_store::ObjectStoreExt as _;
     let live = live_adds(table_ref).await;
     assert!(!live.is_empty(), "the publish must have written a file to fork");
-    let store = table_ref.read().await.log_store().object_store(None);
+    let store = table_ref.read().await.log_store().object_store();
     let mut actions = Vec::new();
     for add in &live {
         for copy in variant(add) {
@@ -3774,7 +3774,7 @@ async fn a_slice_covered_by_a_wider_file_settles_without_scanning(stale_generati
 /// Objects physically present under the tier, committed or not.
 async fn tier_object_count(_db: &Database, table_ref: &Arc<RwLock<DeltaTable>>) -> usize {
     use futures::StreamExt;
-    let store = table_ref.read().await.log_store().object_store(None);
+    let store = table_ref.read().await.log_store().object_store();
     store.list(None).filter(|entry| futures::future::ready(entry.is_ok())).count().await
 }
 
@@ -4625,7 +4625,7 @@ async fn maintenance_reconciliation_recovers_expired_history(valid_partition_met
     insert_a_span(&db, &project, "a", ts).await?;
     let (version, store) = {
         let table = table.read().await;
-        (table.version().unwrap(), table.log_store().object_store(None))
+        (table.version().unwrap(), table.log_store().object_store())
     };
     // An output-only partition models a missed DELETE; its deliberately unreadable
     // parquet proves this recovery uses metadata, not row scans.
@@ -8319,7 +8319,7 @@ async fn a_footer_written_under_another_sort_order_is_a_repair_suspect() -> Resu
     let table_ref = db.resolve_table(&project, "otel_logs_and_spans").await?;
     let (store, files) = {
         let table = table_ref.read().await;
-        (table.log_store().object_store(None), table.snapshot()?.log_data().iter().map(|f| f.path().into_owned()).collect::<Vec<_>>())
+        (table.log_store().object_store(), table.snapshot()?.log_data().iter().map(|f| f.path().into_owned()).collect::<Vec<_>>())
     };
     // The write marked it verified under the shipped order; a build with another order
     // starts from an empty set (`verified_under`).
@@ -8434,7 +8434,7 @@ async fn repair_migrates_a_day_written_under_an_earlier_order_and_then_rests() -
     let table_ref = db.resolve_table(&project, TABLE).await?;
     let footers = || async {
         let table = table_ref.read().await;
-        let store = table.log_store().object_store(None);
+        let store = table.log_store().object_store();
         let files: Vec<String> = table.snapshot().expect("snapshot").log_data().iter().map(|f| f.path().into_owned()).collect();
         futures::future::join_all(files.iter().map(|file| Database::footer_sorted_as(&store, file, schema))).await
     };
@@ -9451,7 +9451,7 @@ async fn startup_resumes_only_original_conditional_flush(name: &str, cut: Missin
     assert_eq!(target.read().await.version(), Some(1));
     let mut record = journal.record();
     let original_payload = record.commit_payloads.get(&1).expect("real conditional payload").clone();
-    let staged_store = target.read().await.log_store().object_store(None);
+    let staged_store = target.read().await.log_store().object_store();
     let FlushPublicationState::Committed { mut target, .. } = record.state else { anyhow::bail!("fixture did not commit") };
     if matches!(cut, MissingFlushPublication::WrongBackend) {
         target.log_store_name = Some("S3LogStore".into());
@@ -10241,7 +10241,7 @@ async fn wave_rejects_a_superseded_deletion_vector() -> Result<()> {
     let target = live_adds(&table_ref).await.into_iter().next().expect("one written file");
     let mut table = table_ref.read().await.clone();
     let log_store = table.log_store();
-    let stage_store = log_store.object_store(None);
+    let stage_store = log_store.object_store();
     let stale_actions =
         write_deletion_vectors(log_store.as_ref(), log_store.root_url(), vec![FileDeletion { add: target.clone(), deleted_indexes: vec![0] }]).await?;
     let committed_actions =
@@ -10494,7 +10494,7 @@ async fn ensure_deleted_file_retention_sets_property_once() -> Result<()> {
     let table = ensure_table_properties(table, props(48)).await;
     assert_eq!(table.snapshot()?.metadata().configuration().get(KEY).map(String::as_str), Some("interval 48 hours"));
     assert_eq!(table.version(), Some(2));
-    let files: Vec<_> = table.log_store().object_store(None).list(None).try_collect().await?;
+    let files: Vec<_> = table.log_store().object_store().list(None).try_collect().await?;
     assert!(files.iter().all(|file| !file.location.as_ref().contains("checkpoint")), "table property reconciliation must leave checkpointing out of band");
     Ok(())
 }
@@ -12718,7 +12718,7 @@ async fn vacuum_reloads_a_snapshot_whose_checkpoint_was_cleaned_up() -> Result<(
     let (_, _, mut table) = mem_table("vacuum-stale-checkpoint", int_id_cols()).await?;
     let overwrite = |table: DeltaTable, ids: Vec<i32>| table.write(vec![int_id_batch(ids)]).with_save_mode(deltalake::protocol::SaveMode::Overwrite);
     table = overwrite(table, vec![1]).await?;
-    deltalake::checkpoints::create_checkpoint(&table, None).await?;
+    deltalake::checkpoints::create_checkpoint(&table).await?;
     let anchor = table.version().expect("version");
     for ids in [vec![2], vec![3]] {
         table = overwrite(table, ids).await?;
@@ -12726,8 +12726,8 @@ async fn vacuum_reloads_a_snapshot_whose_checkpoint_was_cleaned_up() -> Result<(
     // Current, so the refresh's staleness probe keeps it, and anchored on the old checkpoint.
     let mut stale = DeltaTable::new(table.log_store());
     stale.load().await?;
-    deltalake::checkpoints::create_checkpoint(&table, None).await?;
-    table.log_store().object_store(None).delete(&object_store::path::Path::from(format!("_delta_log/{anchor:020}.checkpoint.parquet"))).await?;
+    deltalake::checkpoints::create_checkpoint(&table).await?;
+    table.log_store().object_store().delete(&object_store::path::Path::from(format!("_delta_log/{anchor:020}.checkpoint.parquet"))).await?;
 
     let deleted = db.vacuum_table("", "vacuum-stale-checkpoint", &Arc::new(RwLock::new(stale)), 0).await;
     assert!(deleted > 0, "the overwritten files must be vacuumed, not lost to a 404 on the cleaned-up checkpoint");

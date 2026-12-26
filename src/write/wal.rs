@@ -1086,12 +1086,12 @@ impl WalBatchIdentity {
 
     fn attach(self, batch: RecordBatch) -> Result<RecordBatch, WalError> {
         let encoded = serde_json::to_string(&self).map_err(|e| WalError::Internal(e.to_string()))?;
-        edit_schema_metadata(&batch, |m| m.insert(WAL_BATCH_IDENTITY_KEY.into(), encoded))
+        edit_schema_metadata(&batch, |m| m.insert(WAL_BATCH_IDENTITY_KEY, encoded))
     }
 }
 
 /// `batch` with its schema metadata rewritten by `edit` (whose return value is discarded).
-fn edit_schema_metadata<R>(batch: &RecordBatch, edit: impl FnOnce(&mut HashMap<String, String>) -> R) -> Result<RecordBatch, WalError> {
+fn edit_schema_metadata<R>(batch: &RecordBatch, edit: impl FnOnce(&mut arrow::datatypes::Metadata) -> R) -> Result<RecordBatch, WalError> {
     let mut metadata = batch.schema_ref().metadata().clone();
     edit(&mut metadata);
     let schema = Arc::new(batch.schema_ref().as_ref().clone().with_metadata(metadata));
@@ -1985,7 +1985,7 @@ mod tests {
         assert_eq!(covered_rows, original.num_rows() as u64);
         assert!(WalBatchIdentity::from_batch(&original).is_none(), "legacy IPC payloads have no new recovery proof");
         for invalid in ["not-json".to_owned(), serde_json::to_string(&WalBatchIdentity { write_id: uuid::Uuid::nil(), ..identity }).unwrap()] {
-            let metadata = [(WAL_BATCH_IDENTITY_KEY.to_owned(), invalid), ("user".to_owned(), "preserved".to_owned())].into();
+            let metadata = [(WAL_BATCH_IDENTITY_KEY.to_owned(), invalid), ("user".to_owned(), "preserved".to_owned())];
             let schema = Arc::new(original.schema_ref().as_ref().clone().with_metadata(metadata));
             let invalid = RecordBatch::try_new(schema, original.columns().to_vec()).unwrap();
             let (stripped, extracted) = WalBatchIdentity::take_from_batch(invalid).unwrap();

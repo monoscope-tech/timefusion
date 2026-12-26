@@ -2838,7 +2838,7 @@ mod logical_count_index_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("legacy.arrow");
         for version in ["1", "2", "3"] {
-            let schema = Schema::empty().with_metadata([(META_VERSION.to_owned(), version.to_owned())].into());
+            let schema = Schema::empty().with_metadata([(META_VERSION.to_owned(), version.to_owned())]);
             let mut writer = FileWriter::try_new(std::fs::File::create(&path).unwrap(), &schema).unwrap();
             writer.finish().unwrap();
             assert!(LogicalCountIndex::load(&path, 0).unwrap_err().to_string().contains("unsupported logical-count cache format"));
