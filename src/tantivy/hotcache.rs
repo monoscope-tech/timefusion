@@ -328,12 +328,15 @@ impl<R: std::io::Read> std::io::Read for Tee<'_, R> {
     }
 }
 
-/// Does the index whose bundle `head` this is hold a `tf_ngram3p` field? Read from its own
+/// Does the index whose bundle `head` this is hold a positional gram field? Read from its own
 /// `meta.json`, which opening reads and the head therefore holds; unreadable means no.
 fn holds_positional_grams(head: Bytes) -> bool {
     let Ok(meta) = BundleDirectory::new(head.clone(), Arc::new(head)).and_then(|d| Ok(d.atomic_read(Path::new("meta.json"))?)) else { return false };
-    serde_json::from_slice::<serde_json::Value>(&meta)
-        .is_ok_and(|m| m["schema"].as_array().is_some_and(|fields| fields.iter().any(|f| f["options"]["indexing"]["tokenizer"] == super::NGRAM3P_TOKENIZER)))
+    serde_json::from_slice::<serde_json::Value>(&meta).is_ok_and(|m| {
+        m["schema"]
+            .as_array()
+            .is_some_and(|fields| fields.iter().any(|f| f["options"]["indexing"]["tokenizer"].as_str().is_some_and(super::is_positional_tokenizer)))
+    })
 }
 
 /// Unpack a bundle into `dest`. With `remote_positions`, an index holding positional grams
@@ -756,7 +759,7 @@ mod tests {
         use tantivy::schema::{IndexRecordOption, TextFieldIndexing, TextOptions};
         let (whole_dir, part_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
         let mut schema = tantivy::schema::Schema::builder();
-        let indexing = TextFieldIndexing::default().set_tokenizer(crate::tantivy::NGRAM3P_TOKENIZER).set_index_option(IndexRecordOption::WithFreqsAndPositions);
+        let indexing = TextFieldIndexing::default().set_tokenizer(crate::tantivy::NGRAM3W_TOKENIZER).set_index_option(IndexRecordOption::WithFreqsAndPositions);
         let body = schema.add_text_field("body", TextOptions::default().set_indexing_options(indexing));
         let index = tantivy::Index::create_in_dir(whole_dir.path(), schema.build())?;
         crate::tantivy::register_tokenizers(&index);

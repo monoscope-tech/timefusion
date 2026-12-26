@@ -44,7 +44,9 @@ use tantivy::{
     doc,
     merge_policy::NoMergePolicy,
     schema::{FAST, Field, INDEXED, IndexRecordOption, NumericOptions, Schema, SchemaBuilder, TextFieldIndexing, TextOptions},
-    tokenizer::{AsciiFoldingFilter, LowerCaser, NgramTokenizer, RawTokenizer, RemoveLongFilter, SimpleTokenizer, TextAnalyzer, Tokenizer},
+    tokenizer::{
+        AsciiFoldingFilter, LowerCaser, NgramTokenizer, RawTokenizer, RemoveLongFilter, SimpleTokenizer, TextAnalyzer, TokenFilter, TokenStream, Tokenizer,
+    },
 };
 use tracing::{debug, warn};
 
@@ -511,7 +513,7 @@ mod builder_tests {
         let built = build_for_table(&table);
         let FieldType::Str(options) = built.schema.get_field_entry(built.user_fields["level"].field).field_type() else { panic!("text field") };
         let name = options.get_indexing_options().expect("indexed").tokenizer();
-        assert_eq!(name == NGRAM3P_TOKENIZER, positional, "{name}");
+        assert_eq!(name == NGRAM3W_TOKENIZER, positional, "{name}");
         let entry = ManifestEntry { index: Some("index".into()), fields: ["level".to_string()].into(), ..Default::default() };
         assert!(entry.covers_current_fields(&table));
         assert_eq!(entry.covers_current_elements(&table), !positional, "only a positional field forces the rebuild");
@@ -648,7 +650,10 @@ mod builder_tests {
 pub const NGRAM3_TOKENIZER: &str = "tf_ngram3";
 /// The same 3-grams, each at its character offset, so a phrase query over a word's grams
 /// matches it as an exact substring. Plain `tf_ngram3` puts every gram at position 0.
+/// Indexes built before [`NGRAM3W_TOKENIZER`] hold it.
 pub const NGRAM3P_TOKENIZER: &str = "tf_ngram3p";
+/// `tf_ngram3p` with coarser positions in long texts; see [`Windowed`].
+pub const NGRAM3W_TOKENIZER: &str = "tf_ngram3w";
 /// Word-level indexing (lowercase + word split + ASCII fold + length cap).
 /// Named after tantivy's default so `TEXT` field options can reuse it.
 pub const DEFAULT_TOKENIZER: &str = "default";
@@ -799,11 +804,15 @@ pub(crate) fn has_positional_fields(table: &TableSchema) -> bool {
 }
 
 pub fn is_ngram3_family(tokenizer: &str) -> bool {
-    tokenizer == NGRAM3_TOKENIZER || tokenizer == NGRAM3P_TOKENIZER
+    tokenizer == NGRAM3_TOKENIZER || is_positional_tokenizer(tokenizer)
+}
+
+pub(crate) fn is_positional_tokenizer(tokenizer: &str) -> bool {
+    [NGRAM3P_TOKENIZER, NGRAM3W_TOKENIZER].contains(&tokenizer)
 }
 
 fn text_options_for(fd: &FieldDef, cfg: &TantivyFieldConfig) -> TextOptions {
-    let name = if is_positional(fd, cfg) { NGRAM3P_TOKENIZER } else { canonical_tokenizer(cfg) };
+    let name = if is_positional(fd, cfg) { NGRAM3W_TOKENIZER } else { canonical_tokenizer(cfg) };
     TextOptions::default().set_indexing_options(text_indexing(name))
 }
 
@@ -826,6 +835,9 @@ pub fn register_tokenizers(index: &Index) {
     let ngram3 = || NgramTokenizer::new(3, 3, false).expect("3-gram bounds are valid");
     tokenizers.register(NGRAM3_TOKENIZER, analyzer(ngram3()));
     tokenizers.register(NGRAM3P_TOKENIZER, analyzer(Positioned(ngram3())));
+    // Outside the filters: it compares grams, so it must see them normalized.
+    let normalized = AsciiFoldingFilter.transform(LowerCaser.transform(ngram3()));
+    tokenizers.register(NGRAM3W_TOKENIZER, TextAnalyzer::builder(Windowed { inner: normalized, seen: Default::default() }).build());
     // Re-register the built-in chains so behavior is pinned against upstream.
     tokenizers.register(RAW_TOKENIZER, TextAnalyzer::builder(RawTokenizer::default()).build());
     tokenizers.register(DEFAULT_TOKENIZER, analyzer(SimpleTokenizer::default()));
@@ -857,7 +869,7 @@ impl<T: Tokenizer> Tokenizer for Positioned<T> {
     }
 }
 
-impl<S: tantivy::tokenizer::TokenStream> tantivy::tokenizer::TokenStream for PositionedStream<S> {
+impl<S: TokenStream> TokenStream for PositionedStream<S> {
     fn advance(&mut self) -> bool {
         let more = self.inner.advance();
         if more {
@@ -865,6 +877,81 @@ impl<S: tantivy::tokenizer::TokenStream> tantivy::tokenizer::TokenStream for Pos
             self.next += 1;
         }
         more
+    }
+    fn token(&self) -> &tantivy::tokenizer::Token {
+        self.inner.token()
+    }
+    fn token_mut(&mut self) -> &mut tantivy::tokenizer::Token {
+        self.inner.token_mut()
+    }
+}
+
+/// Grams in one window of a long text.
+const WINDOW: usize = 512;
+/// Grams each window shares with the next, so any run this long lies whole inside one.
+pub(crate) const WINDOW_OVERLAP: usize = 64;
+/// Texts up to this many grams keep [`Positioned`]'s exact offsets.
+const EXACT_GRAMS: usize = 2048;
+
+/// Numbers each distinct gram of a long text by the overlapping windows it occurs in instead of
+/// by every offset. Offsets were 80% of the indexes of tenants logging whole HTTP bodies, where
+/// windows need a quarter of the space and still reject grams scattered across the text. Short
+/// texts cost little and scatter most, so they stay exact.
+#[derive(Clone)]
+struct Windowed<T> {
+    inner: T,
+    /// Last window each gram of the current text was numbered with.
+    seen: HashMap<String, usize, ahash::RandomState>,
+}
+
+struct WindowedStream<'a, S> {
+    inner: S,
+    seen: &'a mut HashMap<String, usize, ahash::RandomState>,
+    exact: bool,
+    next: usize,
+    pending: Option<usize>,
+}
+
+impl<T: Tokenizer> Tokenizer for Windowed<T> {
+    type TokenStream<'a> = WindowedStream<'a, T::TokenStream<'a>>;
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
+        self.seen.clear();
+        let exact = text.chars().count() <= EXACT_GRAMS;
+        WindowedStream { inner: self.inner.token_stream(text), seen: &mut self.seen, exact, next: 0, pending: None }
+    }
+}
+
+impl<S: TokenStream> TokenStream for WindowedStream<'_, S> {
+    fn advance(&mut self) -> bool {
+        if let Some(window) = self.pending.take() {
+            self.inner.token_mut().position = window;
+            return true;
+        }
+        while self.inner.advance() {
+            let gram = self.next;
+            self.next += 1;
+            let token = self.inner.token_mut();
+            if self.exact {
+                token.position = gram;
+                return true;
+            }
+            let last = gram / WINDOW;
+            let first = last.saturating_sub(usize::from(gram % WINDOW < WINDOW_OVERLAP));
+            // Never repeats a window, which keeps each gram's positions ascending.
+            let first = match self.seen.get_mut(&token.text) {
+                Some(seen) => first.max(std::mem::replace(seen, last) + 1),
+                None => {
+                    self.seen.insert(token.text.clone(), last);
+                    first
+                }
+            };
+            if first <= last {
+                token.position = first;
+                self.pending = (first < last).then_some(last);
+                return true;
+            }
+        }
+        false
     }
     fn token(&self) -> &tantivy::tokenizer::Token {
         self.inner.token()
@@ -1011,7 +1098,7 @@ pub struct ManifestEntry {
     /// Set iff `index` is a range-readable bundle: the bytes one GET fetches to open it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_head: Option<u64>,
-    /// Built with `tf_ngram3p` on every field that takes it. Older entries still answer
+    /// Built with a positional tokenizer on every field that takes it. Older entries still answer
     /// queries, through the trigram conjunction; backfill rebuilds them after any uncovered file.
     #[serde(default)]
     pub positional: bool,

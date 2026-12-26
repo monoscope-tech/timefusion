@@ -1686,8 +1686,11 @@ fn phrase_queries_enabled() -> bool {
 /// for a prefilter. A word too short to produce a token is dropped (broadens);
 /// a literal yielding no token at all errors out into a full scan.
 fn analyzed_conjunction_query(index: &Index, field: Field, tokenizer: &str, query: &str, phrases: bool, contiguous: bool) -> Result<Box<dyn Query>> {
-    let mut analyzer = index.tokenizers().get(tokenizer).ok_or_else(|| anyhow!("tokenizer {tokenizer} not registered"))?;
-    let phrase = phrases && tokenizer == super::NGRAM3P_TOKENIZER;
+    let phrase = phrases && super::is_positional_tokenizer(tokenizer);
+    let windowed = tokenizer == super::NGRAM3W_TOKENIZER;
+    // The same grams under both names; a query needs each one's offset.
+    let name = if windowed { super::NGRAM3P_TOKENIZER } else { tokenizer };
+    let mut analyzer = index.tokenizers().get(name).ok_or_else(|| anyhow!("tokenizer {name} not registered"))?;
     // Only word searches split. A positional literal also indexes grams across spaces.
     let split = super::is_ngram3_family(tokenizer) && !(phrase && contiguous);
     let words: Vec<&str> = if split { query.split_whitespace().collect() } else { vec![query] };
@@ -1700,17 +1703,20 @@ fn analyzed_conjunction_query(index: &Index, field: Field, tokenizer: &str, quer
         terms
     };
     let term = |t: Term| Box::new(TermQuery::new(t, IndexRecordOption::Basic)) as Box<dyn Query>;
+    let adjacent = |mut grams: Vec<(usize, Term)>| if grams.len() == 1 { term(grams.remove(0).1) } else { Box::new(PhraseQuery::new_with_offset(grams)) };
     // Positional grams make each word one phrase: its grams at their own offsets, i.e. the word
-    // as a substring of one indexed value.
+    // as a substring of one indexed value. In a text numbered by windows, every run of up to
+    // `WINDOW_OVERLAP` grams shares a window instead.
+    let substring = |grams: Vec<(usize, Term)>| {
+        if !windowed || grams.len() == 1 {
+            return adjacent(grams);
+        }
+        let runs = grams.chunks(super::WINDOW_OVERLAP).map(|run| adjacent(run.iter().map(|(_, t)| (0, t.clone())).unique().collect()));
+        let windows = Box::new(BooleanQuery::intersection(runs.collect()));
+        Box::new(BooleanQuery::union(vec![adjacent(grams), windows]))
+    };
     let clauses: Vec<(Occur, Box<dyn Query>)> = if phrase {
-        words
-            .iter()
-            .map(|w| tokens(w))
-            .filter(|grams| !grams.is_empty())
-            .map(|mut grams| {
-                (Occur::Must, if grams.len() == 1 { term(grams.remove(0).1) } else { Box::new(PhraseQuery::new_with_offset(grams)) as Box<dyn Query> })
-            })
-            .collect()
+        words.iter().map(|w| tokens(w)).filter(|grams| !grams.is_empty()).map(|grams| (Occur::Must, substring(grams))).collect()
     } else {
         words.iter().flat_map(|w| tokens(w)).map(|(_, t)| t).unique().map(|t| (Occur::Must, term(t))).collect()
     };
@@ -1887,6 +1893,7 @@ mod disk_chunk_tests {
 mod reader_tests {
     use std::sync::LazyLock;
 
+    use proptest::prelude::*;
     use tantivy::doc;
     use test_case::test_case;
 
@@ -2024,6 +2031,50 @@ mod reader_tests {
             query_index(&NGRAM_INDEX, &*q, None).expect("search").into_iter().map(|h| h.id).sorted().join(",")
         };
         assert_eq!(hits("body"), hits("legacy"), "{query}");
+    }
+
+    fn body_index(texts: &[String]) -> (Index, Field) {
+        let mut schema = tantivy::schema::Schema::builder();
+        let indexing = tantivy::schema::TextFieldIndexing::default()
+            .set_tokenizer(crate::tantivy::NGRAM3W_TOKENIZER)
+            .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+        let body = schema.add_text_field("body", tantivy::schema::TextOptions::default().set_indexing_options(indexing));
+        let index = Index::create_in_ram(schema.build());
+        crate::tantivy::register_tokenizers(&index);
+        let mut writer = index.writer_with_num_threads(1, 15_000_000).expect("writer");
+        for text in texts {
+            writer.add_document(doc!(body => text.as_str())).expect("add");
+        }
+        writer.commit().expect("commit");
+        (index, body)
+    }
+
+    fn body_hits(index: &Index, body: Field, literal: &str) -> usize {
+        let query = analyzed_conjunction_query(index, body, crate::tantivy::NGRAM3W_TOKENIZER, literal, true, true).expect("query");
+        index.reader().expect("reader").searcher().search(&*query, &tantivy::collector::Count).expect("search")
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        /// A missed substring is a row missing from an answer, wherever it falls in the windows.
+        #[test]
+        fn windowed_grams_find_every_substring(text in "([a-d]|[ABß Ü\\-Σ]){3,5000}", at in any::<prop::sample::Index>(), len in 3usize..400) {
+            let chars: Vec<char> = text.chars().collect();
+            let start = at.index(chars.len() - 2);
+            let literal: String = chars[start..(start + len).min(chars.len())].iter().collect();
+            let (index, body) = body_index(&[text]);
+            prop_assert_eq!(body_hits(&index, body, &literal), 1);
+        }
+    }
+
+    /// What windows give up and what they keep: a long text rejects grams far apart, a short one
+    /// any that are not adjacent.
+    #[test]
+    fn windowed_grams_reject_scattered_ones() {
+        let apart = |filler: usize| format!("deadlo {} lock", "x".repeat(filler));
+        let (index, body) = body_index(&[apart(5), apart(4000), format!("{}deadlock", "x".repeat(4000))]);
+        assert_eq!(body_hits(&index, body, "deadlock"), 1);
+        assert_eq!(body_hits(&index, body, "lock"), 3);
     }
 
     /// `id LIKE 'e%'` on prod returned 573 of 19,056 rows: a raw `foo*` went through the
