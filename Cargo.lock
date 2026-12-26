@@ -435,6 +435,7 @@ dependencies = [
 [[package]]
 name = "arrow-pg"
 version = "0.16.0"
+source = "git+https://github.com/apitoolkit/datafusion-postgres.git?rev=37a496163ed02986e7efcf68af8b5e3225df6338#37a496163ed02986e7efcf68af8b5e3225df6338"
 dependencies = [
  "arrow-schema",
  "bytes",
@@ -2224,6 +2225,7 @@ dependencies = [
 [[package]]
 name = "datafusion"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2275,6 +2277,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2298,6 +2301,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog-listing"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2320,6 +2324,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -2345,6 +2350,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common-runtime"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "futures",
  "log",
@@ -2354,6 +2360,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "async-compression",
@@ -2390,6 +2397,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-arrow"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -2413,6 +2421,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-csv"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2435,6 +2444,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-json"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2457,6 +2467,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-parquet"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2488,10 +2499,12 @@ dependencies = [
 [[package]]
 name = "datafusion-doc"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 
 [[package]]
 name = "datafusion-execution"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -2516,6 +2529,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2540,6 +2554,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr-common"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2550,6 +2565,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -2581,6 +2597,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "arrow-select",
@@ -2602,6 +2619,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate-common"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2626,6 +2644,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-nested"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "arrow-ord",
@@ -2649,6 +2668,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-table"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2665,6 +2685,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2680,6 +2701,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window-common"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "datafusion-common",
  "datafusion-physical-expr-common",
@@ -2688,6 +2710,7 @@ dependencies = [
 [[package]]
 name = "datafusion-macros"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "datafusion-doc",
  "quote",
@@ -2697,6 +2720,7 @@ dependencies = [
 [[package]]
 name = "datafusion-optimizer"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "chrono",
@@ -2715,6 +2739,7 @@ dependencies = [
 [[package]]
 name = "datafusion-pg-catalog"
 version = "0.19.0"
+source = "git+https://github.com/apitoolkit/datafusion-postgres.git?rev=37a496163ed02986e7efcf68af8b5e3225df6338#37a496163ed02986e7efcf68af8b5e3225df6338"
 dependencies = [
  "arrow-pg",
  "async-trait",
@@ -2728,6 +2753,7 @@ dependencies = [
 [[package]]
 name = "datafusion-pg-functions"
 version = "0.2.0"
+source = "git+https://github.com/apitoolkit/datafusion-postgres.git?rev=37a496163ed02986e7efcf68af8b5e3225df6338#37a496163ed02986e7efcf68af8b5e3225df6338"
 dependencies = [
  "datafusion",
  "libm",
@@ -2737,6 +2763,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2760,6 +2787,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-adapter"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2773,6 +2801,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-common"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "chrono",
@@ -2790,6 +2819,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-optimizer"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2809,6 +2839,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-plan"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "arrow-data",
@@ -2847,6 +2878,7 @@ dependencies = [
 [[package]]
 name = "datafusion-postgres"
 version = "0.19.0"
+source = "git+https://github.com/apitoolkit/datafusion-postgres.git?rev=37a496163ed02986e7efcf68af8b5e3225df6338#37a496163ed02986e7efcf68af8b5e3225df6338"
 dependencies = [
  "arrow-pg",
  "async-trait",
@@ -2870,6 +2902,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "datafusion-catalog",
@@ -2895,6 +2928,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-common"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2904,6 +2938,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-models"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "datafusion-common",
  "datafusion-proto-common",
@@ -2913,6 +2948,7 @@ dependencies = [
 [[package]]
 name = "datafusion-pruning"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -2927,6 +2963,7 @@ dependencies = [
 [[package]]
 name = "datafusion-session"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow-schema",
  "async-trait",
@@ -2941,6 +2978,7 @@ dependencies = [
 [[package]]
 name = "datafusion-sql"
 version = "56.0.0"
+source = "git+https://github.com/tonyalaribe/datafusion.git?rev=8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639#8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2978,6 +3016,7 @@ dependencies = [
 [[package]]
 name = "datafusion-variant"
 version = "0.1.0"
+source = "git+https://github.com/tonyalaribe/datafusion-variant.git?rev=f4f86df2be274300bd398da88a63209a9c4814a7#f4f86df2be274300bd398da88a63209a9c4814a7"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -3022,6 +3061,7 @@ dependencies = [
 [[package]]
 name = "deltalake"
 version = "2.0.0"
+source = "git+https://github.com/tonyalaribe/delta-rs-timefusion.git?rev=58e047ba84a5b140fdd2782c7ed4115aa98decc5#58e047ba84a5b140fdd2782c7ed4115aa98decc5"
 dependencies = [
  "buoyant_kernel",
  "ctor",
@@ -3032,6 +3072,7 @@ dependencies = [
 [[package]]
 name = "deltalake-aws"
 version = "2.0.0"
+source = "git+https://github.com/tonyalaribe/delta-rs-timefusion.git?rev=58e047ba84a5b140fdd2782c7ed4115aa98decc5#58e047ba84a5b140fdd2782c7ed4115aa98decc5"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -3053,6 +3094,7 @@ dependencies = [
 [[package]]
 name = "deltalake-core"
 version = "2.0.0"
+source = "git+https://github.com/tonyalaribe/delta-rs-timefusion.git?rev=58e047ba84a5b140fdd2782c7ed4115aa98decc5#58e047ba84a5b140fdd2782c7ed4115aa98decc5"
 dependencies = [
  "alloc-stdlib 0.2.2",
  "arrow",
@@ -3111,6 +3153,7 @@ dependencies = [
 [[package]]
 name = "deltalake-derive"
 version = "1.0.0"
+source = "git+https://github.com/tonyalaribe/delta-rs-timefusion.git?rev=58e047ba84a5b140fdd2782c7ed4115aa98decc5#58e047ba84a5b140fdd2782c7ed4115aa98decc5"
 dependencies = [
  "convert_case 0.9.0",
  "itertools 0.14.0",
@@ -3122,6 +3165,7 @@ dependencies = [
 [[package]]
 name = "deltalake-kernel-executor"
 version = "2.0.0"
+source = "git+https://github.com/tonyalaribe/delta-rs-timefusion.git?rev=58e047ba84a5b140fdd2782c7ed4115aa98decc5#58e047ba84a5b140fdd2782c7ed4115aa98decc5"
 dependencies = [
  "arrow",
  "async-trait",
