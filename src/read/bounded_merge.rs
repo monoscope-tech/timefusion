@@ -65,8 +65,9 @@ pub struct BoundedMergeExec {
     expr: LexOrdering,
     bounds: Vec<Option<i64>>,
     fetch: Option<usize>,
-    /// Output batch cap: the fetch of the limit above. Rows the merge picks are all read
-    /// before it yields, so a full session batch would open groups the limit never needs.
+    /// First output batch cap: the fetch of the limit above. Rows the merge picks are all read
+    /// before it yields, so a full session batch would open groups the limit never needs. Each
+    /// full batch doubles the cap, so a filter that rejects most rows still gets whole batches.
     batch_rows: Option<usize>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -157,6 +158,7 @@ impl ExecutionPlan for BoundedMergeExec {
             picked: Vec::new(),
             remaining: self.fetch,
             batch_size: self.batch_rows.map_or(session_batch, |rows| rows.clamp(1, session_batch)),
+            max_batch_size: session_batch,
             opened: MetricBuilder::new(&self.metrics).counter("inputs_opened", partition),
             skipped: MetricBuilder::new(&self.metrics).counter("inputs_never_opened", partition),
             encoded: MetricBuilder::new(&self.metrics).counter("key_rows_encoded", partition),
@@ -235,6 +237,7 @@ struct BoundedMergeStream {
     picked: Vec<(usize, usize)>,
     remaining: Option<usize>,
     batch_size: usize,
+    max_batch_size: usize,
     opened: Count,
     skipped: Count,
     encoded: Count,
@@ -405,6 +408,7 @@ impl BoundedMergeStream {
             self.update_winner(p)?;
             self.remaining = self.remaining.map(|n| n - 1);
             if self.picked.len() >= self.batch_size {
+                self.batch_size = self.batch_size.saturating_mul(2).min(self.max_batch_size);
                 return Ok(Poll::Ready(self.flush()?));
             }
         }
@@ -772,6 +776,17 @@ mod tests {
         let metrics = merge.metrics().unwrap();
         let opened = metrics.sum_by_name("inputs_opened").map(|m| m.as_usize());
         assert_eq!(opened, Some(INITIAL_READ_AHEAD), "only the read-ahead window may open; metrics: {metrics}");
+    }
+
+    /// A selective filter above a `LIMIT 1` drains the merge: one-row batches would charge every
+    /// row the per-batch cost of each operator above (16 s for 1.4M rows).
+    #[tokio::test]
+    async fn a_small_fetch_grows_its_batches_when_the_reader_keeps_going() {
+        let partitions: Vec<Vec<(i64, i64)>> = (0..2).map(|p| (0..500).rev().map(|ts| (2 * ts + p, p)).collect()).collect();
+        let merge = BoundedMergeExec::new(input(&partitions, 100), ordering(), vec![None; 2], None).with_batch_rows(Some(1));
+        let context = TaskContext::default().with_session_config(datafusion::prelude::SessionConfig::new().with_batch_size(256));
+        let batches = tokio::task::unconstrained(datafusion::physical_plan::collect(Arc::new(merge), Arc::new(context))).await.unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).collect::<Vec<_>>(), [1, 2, 4, 8, 16, 32, 64, 128, 256, 256, 233]);
     }
 
     #[test_case::test_case(None => vec![0, 1]; "all rows")]
