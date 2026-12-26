@@ -12777,6 +12777,49 @@ async fn vacuum_reloads_a_snapshot_whose_checkpoint_was_cleaned_up() -> Result<(
     Ok(())
 }
 
+/// Only the named project's days past the cutoff leave, from raw and rollup tables alike, and the
+/// removal queues no rebuild of the days it dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn expiring_a_project_drops_only_its_old_days() -> Result<()> {
+    use crate::maintenance_coordinator::Operation;
+    const TIER: &str = "otel_logs_and_spans_rollup_routes_30m";
+    let db = Database::with_config(rollup_backfill_config("expire-project", 60)).await?;
+    db.cancel_maintenance();
+    let (leaves, stays) = (format!("leaves_{}", uuid::Uuid::new_v4().simple()), format!("stays_{}", uuid::Uuid::new_v4().simple()));
+    let day = |back| (Utc::now() - chrono::Duration::days(back)).date_naive();
+    for (project, back) in [(&leaves, 40), (&leaves, 31), (&leaves, 2), (&stays, 40)] {
+        let row = serde_json::json!({
+            "timestamp": day(back).and_hms_opt(7, 0, 0).expect("hour").and_utc().timestamp_micros(), "id": format!("d{back}"), "name": "n",
+            "project_id": project, "hashes": [], "summary": ["s"], "date": day(back).to_string(),
+        });
+        db.insert_records_batch(project, "otel_logs_and_spans", vec![json_to_batch(vec![row])?], true, None).await?;
+        db.run_unit_once("otel_logs_and_spans", project, day(back), Operation::BaseRollup, 24, 0, Some(TIER)).await?;
+    }
+    let days = async |project: &str, table: &str| -> Result<Vec<String>> {
+        let table = db.get_or_create_unified_table(table).await?;
+        let table = table.read().await;
+        let marker = format!("project_id={project}/date=");
+        Ok(table.get_file_uris()?.filter_map(|uri| Some(uri.split_once(&marker)?.1.split('/').next()?.to_string())).sorted().dedup().collect())
+    };
+    let named = |backs: &[i64]| backs.iter().map(|back| day(*back).to_string()).collect::<Vec<_>>();
+    assert_eq!(days(&leaves, TIER).await?, named(&[40, 31, 2]), "the fixture must hold rollup files");
+    db.reconcile_maintenance_task_cursors().await?;
+    let queued = db.journal().tasks().count();
+
+    assert!(db.expire_project(&leaves, 29, false).await.is_err(), "inside the promised 30 days");
+    let planned = db.expire_project(&leaves, 31, true).await?;
+    assert_eq!(days(&leaves, "otel_logs_and_spans").await?, named(&[40, 31, 2]), "a dry run deletes nothing");
+    assert_eq!(db.expire_project(&leaves, 31, false).await?, planned, "the dry run reports what the real run removes");
+    for table in ["otel_logs_and_spans", TIER] {
+        assert_eq!(days(&leaves, table).await?, named(&[31, 2]), "{table}");
+        assert_eq!(days(&stays, table).await?, named(&[40]), "{table}: another project's history is untouched");
+    }
+    assert!(db.expire_project(&leaves, 31, false).await?.is_empty(), "nothing is left past the cutoff");
+    db.reconcile_maintenance_task_cursors().await?;
+    assert_eq!(db.journal().tasks().count(), queued, "expired days must not be queued for a rebuild");
+    Ok(())
+}
+
 /// monoscope's LLM list, verbatim, over built `llm_1h` days: the query prod sends must route.
 /// Its error counts filter on `status_code`, which tantivy indexes: the measure probe's WHERE
 /// gained a routing hint the query's aggregate FILTER lacks, and every error measure declined

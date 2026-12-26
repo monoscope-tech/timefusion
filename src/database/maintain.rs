@@ -10516,6 +10516,64 @@ impl Database {
         Ok(self.vacuum_table("", table_name, &table_ref, retention).await)
     }
 
+    /// Drop one project's `date=` partitions older than `days` from every unified table,
+    /// returning `(table, files, bytes)`. Whole files leave in one Remove-only commit per
+    /// table: nothing is scanned or rewritten, and VACUUM and the index GC reclaim the bytes.
+    /// Which projects expire is the caller's policy; a project on its own bucket is refused.
+    pub async fn expire_project(&self, project_id: &str, days: u16, dry_run: bool) -> Result<Vec<(String, usize, i64)>> {
+        use deltalake::{
+            kernel::{Action, transaction::TableReference},
+            protocol::{DeltaOperation, SaveMode},
+        };
+        const MIN_DAYS: u16 = 30;
+        anyhow::ensure!(days >= MIN_DAYS, "refusing to expire data newer than {MIN_DAYS} days");
+        anyhow::ensure!(
+            !self.storage_configs.read().await.keys().any(|(owner, _)| owner == project_id),
+            "project {project_id} keeps its data in its own bucket"
+        );
+        let cutoff = (crate::support::today_utc() - chrono::Duration::days(days.into())).to_string();
+        let mut expired = Vec::new();
+        for (_, name, table_ref) in self.all_tables().await.into_iter().filter(|(owner, ..)| owner.is_empty()) {
+            let Some(schema) = get_schema(&name).filter(|s| ["project_id", "date"].iter().all(|key| s.partitions.iter().any(|p| p == key))) else { continue };
+            let commit_lock = self.commit_lock(project_id, &name).await;
+            let guard = commit_lock.lock().await;
+            refresh_table_snapshot(&table_ref, self.config.maintenance.timefusion_incremental_snapshot).await?;
+            let mut table = table_ref.read().await.clone();
+            let marker = format!("project_id={project_id}/");
+            let past = |add: &deltalake::kernel::Add| {
+                let value = |key| add.partition_values.get(key).and_then(Option::as_deref);
+                value("project_id") == Some(project_id) && value("date").is_some_and(|date| date < cutoff.as_str())
+            };
+            let adds = {
+                let files = table.snapshot()?.log_data();
+                dedup_adds_by_path(files.iter().filter(|f| f.path().contains(&marker)).map(|f| add_action(&f)).filter(past), &name)
+            };
+            if adds.is_empty() {
+                continue;
+            }
+            let bytes = adds.iter().map(|add| add.size).sum::<i64>();
+            if !dry_run {
+                // data_change=false: the day's rollups expire here too, so the task reconcile
+                // must not read a span-less remove as "rebuild the whole day".
+                let actions = adds.iter().map(|add| Action::Remove(remove_for_add(add, false))).collect_vec();
+                let op = DeltaOperation::Write { mode: SaveMode::Overwrite, partition_by: Some(schema.partitions.clone()), predicate: None };
+                let finalized = deltalake::kernel::transaction::CommitBuilder::from(incremental_commit_properties(
+                    self.config.maintenance.timefusion_incremental_snapshot,
+                    "expire_project",
+                ))
+                .with_actions(actions)
+                .build(Some(table.snapshot()? as &dyn TableReference), table.log_store(), op)
+                .await?;
+                table.state = Some(finalized.snapshot());
+                drop(guard);
+                self.swap_and_refresh_cache(&table_ref, table, None, &[]).await;
+            }
+            info!(table_name = %name, project_id, files = adds.len(), bytes, cutoff, dry_run, event = "project_expired");
+            expired.push((name, adds.len(), bytes));
+        }
+        Ok(expired)
+    }
+
     /// Returns the number of files deleted (0 on failure — the error is logged).
     pub(crate) async fn vacuum_table(&self, project_id: &str, table_name: &str, table_ref: &Arc<RwLock<DeltaTable>>, retention_hours: u64) -> usize {
         let start_time = std::time::Instant::now();

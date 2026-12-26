@@ -695,6 +695,13 @@ impl LoggingSimpleQueryHandler {
         Ok(vec![Response::Execution(Tag::new(&format!("VACUUM {deleted}")))])
     }
 
+    /// Execute an intercepted `EXPIRE PROJECT '<id>' OLDER THAN <n> DAYS [DRY RUN]`.
+    async fn run_expire(&self, cmd: ExpireCmd) -> PgWireResult<Vec<Response>> {
+        let db = require_available(self.db.as_ref(), "EXPIRE")?;
+        let expired = db.expire_project(&cmd.project_id, cmd.days, cmd.dry_run).await.map_err(|e| admin_err(format!("EXPIRE: {e}")))?;
+        Ok(text_response(["table", "files", "bytes"], expired.into_iter().map(|(table, files, bytes)| Ok(vec![table, files.to_string(), bytes.to_string()]))))
+    }
+
     /// Execute an intercepted `FLUSH` — drain the whole MemBuffer to Delta.
     /// Intended to be run once before a planned restart/deploy. Errors when any
     /// bucket fails so callers can gate on it.
@@ -1097,6 +1104,24 @@ pub(crate) fn parse_vacuum(query: &str) -> Result<Option<VacuumCmd>, String> {
     Ok(Some(VacuumCmd { table: table.to_string(), retention_hours }))
 }
 
+/// An intercepted `EXPIRE PROJECT '<id>' OLDER THAN <n> DAYS [DRY RUN]` admin command.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ExpireCmd {
+    pub project_id: String,
+    pub days: u16,
+    pub dry_run: bool,
+}
+
+/// `Ok(None)`: not EXPIRE. `Err`: malformed — it deletes data, so nothing is defaulted.
+pub(crate) fn parse_expire(query: &str) -> Result<Option<ExpireCmd>, String> {
+    static ARGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^project\s+'([^'/]+)'\s+older\s+than\s+(\d+)\s+days(\s+dry\s+run)?$").unwrap());
+    let Some(rest) = strip_command(query, "expire") else { return Ok(None) };
+    ARGS.captures(rest)
+        .and_then(|c| Some(ExpireCmd { project_id: c[1].to_string(), days: c[2].parse().ok()?, dry_run: c.get(3).is_some() }))
+        .map(Some)
+        .ok_or_else(|| "expected: EXPIRE PROJECT '<id>' OLDER THAN <n> DAYS [DRY RUN]".to_string())
+}
+
 /// Parse a bare `FLUSH` admin command (not a Postgres statement, so safe to
 /// intercept). No arguments on purpose: it drains the whole MemBuffer.
 pub(crate) fn parse_flush(query: &str) -> bool {
@@ -1397,6 +1422,7 @@ impl SimpleQueryHandler for LoggingSimpleQueryHandler {
         admin!(parse_flag => run_flag);
         admin!(parse_optimize => run_optimize);
         admin!(parse_vacuum => run_vacuum);
+        admin!(parse_expire => run_expire);
         if let Some(payload) = query.strip_prefix("DELTA RECOVERY APPLY '").and_then(|s| s.strip_suffix('\'')) {
             let db = require_available(self.db.as_ref(), "DELTA RECOVERY")?;
             let n = db.recover_spans(payload).await.map_err(|e| admin_err(e.to_string()))?;
@@ -2148,6 +2174,16 @@ mod pgwire_handlers_tests {
     #[test_case("vacuum_log" => Ok(None) ; "vacuum_log is not a match")]
     fn vacuum_parses_table_and_optional_retention(query: &str) -> Parsed {
         parse_vacuum(query).map_err(|_| ()).map(|cmd| cmd.map(|c| format!("{}|{:?}", c.table, c.retention_hours)))
+    }
+
+    #[test_case("EXPIRE PROJECT 'p1' OLDER THAN 31 DAYS;" => Ok(Some("p1|31|false".to_string())) ; "expire")]
+    #[test_case("expire project 'p1' older than 31 days dry run" => Ok(Some("p1|31|true".to_string())) ; "dry run")]
+    #[test_case("EXPIRE PROJECT 'p1'" => Err(()) ; "no age")]
+    #[test_case("EXPIRE OLDER THAN 31 DAYS" => Err(()) ; "no project")]
+    #[test_case("EXPIRE PROJECT 'p1' OLDER THAN 31 DAYS DRY" => Err(()) ; "a mistyped dry run must not delete")]
+    #[test_case("SELECT expired FROM t" => Ok(None) ; "expired column is not a match")]
+    fn expire_parses_only_a_complete_statement(query: &str) -> Parsed {
+        super::parse_expire(query).map_err(|_| ()).map(|cmd| cmd.map(|c| format!("{}|{}|{}", c.project_id, c.days, c.dry_run)))
     }
 
     // Both verbs are argument-free on purpose (FLUSH drains the MemBuffer, HANDOFF leases the pre-deploy write fence); arguments or a mere prefix fall through.
