@@ -267,6 +267,9 @@ pgwire = { path = "vendor/pgwire" }
 # reclaims after taking a clean block or finishing a write/reclaim, so a disk tier
 # recovered with 0 clean blocks never writes again.
 foyer-storage = { path = "vendor/foyer-storage" }
+# parquet-variant-json 60.3.0 + the decimal formatting of 59 (see the PATCH comment in
+# src/to_json.rs). Must match the parquet-variant version in Cargo.lock.
+parquet-variant-json = { path = "vendor/parquet-variant-json" }
 # datafusion-postgres ecosystem on our fork's DataFusion 54 branch
 # (apitoolkit/datafusion-postgres @ timefusion-df54, off v0.16.0). Includes
 # bind-parameter, cursor, catalog, and PostgreSQL-client compatibility fixes.

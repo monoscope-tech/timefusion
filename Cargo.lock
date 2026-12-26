@@ -5835,8 +5835,6 @@ dependencies = [
 [[package]]
 name = "parquet-variant-json"
 version = "60.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d1c196a073022f1c74c34019ea11b5cfc7a4599fdd2e8e87f3cfb532f464810"
 dependencies = [
  "arrow-schema",
  "base64 0.23.1",
