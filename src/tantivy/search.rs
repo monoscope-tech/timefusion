@@ -2183,6 +2183,17 @@ pub struct TantivyIndexService {
     claimed: DashSet<String>,
 }
 
+/// How a built index reaches the manifest and the reader.
+#[derive(Clone, Copy, PartialEq)]
+enum Publish {
+    Now,
+    /// The caller commits the returned entry.
+    Batched,
+    /// `Batched`, replacing an index that still serves: a failed build keeps the old one, and the
+    /// new one stays out of the reader's disk cache, where a backlog of old files would evict hot ones.
+    Conversion,
+}
+
 /// Exclusive right to index one file, released on drop.
 pub struct IndexClaim<'a>(&'a DashSet<String>, String);
 
@@ -2314,7 +2325,7 @@ impl TantivyIndexService {
         })
         .await
         .context("join build")?;
-        self.publish_built_index(table_name, project_id, &key, blob_path, added_files, ordinals, pack_result, false).await.map(|_| ())
+        self.publish_built_index(table_name, project_id, &key, blob_path, added_files, ordinals, pack_result, Publish::Now).await.map(|_| ())
     }
 
     /// Build & publish an index for a single already-committed parquet file,
@@ -2326,7 +2337,7 @@ impl TantivyIndexService {
     pub async fn build_index_for_file(
         &self, table_name: &str, project_id: &str, parquet_rel: &str, parquet_uri: &str, delta_store: Arc<dyn ObjectStore>,
     ) -> Result<()> {
-        self.build_index_for_file_inner(table_name, project_id, parquet_rel, parquet_uri, delta_store, false).await.map(|_| ())
+        self.build_index_for_file_inner(table_name, project_id, parquet_rel, parquet_uri, delta_store, Publish::Now).await.map(|_| ())
     }
 
     /// As `build_index_for_file`, but returns the manifest entry INSTEAD of
@@ -2337,30 +2348,33 @@ impl TantivyIndexService {
     /// crash before the batch commit leaves an orphan blob and an uncovered
     /// file that the next (idempotent) pass rebuilds, so keep batches bounded.
     pub async fn build_index_for_file_deferred(
-        &self, table_name: &str, project_id: &str, parquet_rel: &str, parquet_uri: &str, delta_store: Arc<dyn ObjectStore>,
+        &self, table_name: &str, project_id: &str, parquet_rel: &str, parquet_uri: &str, delta_store: Arc<dyn ObjectStore>, converting: bool,
     ) -> Result<(String, ManifestEntry)> {
-        self.build_index_for_file_inner(table_name, project_id, parquet_rel, parquet_uri, delta_store, true).await
+        let publish = if converting { Publish::Conversion } else { Publish::Batched };
+        self.build_index_for_file_inner(table_name, project_id, parquet_rel, parquet_uri, delta_store, publish).await
     }
 
     async fn build_index_for_file_inner(
-        &self, table_name: &str, project_id: &str, parquet_rel: &str, parquet_uri: &str, delta_store: Arc<dyn ObjectStore>, defer: bool,
+        &self, table_name: &str, project_id: &str, parquet_rel: &str, parquet_uri: &str, delta_store: Arc<dyn ObjectStore>, publish: Publish,
     ) -> Result<(String, ManifestEntry)> {
         let path = super::index_path_for_parquet(table_name, parquet_rel);
         let table = crate::schema::get_schema(table_name).with_context(|| format!("schema not found for {table_name}"))?;
         let result = super::build_parquet_and_pack(delta_store, parquet_rel, table, self.pack(), MergeMode::Now, &self.scratch_root).await;
-        self.publish_built_index(table_name, project_id, parquet_rel, path, vec![parquet_uri.to_string()], Ordinality::Physical, result, defer).await
+        self.publish_built_index(table_name, project_id, parquet_rel, path, vec![parquet_uri.to_string()], Ordinality::Physical, result, publish).await
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn publish_built_index(
         &self, table_name: &str, project_id: &str, manifest_key: &str, blob_path: object_store::path::Path, covered_files: Vec<String>, ordinals: Ordinality,
-        result: Result<(bytes::Bytes, crate::tantivy::IndexBuildStats)>, defer: bool,
+        result: Result<(bytes::Bytes, crate::tantivy::IndexBuildStats)>, publish: Publish,
     ) -> Result<(String, ManifestEntry)> {
         let (blob, stats) = match result {
             Ok(v) => v,
             Err(e) => {
-                let entry = ManifestEntry::failed(format!("build failed: {e}"), covered_files);
-                let _ = upsert_manifest(self.object_store.as_ref(), table_name, project_id, manifest_key, entry).await;
+                if publish != Publish::Conversion {
+                    let entry = ManifestEntry::failed(format!("build failed: {e}"), covered_files);
+                    let _ = upsert_manifest(self.object_store.as_ref(), table_name, project_id, manifest_key, entry).await;
+                }
                 warn!("tantivy build failed for {project_id}/{table_name}: {e}");
                 return Err(e);
             }
@@ -2373,7 +2387,9 @@ impl TantivyIndexService {
         let blob_path = super::generation_blob_path(&blob_path, uuid::Uuid::new_v4());
         super::upload(self.object_store.as_ref(), &blob_path, blob.clone()).await?;
         let bundle_head = super::hotcache::is_bundle(&blob).then(|| super::hotcache::head_len(&blob)).transpose()?;
-        self.seed_reader_cache(table_name, project_id, manifest_key, blob_path.as_ref(), blob).await;
+        if publish != Publish::Conversion {
+            self.seed_reader_cache(table_name, project_id, manifest_key, blob_path.as_ref(), blob).await;
+        }
         let entry = ManifestEntry {
             element_fields: stats.element_fields,
             fields: stats.fields,
@@ -2391,7 +2407,7 @@ impl TantivyIndexService {
             bundle_head,
             positional: true,
         };
-        if !defer {
+        if publish == Publish::Now {
             upsert_manifest(self.object_store.as_ref(), table_name, project_id, manifest_key, entry.clone()).await?;
         }
         // Our own write must never wait out the manifest TTL. Applied for a
@@ -2583,8 +2599,17 @@ impl TantivyIndexService {
         .await
         .context("join tantivy merge")??;
         let rel = rel_of(first_added);
-        self.publish_built_index(table, project_id, &rel, super::index_path_for_parquet(table, &rel), added.to_vec(), Ordinality::Unknown, Ok(merged), false)
-            .await?;
+        self.publish_built_index(
+            table,
+            project_id,
+            &rel,
+            super::index_path_for_parquet(table, &rel),
+            added.to_vec(),
+            Ordinality::Unknown,
+            Ok(merged),
+            Publish::Now,
+        )
+        .await?;
         metrics::counter!(crate::database::scan_metric_names::TANTIVY_MERGED_FORWARD).increment(added.len() as u64);
         info!(table, project_id, merged = carried.len(), rows, output_rows, event = "tantivy_merged_forward");
         Ok(true)
@@ -2728,7 +2753,19 @@ impl TantivyIndexService {
             };
             let rel = rel_of(uri);
             let path = super::index_path_for_parquet(table, &rel);
-            published.push(self.publish_built_index(table, project_id, &rel, path, vec![uri.clone()], Ordinality::Remapped, Ok((blob, stats)), defer).await?);
+            published.push(
+                self.publish_built_index(
+                    table,
+                    project_id,
+                    &rel,
+                    path,
+                    vec![uri.clone()],
+                    Ordinality::Remapped,
+                    Ok((blob, stats)),
+                    if defer { Publish::Batched } else { Publish::Now },
+                )
+                .await?,
+            );
         }
         metrics::counter!(crate::database::scan_metric_names::TANTIVY_MERGED_FORWARD).increment(added.len() as u64);
         info!(table, project_id, sources = sources.len(), outputs = added.len(), rows, event = "tantivy_remap_merged");

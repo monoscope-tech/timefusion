@@ -1030,9 +1030,11 @@ async fn a_deleted_index_blob_falls_back_to_a_full_scan() -> Result<()> {
     Ok(())
 }
 
-/// A pre-`tf_ngram3p` index keeps serving and is rebuilt positional by the backfill.
+/// An index in an older format keeps serving until the backfill re-tokenizes its file.
+#[test_case(|e| e.positional = false; "built before positional grams")]
+#[test_case(|e| drop(e.fields.insert("summary".into())); "holding a field no longer indexed")]
 #[tokio::test(flavor = "multi_thread")]
-async fn backfill_rebuilds_an_index_built_before_positional_grams() -> Result<()> {
+async fn backfill_rebuilds_an_index_in_an_older_format(age: fn(&mut timefusion::tantivy::ManifestEntry)) -> Result<()> {
     use timefusion::{
         support::test_helpers::{json_to_batch_for, minio_test_config},
         tantivy::{load_manifest, save_manifest},
@@ -1066,18 +1068,29 @@ async fn backfill_rebuilds_an_index_built_before_positional_grams() -> Result<()
         anyhow::ensure!(tokio::time::Instant::now() < deadline, "backfill must index the sealed file");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    let seeded = || search.stats.cache_seeded.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(seeded(), 1, "a first index is installed for searches");
     let mut legacy = load_manifest(store.as_ref(), TABLE, &project).await?;
-    legacy.entries.values_mut().for_each(|e| e.positional = false);
+    legacy.entries.values_mut().for_each(age);
     save_manifest(store.as_ref(), TABLE, &project, &legacy).await?;
-    assert_eq!(current(&legacy), 0, "a pre-positional entry is stale");
+    assert_eq!(current(&legacy), 0, "an older entry is stale");
     assert!(legacy.entries.values().all(|e| e.covers_current_fields(schema)), "and still serves queries");
     db.spawn_tantivy_backfill();
     while current(&load_manifest(store.as_ref(), TABLE, &project).await?) == 0 {
-        anyhow::ensure!(tokio::time::Instant::now() < deadline, "backfill must rebuild the stale entry positional");
+        anyhow::ensure!(tokio::time::Instant::now() < deadline, "backfill must rebuild the stale entry");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    assert_eq!(seeded(), 1, "a conversion must not displace hot indexes");
     let hits = search.search_with_stats(TABLE, &project, &leaf("status_message", "ER_LOCK_DEADLOCK"), 1000, None).await?.expect("covered");
     assert_eq!(hits.hits.len(), 1);
+    // A conversion that cannot read its file leaves the index that serves it.
+    let before = format!("{:?}", load_manifest(store.as_ref(), TABLE, &project).await?.entries);
+    let indexer = db.tantivy_indexer().unwrap();
+    let missing: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let uri = legacy.entries.values().next().unwrap().covered_files[0].clone();
+    let rel = timefusion::tantivy::search::parquet_rel_of_uri(&uri).unwrap();
+    assert!(indexer.build_index_for_file_deferred(TABLE, &project, rel, &uri, missing, true).await.is_err());
+    assert_eq!(format!("{:?}", load_manifest(store.as_ref(), TABLE, &project).await?.entries), before);
     db.shutdown().await?;
     Ok(())
 }
