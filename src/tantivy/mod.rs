@@ -16,7 +16,7 @@ pub use search::{Hit, query_index};
 // Field mapping: `_timestamp` ← `timestamp` column (micros), `_id` ← `id`
 // column (Utf8/Utf8View), user fields ← columns with `tantivy.indexed: true`.
 // Variant columns flatten to text: `flatten: "json"` writes the JSON string,
-// `flatten: "kv"` writes "k1:v1 k2:v2 …" tokens, recursing into nested objects.
+// `flatten: "values"` writes each nested string leaf as its own value, without key names.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -34,6 +34,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use itertools::{Either, Itertools};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path as ObjPath};
+use parquet_variant::Variant;
 use parquet_variant_compute::VariantArray;
 use parquet_variant_json::VariantToJson;
 use serde::{Deserialize, Serialize};
@@ -42,7 +43,7 @@ use tantivy::{
     directory::MmapDirectory,
     doc,
     merge_policy::NoMergePolicy,
-    schema::{FAST, Field, INDEXED, IndexRecordOption, NumericOptions, STORED, Schema, SchemaBuilder, TextFieldIndexing, TextOptions},
+    schema::{FAST, Field, INDEXED, IndexRecordOption, NumericOptions, Schema, SchemaBuilder, TextFieldIndexing, TextOptions},
     tokenizer::{AsciiFoldingFilter, LowerCaser, NgramTokenizer, RawTokenizer, RemoveLongFilter, SimpleTokenizer, TextAnalyzer, Tokenizer},
 };
 use tracing::{debug, warn};
@@ -216,6 +217,10 @@ fn index_batch(built: &BuiltSchema, writer: &mut IndexWriter, batch: &RecordBatc
                     // Repeated terms share a document posting, so they count once.
                     list_strs(&arr.value(row))?.for_each(|value| doc.add_text(uc.field, value));
                 }
+            } else if let ColKind::VariantValues(array) = &uc.kind {
+                if !array.is_null(row) {
+                    for_each_text_leaf(&array.value(row), &mut |leaf| doc.add_text(uc.field, leaf))?;
+                }
             } else if let Some(text) = uc.kind.extract(uc.column, row)?
                 && !text.is_empty()
             {
@@ -235,7 +240,8 @@ enum ColKind {
     Int,
     ListUtf8,
     VariantJson(VariantArray),
-    VariantKv(VariantArray),
+    /// Each text leaf is its own value, so [`Self::extract`] has no single rendering of it.
+    VariantValues(VariantArray),
 }
 
 impl ColKind {
@@ -248,7 +254,7 @@ impl ColKind {
             DataType::Struct(_) => {
                 let array = VariantArray::try_new(column.as_ref()).context("prepare variant index column")?;
                 match flatten.unwrap_or("json") {
-                    "kv" => Self::VariantKv(array),
+                    "values" => Self::VariantValues(array),
                     _ => Self::VariantJson(array),
                 }
             }
@@ -266,8 +272,8 @@ impl ColKind {
             Self::Int => Some(arrow::util::display::array_value_to_string(col, row)?),
             // Space-join, not "skip when empty": empty elements are real terms.
             Self::ListUtf8 => Some(list_strs(&col.as_any().downcast_ref::<ListArray>().context("list cast")?.value(row))?.join(" ")),
-            Self::VariantJson(array) => prepared_variant_to_text(array, row, false)?,
-            Self::VariantKv(array) => prepared_variant_to_text(array, row, true)?,
+            Self::VariantJson(array) => variant_json(array, row)?,
+            Self::VariantValues(_) => None,
         })
     }
 }
@@ -283,54 +289,31 @@ fn list_strs(inner: &ArrayRef) -> Result<impl Iterator<Item = &str>> {
     }
 }
 
-/// Render one Variant row to text. `kv=false` → canonical JSON, produced by the
-/// same serializer as the wire and `text_match` row-eval so all agree byte-for-byte.
-pub(crate) fn variant_to_text(col: &ArrayRef, row: usize, kv: bool) -> Result<Option<String>> {
+/// Render one Variant row to canonical JSON, produced by the same serializer as the wire and `text_match` row-eval so all agree byte-for-byte.
+pub(crate) fn variant_to_text(col: &ArrayRef, row: usize) -> Result<Option<String>> {
     let struct_arr = col.as_any().downcast_ref::<StructArray>().context("variant should be StructArray")?;
     if struct_arr.is_null(row) {
         return Ok(None);
     }
     let variant_arr = VariantArray::try_new(struct_arr).map_err(|e| anyhow!("VariantArray::try_new: {e}"))?;
-    prepared_variant_to_text(&variant_arr, row, kv)
+    variant_json(&variant_arr, row)
 }
 
-fn prepared_variant_to_text(variant_arr: &VariantArray, row: usize, kv: bool) -> Result<Option<String>> {
-    if variant_arr.is_null(row) {
-        return Ok(None);
-    }
-    let json = variant_arr.value(row).to_json_string().map_err(|e| anyhow!("variant→json: {e}"))?;
-    if !kv {
-        return Ok(Some(json));
-    }
-    // kv flatten: parse JSON, walk to leaves, emit "path:value path:value …".
-    let v: serde_json::Value = serde_json::from_str(&json).map_err(|e| anyhow!("kv json parse: {e}"))?;
-    let mut buf = String::with_capacity(json.len());
-    flatten_kv(&v, "", &mut buf);
-    Ok(Some(buf))
+fn variant_json(variant_arr: &VariantArray, row: usize) -> Result<Option<String>> {
+    (!variant_arr.is_null(row)).then(|| variant_arr.value(row).to_json_string().map_err(|e| anyhow!("variant→json: {e}"))).transpose()
 }
 
-fn flatten_kv(v: &serde_json::Value, prefix: &str, out: &mut String) {
-    use serde_json::Value::*;
-    match v {
-        Object(map) => map.iter().for_each(|(k, val)| {
-            flatten_kv(val, &if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") }, out);
-        }),
-        Array(items) => items.iter().for_each(|item| flatten_kv(item, prefix, out)),
-        Null => {}
-        other => {
-            if !out.is_empty() {
-                out.push(' ');
-            }
-            if !prefix.is_empty() {
-                out.push_str(prefix);
-                out.push(':');
-            }
-            match other {
-                String(s) => out.push_str(s),
-                _ => out.push_str(&other.to_string()),
-            }
-        }
+/// Every leaf `variant_needles` can look up: it routes no number, and never reads a key.
+fn for_each_text_leaf(value: &Variant, emit: &mut impl FnMut(&str)) -> Result<()> {
+    match value {
+        Variant::Object(object) => object.iter().try_for_each(|(_, v)| for_each_text_leaf(&v, emit))?,
+        Variant::List(list) => list.iter().try_for_each(|v| for_each_text_leaf(&v, emit))?,
+        Variant::String(s) => emit(s),
+        Variant::ShortString(s) => emit(s.as_str()),
+        Variant::Null | Variant::Int8(_) | Variant::Int16(_) | Variant::Int32(_) | Variant::Int64(_) | Variant::Float(_) | Variant::Double(_) => {}
+        other => emit(other.to_json_string().map_err(|e| anyhow!("variant→json: {e}"))?.trim_matches('"')),
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -515,7 +498,7 @@ mod builder_tests {
     /// built before them serves queries yet still queues for a rebuild.
     #[test_case("Utf8", None, true ; "a text column")]
     #[test_case("Variant", Some("json"), true ; "a JSON-rendered Variant")]
-    #[test_case("Variant", Some("kv"), false ; "a kv rendering reorders leaves")]
+    #[test_case("Variant", Some("values"), false ; "values without their keys")]
     #[test_case("List(Utf8)", None, false ; "a joined list")]
     fn positional_grams_are_rebuilt_where_the_index_text_is_the_residual_text(dt: &str, flatten: Option<&str>, positional: bool) {
         let mut table = table();
@@ -653,7 +636,7 @@ mod builder_tests {
 
 // ===== schema =====
 // Build a Tantivy `Schema` from the YAML `TableSchema`. Always emits
-// `_timestamp` (i64 micros, STORED+FAST) and `_id` (raw text, STORED); user
+// `_timestamp` (i64 micros) and `_id` (raw text) as FAST columns; user
 // fields with `tantivy.indexed: true` become text fields. Tokenizer choice:
 //   "raw"     → keyword (exact match, single token; case-sensitive)
 //   "default" → lowercase + word split
@@ -674,7 +657,7 @@ pub const RAW_TOKENIZER: &str = "raw";
 /// Token length cap; bounds posting growth on pathological inputs.
 const MAX_TOKEN_LEN: usize = 256;
 
-// User fields are indexed-only: only `_timestamp` and `_id` are stored, because
+// User fields are indexed-only: only `_timestamp` and `_id` are readable, because
 // the reader emits `(timestamp, id)` hits the SQL layer joins back to Delta.
 
 pub const TS_FIELD: &str = "_timestamp";
@@ -767,7 +750,7 @@ fn indexed_fields(table: &TableSchema) -> impl Iterator<Item = (&FieldDef, &Tant
 
 pub fn build_for_table(table: &TableSchema) -> BuiltSchema {
     let mut b = SchemaBuilder::new();
-    let timestamp = b.add_i64_field(TS_FIELD, NumericOptions::default() | STORED | FAST | INDEXED);
+    let timestamp = b.add_i64_field(TS_FIELD, NumericOptions::default() | FAST | INDEXED);
     let id = b.add_text_field(ID_FIELD, raw_id_options());
     let row_ordinal = b.add_u64_field(ROW_ORDINAL_FIELD, NumericOptions::default() | FAST);
 
@@ -790,12 +773,8 @@ pub fn resolve_field(schema: &Schema, column: &str) -> Option<Field> {
 }
 
 fn raw_id_options() -> TextOptions {
-    // FAST lets the reader pull hit ids columnar instead of per-doc doc-store
-    // fetches; STORED is kept so older readers can still open the index.
-    TextOptions::default()
-        .set_indexing_options(TextFieldIndexing::default().set_tokenizer(RAW_TOKENIZER).set_index_option(IndexRecordOption::Basic))
-        .set_fast(Some(RAW_TOKENIZER))
-        | STORED
+    // FAST lets the reader pull hit ids columnar instead of per-doc doc-store fetches.
+    TextOptions::default().set_indexing_options(text_indexing(RAW_TOKENIZER)).set_fast(Some(RAW_TOKENIZER))
 }
 
 /// Canonicalize a YAML tokenizer name. Absent *and* unknown names fall through
@@ -809,9 +788,9 @@ pub(crate) fn canonical_tokenizer(cfg: &TantivyFieldConfig) -> &'static str {
 }
 
 /// Positional grams only where the index holds the very text the SQL residual reads, as one
-/// value: a kv rendering or a joined list could place a true match's grams apart.
+/// value: separate leaves or a joined list could place a true match's grams apart.
 fn is_positional(fd: &FieldDef, cfg: &TantivyFieldConfig) -> bool {
-    canonical_tokenizer(cfg) == NGRAM3_TOKENIZER && cfg.flatten.as_deref() != Some("kv") && !fd.data_type.starts_with("List")
+    canonical_tokenizer(cfg) == NGRAM3_TOKENIZER && cfg.flatten.as_deref() != Some("values") && !fd.data_type.starts_with("List")
 }
 
 /// Does `table` declare a field indexed with positional grams?
@@ -825,8 +804,14 @@ pub fn is_ngram3_family(tokenizer: &str) -> bool {
 
 fn text_options_for(fd: &FieldDef, cfg: &TantivyFieldConfig) -> TextOptions {
     let name = if is_positional(fd, cfg) { NGRAM3P_TOKENIZER } else { canonical_tokenizer(cfg) };
-    let index_option = if name == RAW_TOKENIZER { IndexRecordOption::Basic } else { IndexRecordOption::WithFreqsAndPositions };
-    TextOptions::default().set_indexing_options(TextFieldIndexing::default().set_tokenizer(name).set_index_option(index_option))
+    TextOptions::default().set_indexing_options(text_indexing(name))
+}
+
+/// Doc ids only, except where phrases need positions. Nothing ranks hits, so no field keeps
+/// norms, and `tf_ngram3` puts every gram at position 0.
+fn text_indexing(tokenizer: &str) -> TextFieldIndexing {
+    let option = if [RAW_TOKENIZER, NGRAM3_TOKENIZER].contains(&tokenizer) { IndexRecordOption::Basic } else { IndexRecordOption::WithFreqsAndPositions };
+    TextFieldIndexing::default().set_tokenizer(tokenizer).set_index_option(option).set_fieldnorms(false)
 }
 
 /// Register TimeFusion's custom tokenizers on a tantivy `Index`. Must be

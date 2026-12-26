@@ -582,10 +582,10 @@ pub struct FieldDef {
 /// Per-column tantivy index configuration. Drives `tantivy_index::schema`.
 ///
 /// `tokenizer`: "raw" (exact match keyword) or "default" (tokenized text).
-/// `flatten`: for Variant columns — "json" (value-only text) or "kv" (key:value tokens).
+/// `flatten`: for Variant columns — "json" (the document's text) or "values" (its string leaves).
 ///
 /// User fields are always indexed-only; the real data lives in Delta/parquet.
-/// Only the reserved `_timestamp` and `_id` fields are stored, because the
+/// Only the reserved `_timestamp` and `_id` fields are readable, because the
 /// reader needs them to produce `(timestamp, id)` prefilter hits.
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct TantivyFieldConfig {

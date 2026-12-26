@@ -120,7 +120,7 @@ impl ProjectRoutingTable {
     /// lower bound a newest-first page is narrowed to. `None` without an indexable predicate.
     pub(crate) async fn newest_match_bound(&self, filters: &[Expr], n: usize) -> Option<i64> {
         let window = filters_time_range(filters).filter(prefilter_window)?;
-        let tree = crate::tantivy::udf::collect_text_match_tree(filters)?;
+        let tree = crate::read::optimizers::indexed_text_tree(&self.table_name, filters)?;
         let svc = self.database.tantivy_search()?;
         svc.nth_newest_timestamp(&self.table_name, &self.extract_project_id_from_filters(filters)?, &tree, n, Some(window))
             .await
@@ -967,8 +967,8 @@ impl ProjectRoutingTable {
         // drop valid rows); the MemBuffer side prefilters under its own bucket lock. The tree
         // comes from the unstripped filters: mutable predicates must be detected, and a Variant
         // column's `text_match` never reaches the legs.
-        use crate::tantivy::udf::{PredNode, collect_text_match_tree};
-        let text = project.and_then(|_| collect_text_match_tree(&self.apply_time_series_optimizations(routed_filters)));
+        use crate::{read::optimizers::indexed_text_tree, tantivy::udf::PredNode};
+        let text = project.and_then(|_| indexed_text_tree(&self.table_name, &self.apply_time_series_optimizations(routed_filters)));
         let variant = if project.is_some() && mutable.is_some() && self.database.config.tantivy.route_equality() {
             crate::read::optimizers::variant_needles(&self.table_name, routed_filters, self.database.object_store_cache().is_some())
         } else {

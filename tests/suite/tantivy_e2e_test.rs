@@ -2399,6 +2399,8 @@ async fn a_body_text_search_routes_through_the_json_index(fillers: i64, narrow: 
         ("attributes->'err'->>'code' = '504'", &["hit-upper"], false),
         ("attributes->>'msg' = 'upstream TIMEOUT'", &["hit-upper"], false),
         ("attributes->>'msg' = 'timeout'", &[], true),
+        // Attribute keys are not indexed: a search that can match one must read the rows.
+        ("text_match(attributes, 'detail')", &["hit-buffered", "hit-upper", "hit-nested"], false),
         ("attributes->>'msg' = 'timeout' OR id = 'ok1'", &["ok1"], false),
         // monoscope free text: one OR over body, status_message and name.
         ("(body::text ~* 'timeout' OR status_message ~* 'timeout' OR name ~* 'timeout')", &["hit-buffered", "hit-upper", "hit-nested"], true),

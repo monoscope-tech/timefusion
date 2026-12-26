@@ -964,7 +964,7 @@ type IndexedCol = (&'static str, Stored);
 enum Stored {
     Text,
     VariantJson,
-    VariantKv,
+    VariantValues,
     Other,
 }
 type IndexedCols = HashMap<String, IndexedCol>;
@@ -1165,14 +1165,21 @@ pub(crate) fn variant_values(expr: &Expr) -> Option<(&str, &[Expr])> {
     }
 }
 
-/// Safe string leaves appear verbatim in both JSON and flattened indexes. Grams from other keys
-/// can add candidates. The original SQL checks the path and case.
+/// The prefilter tree of `filters`, unless one reads a column indexed as bare values: an explicit
+/// `text_match` there tests the whole JSON row, so the index could miss a match on a key.
+pub(crate) fn indexed_text_tree(table: &str, filters: &[Expr]) -> Option<crate::tantivy::udf::PredNode> {
+    let bare = |column: &str| indexed_columns_for(table).and_then(|c| c.get(column)).is_some_and(|(_, stored)| *stored == Stored::VariantValues);
+    crate::tantivy::udf::collect_text_match_tree(filters).filter(|tree| !tree.columns().into_iter().any(bare))
+}
+
+/// Safe string leaves appear verbatim in every Variant index. Grams from other leaves (and, in
+/// older indexes, keys) can add candidates. The original SQL checks the path and case.
 pub(crate) fn variant_needles(table: &str, filters: &[Expr], cached: bool) -> Option<crate::tantivy::udf::PredNode> {
     use crate::tantivy::udf::{PredNode, TextMatchPred};
     let mut budget = 128usize;
     let mut nodes = filters.iter().filter_map(|expr| {
         let (column, values) = variant_values(expr)?;
-        let &(NGRAM3_TOKENIZER, Stored::VariantKv | Stored::VariantJson) = indexed_columns_for(table)?.get(column)? else { return None };
+        let &(NGRAM3_TOKENIZER, Stored::VariantValues | Stored::VariantJson) = indexed_columns_for(table)?.get(column)? else { return None };
         // A list must be safe in full. Charge only accepted conjuncts to the shared budget.
         let mut remaining = budget;
         let mut needle = |value: &Expr| {
@@ -1254,7 +1261,7 @@ fn indexed_columns_for(table: &str) -> Option<&'static IndexedCols> {
                             let tok = crate::tantivy::canonical_tokenizer(cfg);
                             let stored = match f.data_type.as_str() {
                                 "Utf8" | "LargeUtf8" | "Utf8View" => Stored::Text,
-                                "Variant" if cfg.flatten.as_deref() == Some("kv") => Stored::VariantKv,
+                                "Variant" if cfg.flatten.as_deref() == Some("values") => Stored::VariantValues,
                                 "Variant" => Stored::VariantJson,
                                 _ => Stored::Other,
                             };
