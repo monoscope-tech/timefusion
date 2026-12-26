@@ -639,7 +639,7 @@ impl TantivySearchService {
                             // A whole-index miss needs neither the timestamp field nor another search.
                             Some(_) if count(&*q)? == 0 => (q, rows, 0),
                             Some((lo, hi)) => {
-                                let range = ts_range(lo, hi);
+                                let range = ts_range(searcher.schema(), Bound::Included(lo), Bound::Included(hi))?;
                                 let in_window = count(&*range)?;
                                 let q = BooleanQuery::intersection(vec![q, range]);
                                 let hits = count(&q)?;
@@ -822,11 +822,11 @@ impl TantivySearchService {
                     }
                     let q: Box<dyn Query> = match window {
                         None => q,
-                        Some((lo, hi)) => Box::new(BooleanQuery::intersection(vec![q, ts_range(lo, hi)])),
+                        Some((lo, hi)) => Box::new(BooleanQuery::intersection(vec![q, ts_range(searcher.schema(), Bound::Included(lo), Bound::Included(hi))?])),
                     };
                     let top =
                         searcher.search(&*q, &TopDocs::with_limit(n).order_by_fast_field::<i64>(TS_FIELD, Order::Desc)).map_err(|e| anyhow!("newest: {e}"))?;
-                    Ok((top.into_iter().map(|(ts, _)| ts).collect(), covered))
+                    Ok((top.into_iter().filter_map(|(ts, _)| ts).collect(), covered))
                 })
                 .await?
             }
@@ -1218,8 +1218,10 @@ fn windowed_blob(e: &ManifestEntry, time_range: Option<(i64, i64)>) -> Option<(&
     Some((blob, time_range.filter(|&(lo, hi)| !(min.is_some_and(|m| m >= lo) && max.is_some_and(|m| m <= hi)))))
 }
 
-fn ts_range(lo: i64, hi: i64) -> Box<dyn Query> {
-    Box::new(RangeQuery::new_i64_bounds(TS_FIELD.into(), Bound::Included(lo), Bound::Included(hi)))
+pub(super) fn ts_range(schema: &tantivy::schema::Schema, lo: Bound<i64>, hi: Bound<i64>) -> Result<Box<dyn Query>> {
+    let field = schema.get_field(TS_FIELD)?;
+    let term = |ts| Term::from_field_i64(field, ts);
+    Ok(Box::new(RangeQuery::new(lo.map(term), hi.map(term))))
 }
 
 /// Strips the manifest key's `bucket-` tag to recover the bare file UUID
@@ -1744,7 +1746,7 @@ pub fn query_with_searcher(searcher: &Searcher, query: &dyn Query, limit: Option
     // Clamp even explicit limits: `search()` passes usize::MAX through
     // max_hits, and tantivy's TopDocs multiplies the limit internally —
     // an unclamped huge limit overflows (debug panic).
-    let top = searcher.search(query, &TopDocs::with_limit(limit.unwrap_or(HIT_CAP).min(HIT_CAP))).map_err(|e| anyhow!("search: {e}"))?;
+    let top = searcher.search(query, &TopDocs::with_limit(limit.unwrap_or(HIT_CAP).min(HIT_CAP)).order_by_score()).map_err(|e| anyhow!("search: {e}"))?;
     // Per-segment fast-field columns, resolved lazily on first hit in that
     // segment. `None` in the outer Option = not yet resolved; inner `None`
     // = this segment has no fast `_id` (pre-fast-field index) → doc store.
@@ -2823,7 +2825,7 @@ impl TantivyIndexService {
             let cutoff = now - chrono::Duration::hours(6);
             let active: HashSet<&str> = m.entries.values().filter_map(|entry| entry.index.as_deref()).collect();
             let retired: Vec<String> =
-                m.retired_blobs.iter().filter(|(blob, at)| **at < cutoff && !active.contains(blob.as_str())).map(|(blob, _)| blob.clone()).collect();
+                m.retired_blobs.iter().filter(|(blob, at)| **at < cutoff && !active.contains(String::as_str(blob))).map(|(blob, _)| blob.clone()).collect();
             ((stale_len, retired, kept_len, dirty), dirty)
         })
         .await?;

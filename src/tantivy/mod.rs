@@ -779,7 +779,7 @@ pub fn resolve_field(schema: &Schema, column: &str) -> Option<Field> {
 
 fn raw_id_options() -> TextOptions {
     // FAST lets the reader pull hit ids columnar instead of per-doc doc-store fetches.
-    TextOptions::default().set_indexing_options(text_indexing(RAW_TOKENIZER)).set_fast(Some(RAW_TOKENIZER))
+    TextOptions::default().set_indexing_options(text_indexing(RAW_TOKENIZER)).set_fast(RAW_TOKENIZER)
 }
 
 /// Canonicalize a YAML tokenizer name. Absent *and* unknown names fall through
