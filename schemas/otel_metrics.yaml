@@ -44,7 +44,9 @@ fields:
   - { name: date, data_type: Date32, nullable: false }
   - { name: start_timestamp, data_type: 'Timestamp(Microsecond, Some("UTC"))', nullable: true }
   - { name: ingested_at, data_type: 'Timestamp(Microsecond, Some("UTC"))', nullable: false }
-  - { name: id, data_type: Utf8, nullable: false, bloom_filter: true }
+  # Legacy: a client-side hash that no key uses and that took ~70% of the table's
+  # bytes. New points leave it null; the field stays so older rows still read.
+  - { name: id, data_type: Utf8, nullable: true }
   - { name: series_id, data_type: Utf8, nullable: false, bloom_filter: true }
   - { name: metric_name, data_type: Utf8, nullable: false, bloom_filter: true }
   - { name: metric_description, data_type: Utf8, nullable: true }

@@ -617,6 +617,27 @@ impl Database {
         Ok(staged.into_iter().map(deltalake::kernel::Action::Add).collect())
     }
 
+    /// Make stored NOT NULL columns nullable where the declared schema now allows null.
+    /// Ingest checks the declared schema, so a stricter stored one would accept rows
+    /// that every flush then refuses. Commits once per table.
+    async fn relax_required_columns(&self, project_id: &str, table_name: &str, table_ref: &Arc<RwLock<DeltaTable>>) -> Result<()> {
+        let Some(declared) = crate::schema::get_schema(table_name) else { return Ok(()) };
+        let columns: arrow_schema::Fields = {
+            let table = table_ref.read().await;
+            let stored = table.snapshot()?.schema();
+            declared.schema_ref().fields().iter().filter(|f| f.is_nullable() && stored.field(f.name()).is_some_and(|s| !s.is_nullable())).cloned().collect()
+        };
+        if columns.is_empty() {
+            return Ok(());
+        }
+        let (commit_lock, flush_waiters) = self.commit_lock_and_waiters(project_id, table_name).await;
+        let _commit = lock_with_flush_priority(&commit_lock, &flush_waiters).await;
+        refresh_table_snapshot(table_ref, self.incremental_snapshot()).await?;
+        let relaxed = evolve_table_columns(table_ref, &columns).await?;
+        info!(table = %table_name, columns = ?relaxed, event = "stored_columns_relaxed");
+        Ok(())
+    }
+
     /// Everything a staged (lock-free parquet upload) Delta write needs, built
     /// once per (project, table) unit.
     ///
@@ -631,6 +652,7 @@ impl Database {
 
         let table_ref = self.get_or_create_table(project_id, table_name).await?;
         let schema = schema_or_default(table_name);
+        self.relax_required_columns(project_id, table_name, &table_ref).await?;
 
         let dirty_bins: Vec<(String, i64)> = if schema.dedup_keys.is_empty() {
             Vec::new()

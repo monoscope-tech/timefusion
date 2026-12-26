@@ -7425,15 +7425,12 @@ pub(crate) fn table_ordering(table_name: &str, out: &SchemaRef, sorted: bool) ->
 /// Added fields are forced NULLABLE: `Merge` cannot add a NOT NULL column to a
 /// table that already has rows, and readers null-fill a column a file lacks.
 pub(crate) async fn evolve_table_columns(table_ref: &Arc<RwLock<DeltaTable>>, want: &arrow_schema::Fields) -> Result<Vec<String>> {
-    let stored: HashMap<String, bool> = { table_ref.read().await.snapshot()?.schema().fields().map(|f| (f.name().to_string(), f.is_nullable())).collect() };
-    // Also relaxes a stored NOT NULL the declaration made nullable: Merge ORs nullability.
-    let missing: Vec<arrow_schema::FieldRef> = want
-        .iter()
-        .filter(|f| stored.get(f.name()).is_none_or(|&nullable| !nullable && f.is_nullable()))
-        .map(|f| Arc::new(f.as_ref().clone().with_nullable(true)))
-        .collect();
+    let mut changed = relax_not_null(table_ref, want).await?;
+    let stored: HashSet<String> = { table_ref.read().await.snapshot()?.schema().fields().map(|f| f.name().to_string()).collect() };
+    let missing: Vec<arrow_schema::FieldRef> =
+        want.iter().filter(|f| !stored.contains(f.name())).map(|f| Arc::new(f.as_ref().clone().with_nullable(true))).collect();
     if missing.is_empty() {
-        return Ok(Vec::new());
+        return Ok(changed);
     }
     let columns = missing.iter().map(|f| arrow::array::new_empty_array(f.data_type())).collect();
     let batch = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(missing.clone())), columns)?;
@@ -7454,7 +7451,38 @@ pub(crate) async fn evolve_table_columns(table_ref: &Arc<RwLock<DeltaTable>>, wa
     let added: Vec<String> = missing.iter().map(|f| f.name().clone()).collect();
     let still: Vec<&String> = added.iter().filter(|name| after.get(*name) != Some(&true)).collect();
     anyhow::ensure!(still.is_empty(), "schema merge committed but columns are still absent or NOT NULL in the stored schema: {still:?}");
-    Ok(added)
+    changed.extend(added);
+    Ok(changed)
+}
+
+/// Make each stored NOT NULL column that `want` declares nullable accept nulls. Its own
+/// metadata commit, because `SchemaMode::Merge` ignores a batch that changes only nullability.
+async fn relax_not_null(table_ref: &Arc<RwLock<DeltaTable>>, want: &arrow_schema::Fields) -> Result<Vec<String>> {
+    use deltalake::kernel::{Action, MetadataExt, StructType};
+    let mut table = table_ref.read().await.clone();
+    let snapshot = table.snapshot()?;
+    let mut relaxed = Vec::new();
+    let stored = snapshot.schema();
+    let fields = stored.fields().cloned().map(|mut field| {
+        if !field.nullable && want.find(&field.name).is_some_and(|(_, want)| want.is_nullable()) {
+            field.nullable = true;
+            relaxed.push(field.name.clone());
+        }
+        field
+    });
+    let schema = StructType::try_new(fields.collect::<Vec<_>>())?;
+    if relaxed.is_empty() {
+        return Ok(relaxed);
+    }
+    let metadata = snapshot.metadata().clone().with_schema(&schema)?;
+    let op = deltalake::protocol::DeltaOperation::Write { mode: deltalake::protocol::SaveMode::Append, partition_by: None, predicate: None };
+    let committed = deltalake::kernel::transaction::CommitBuilder::from(base_commit_properties())
+        .with_actions(vec![Action::Metadata(metadata)])
+        .build(Some(snapshot as &dyn deltalake::kernel::transaction::TableReference), table.log_store(), op)
+        .await?;
+    table.state = Some(committed.snapshot());
+    *table_ref.write().await = table;
+    Ok(relaxed)
 }
 
 /// What [`Database::migrate_add_columns`] did.
