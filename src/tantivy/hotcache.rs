@@ -860,11 +860,8 @@ mod tests {
                 println!("  {column}={query:?} {name}: reads={reads} bytes={} KB", bytes >> 10);
             };
             let (lo, hi) = (1_790_726_400_000_000, 1_790_737_200_000_000);
-            let range: Box<dyn tantivy::query::Query> = Box::new(tantivy::query::RangeQuery::new_i64_bounds(
-                crate::tantivy::TS_FIELD.into(),
-                std::ops::Bound::Included(lo),
-                std::ops::Bound::Included(hi),
-            ));
+            let range: Box<dyn tantivy::query::Query> =
+                crate::tantivy::search::ts_range(searcher.schema(), std::ops::Bound::Included(lo), std::ops::Bound::Included(hi))?;
             let q: Box<dyn tantivy::query::Query> =
                 Box::new(tantivy::query::BooleanQuery::new(vec![(tantivy::query::Occur::Must, q), (tantivy::query::Occur::Must, range.box_clone())]));
             warm(&searcher, &*q, 1, false)?;

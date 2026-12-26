@@ -1,5 +1,7 @@
 //! Unit tests for `tantivy_index`: schema build, batch indexing, query roundtrip.
 
+use std::ops::Bound;
+
 use std::sync::Arc;
 
 use arrow::{
@@ -149,7 +151,8 @@ fn build_and_query_term_range_and_boolean() {
     let hits = query_index(&idx, &q, None).unwrap();
     assert_eq!(hits, vec![Hit { timestamp_micros: 2_000_000, id: "b".into(), row_ordinal: Some(1) }]);
 
-    let range = RangeQuery::new_i64("_timestamp".to_string(), 1_500_000..3_500_000);
+    let ts = |micros| Term::from_field_i64(idx.schema().get_field("_timestamp").unwrap(), micros);
+    let range = RangeQuery::new(Bound::Included(ts(1_500_000)), Bound::Excluded(ts(3_500_000)));
     let info = TermQuery::new(Term::from_field_text(level, "INFO"), IndexRecordOption::Basic);
     let combined = BooleanQuery::new(vec![(Occur::Must, Box::new(range)), (Occur::Must, Box::new(info))]);
     let hits = query_index(&idx, &combined, None).unwrap();

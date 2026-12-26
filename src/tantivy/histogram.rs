@@ -11,7 +11,7 @@ use tantivy::{
     DocId, Score, Searcher, SegmentReader, Term,
     collector::{Collector, SegmentCollector},
     fastfield::Column,
-    query::{BooleanQuery, Occur, Query, RangeQuery, TermQuery},
+    query::{BooleanQuery, Occur, Query, TermQuery},
     schema::{FieldType, IndexRecordOption, Schema},
 };
 
@@ -176,17 +176,17 @@ impl HistogramWindow {
         // Fail on indexes lacking physical ordinals instead of returning an empty result.
         searcher.segment_readers().iter().try_for_each(|segment| super::Ordinals::of(searcher.index(), segment).map(drop))?;
         let collector = HistogramCollector { window: *self, index: searcher.index().clone(), visible: Arc::new(visible) };
-        Ok(searcher.search(&self.query(predicate), &collector)?)
+        Ok(searcher.search(&self.query(searcher, predicate)?, &collector)?)
     }
 
     /// Tests physical candidates ignoring visibility, so only `false` proves absence.
     pub(crate) fn has_physical_matches(&self, searcher: &Searcher, predicate: Box<dyn Query>) -> Result<bool> {
-        Ok(searcher.search(&self.query(predicate), &tantivy::collector::Count)? != 0)
+        Ok(searcher.search(&self.query(searcher, predicate)?, &tantivy::collector::Count)? != 0)
     }
 
-    fn query(&self, predicate: Box<dyn Query>) -> BooleanQuery {
-        let time = RangeQuery::new_i64_bounds(TS_FIELD.into(), Bound::Included(self.start), Bound::Excluded(self.end));
-        BooleanQuery::new(vec![(Occur::Must, predicate), (Occur::Must, Box::new(time))])
+    fn query(&self, searcher: &Searcher, predicate: Box<dyn Query>) -> Result<BooleanQuery> {
+        let time = super::search::ts_range(searcher.schema(), Bound::Included(self.start), Bound::Excluded(self.end))?;
+        Ok(BooleanQuery::new(vec![(Occur::Must, predicate), (Occur::Must, time)]))
     }
 }
 

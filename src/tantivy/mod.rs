@@ -429,7 +429,9 @@ mod builder_tests {
         assert_eq!(entry.covers_current_elements(&table), mode == TantivyListMode::JoinedText, "element histograms need physical ordinals");
         entry.ordinals_valid = true;
         assert!(entry.covers_current_elements(&table));
-        entry.schema_version = SCHEMA_VERSION + 1;
+        entry.schema_version = SCHEMA_VERSION;
+        assert!(entry.covers_current_elements(&table), "indexes written before ENTRY_VERSION 2 stay usable");
+        entry.schema_version = ENTRY_VERSION + 1;
         assert!(!entry.covers_current_elements(&table));
         let reader = index.reader()?;
         for (term, expected) in cases {
@@ -779,7 +781,7 @@ pub fn resolve_field(schema: &Schema, column: &str) -> Option<Field> {
 
 fn raw_id_options() -> TextOptions {
     // FAST lets the reader pull hit ids columnar instead of per-doc doc-store fetches.
-    TextOptions::default().set_indexing_options(text_indexing(RAW_TOKENIZER)).set_fast(Some(RAW_TOKENIZER))
+    TextOptions::default().set_indexing_options(text_indexing(RAW_TOKENIZER)).set_fast(RAW_TOKENIZER)
 }
 
 /// Canonicalize a YAML tokenizer name. Absent *and* unknown names fall through
@@ -978,6 +980,10 @@ pub fn indexed_field_names(table: &TableSchema) -> Vec<String> {
 
 pub const MANIFEST_PREFIX: &str = "index_manifests";
 pub const SCHEMA_VERSION: u32 = 1;
+/// Written on new entries; 1 is still read. 2 is Tantivy's index format 7, which a binary on
+/// format 6 refuses to open. The higher version makes that binary treat the file as unindexed
+/// and rebuild it, where an index it tried to open would fail the whole search.
+pub const ENTRY_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, educe::Educe)]
 #[educe(Default)]
@@ -1069,7 +1075,7 @@ pub struct ManifestEntry {
     pub rows: u64,
     #[educe(Default(expression = Utc::now()))]
     pub built_at: DateTime<Utc>,
-    #[educe(Default = SCHEMA_VERSION)]
+    #[educe(Default = ENTRY_VERSION)]
     pub schema_version: u32,
     pub min_timestamp_micros: Option<i64>,
     pub max_timestamp_micros: Option<i64>,
@@ -1309,10 +1315,14 @@ pub async fn mutate<R, F: FnOnce(&mut Manifest) -> (R, bool)>(store: &dyn Object
 }
 
 impl ManifestEntry {
-    /// A successfully built index at the current schema version — the minimum
+    /// Whether this binary can read the entry's index format.
+    pub(super) fn is_readable(&self) -> bool {
+        (SCHEMA_VERSION..=ENTRY_VERSION).contains(&self.schema_version)
+    }
+    /// A successfully built index at a readable schema version — the minimum
     /// for an entry to be evidence that a file is covered.
-    fn is_usable(&self) -> bool {
-        self.index.is_some() && self.error.is_none() && self.schema_version == SCHEMA_VERSION
+    pub(super) fn is_usable(&self) -> bool {
+        self.index.is_some() && self.error.is_none() && self.is_readable()
     }
     /// Whether this entry has the list representation requested by the table.
     /// Used by both the coverage census and maintenance backfill.
