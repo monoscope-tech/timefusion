@@ -67,6 +67,13 @@ SELECT variant_to_json(variant_get(json_to_variant('{"items": [10, 20, 30]}'), '
 ----
 30
 
+# A type argument casts between numbers and booleans
+query IRBI
+SELECT variant_get(v, 'f', 'Int64'), variant_get(v, 'i', 'Float64'), variant_get(v, 'i', 'Boolean'), variant_get(v, 'b', 'Int64')
+FROM (SELECT json_to_variant('{"f": 10.5, "i": 3, "b": true}') AS v);
+----
+10 3 true 1
+
 # Non-existent path returns JSON null (via variant_to_json)
 query T
 SELECT variant_to_json(variant_get(json_to_variant('{"a": 1}'), 'nonexistent'));

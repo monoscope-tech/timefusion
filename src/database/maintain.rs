@@ -13006,7 +13006,13 @@ mod rollup_noop_skip_tests {
         assert_eq!(partition().await?, (if strip { 1 } else { 2 }, 1, 3), "precondition: one deletion vector over three physical rows");
         // `file_spans` turns an unreadable add-actions view into `None`, so assert it read every
         // file, including beside one that has no deletion vector.
-        let routing = ProjectRoutingTable::new(project_id.clone(), db.clone(), get_schema("otel_logs_and_spans").expect("schema").schema_ref(), None, "otel_logs_and_spans".into());
+        let routing = ProjectRoutingTable::new(
+            project_id.clone(),
+            db.clone(),
+            get_schema("otel_logs_and_spans").expect("schema").schema_ref(),
+            None,
+            "otel_logs_and_spans".into(),
+        );
         let mut spans = routing.file_spans(&[col("project_id").eq(lit(project_id.as_str()))], "timestamp").await.expect("readable file spans");
         spans.sort();
         // Delta statistics hold milliseconds, so the row one microsecond later does not show.
