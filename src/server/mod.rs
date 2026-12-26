@@ -1423,11 +1423,6 @@ impl SimpleQueryHandler for LoggingSimpleQueryHandler {
         admin!(parse_optimize => run_optimize);
         admin!(parse_vacuum => run_vacuum);
         admin!(parse_expire => run_expire);
-        if let Some(payload) = query.strip_prefix("DELTA RECOVERY APPLY '").and_then(|s| s.strip_suffix('\'')) {
-            let db = require_available(self.db.as_ref(), "DELTA RECOVERY")?;
-            let n = db.recover_spans(payload).await.map_err(|e| admin_err(e.to_string()))?;
-            return Ok(vec![Response::Execution(Tag::new(&format!("RESTORED {n}")))]);
-        }
         admin!(parse_delta_recovery_audit => run_delta_recovery_audit);
         admin!(parse_delta_actions => run_delta_actions);
         admin!(parse_delta_history => run_delta_history);
