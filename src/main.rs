@@ -113,7 +113,7 @@ fn probe_ip(bind: IpAddr) -> IpAddr {
 fn validate_pgwire_tls(cert_path: &str, key_path: &str) -> anyhow::Result<()> {
     use anyhow::Context;
     use std::{fs::File, io::BufReader};
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let certs = rustls_pemfile::certs(&mut BufReader::new(File::open(cert_path).with_context(|| format!("open PGWIRE_TLS_CERT_PATH {cert_path}"))?))
         .collect::<Result<Vec<_>, _>>()
         .with_context(|| format!("parse certificates in {cert_path}"))?;
@@ -123,7 +123,9 @@ fn validate_pgwire_tls(cert_path: &str, key_path: &str) -> anyhow::Result<()> {
         .transpose()
         .with_context(|| format!("parse PKCS#8 key in {key_path}"))?
         .with_context(|| format!("no PKCS#8 private key in {key_path}"))?;
-    rustls::ServerConfig::builder()
+    let provider = rustls::crypto::CryptoProvider::get_default().context("no TLS crypto provider")?;
+    rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, rustls::pki_types::PrivateKeyDer::from(key))
         .context("pgwire TLS cert/key rejected by rustls (mismatched pair or unsupported algorithm)")?;
