@@ -181,7 +181,7 @@ fields:
   - name: attributes
     data_type: Variant
     nullable: true
-    tantivy: { indexed: true, tokenizer: ngram3, flatten: kv }
+    tantivy: { indexed: true, tokenizer: ngram3, flatten: values }
   - name: attributes___client___address
     data_type: Utf8
     nullable: true
@@ -403,7 +403,8 @@ fields:
   - name: summary
     data_type: "List(Utf8)"
     nullable: false
-    tantivy: { indexed: true, tokenizer: ngram3 }
+    # Not indexed: the router serves no predicate over a joined list, and this was the
+    # largest postings list in every index.
   - name: errors
     data_type: Variant
     nullable: true

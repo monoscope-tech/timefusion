@@ -260,7 +260,7 @@ pub struct TantivySearchService {
     warm_permits: tokio::sync::Semaphore,
 }
 
-type CapKey = (String, String, PredNode, usize);
+type CapKey = (String, String, PredNode, usize, bool);
 
 #[derive(Debug)]
 struct CachedRefusal {
@@ -485,7 +485,11 @@ impl TantivySearchService {
     /// the hits were too many to prune with. Always sound — the scan still evaluates
     /// the predicate itself.
     pub fn remember_unselective(&self, table: &str, project_id: &str, node: &PredNode, max_hits: usize, time_range: Option<(i64, i64)>) {
-        self.remember_refusal((table.to_string(), project_id.to_string(), node.clone(), max_hits), time_range, "low_selectivity_memo");
+        self.remember_refusal(
+            (table.to_string(), project_id.to_string(), node.clone(), max_hits, phrase_queries_enabled()),
+            time_range,
+            "low_selectivity_memo",
+        );
     }
 
     fn remember_refusal(&self, key: CapKey, time_range: Option<(i64, i64)>, reason: &'static str) {
@@ -513,7 +517,7 @@ impl TantivySearchService {
     pub async fn search_detailed(
         self: &Arc<Self>, table: &str, project_id: &str, node: &PredNode, max_hits: usize, time_range: Option<(i64, i64)>, wait_for_cold: bool,
     ) -> Result<std::result::Result<SearchResult, &'static str>> {
-        let cap_key: CapKey = (table.to_string(), project_id.to_string(), node.clone(), max_hits);
+        let cap_key: CapKey = (table.to_string(), project_id.to_string(), node.clone(), max_hits, phrase_queries_enabled());
         if let Some(e) = self.cap_exceeded.get(&cap_key).filter(|e| e.since.elapsed() < CAP_EXCEEDED_TTL && covers_window(e.time_range, time_range)) {
             return Ok(Err(e.reason));
         }
@@ -765,7 +769,7 @@ impl TantivySearchService {
                 Membership::Or(l, r) => PredNode::Or(vec![key(l), key(r)]),
             }
         }
-        let cap_key = (table.to_string(), project_id.to_string(), key(membership), cap);
+        let cap_key = (table.to_string(), project_id.to_string(), key(membership), cap, false);
         if self.cap_exceeded.get(&cap_key).is_some_and(|e| e.since.elapsed() < CAP_EXCEEDED_TTL && covers_window(e.time_range, time_range)) {
             return Ok(None);
         }
@@ -1667,7 +1671,7 @@ pub fn build_node_query(index: &Index, node: &PredNode) -> Result<PredsQuery> {
 
 /// `TIMEFUSION_TANTIVY_PHRASE_QUERIES`, the kill switch for positional phrases; on when unconfigured.
 fn phrase_queries_enabled() -> bool {
-    crate::config::try_config().is_none_or(|c| c.tantivy.timefusion_tantivy_phrase_queries)
+    crate::config::try_config().is_none_or(|c| c.flag_value(crate::config::RuntimeFlag::TimefusionTantivyPhraseQueries) == 1)
 }
 
 /// Compile a routed literal against `field` WITHOUT tantivy's `QueryParser`:
@@ -1913,11 +1917,11 @@ mod reader_tests {
                     data_type: "String".into(),
                     nullable: true,
                     // body → positional ngram3 (default), level → raw single token, legacy → the
-                    // position-free ngram3 every pre-`tf_ngram3p` index holds (kv flatten keeps it).
+                    // position-free ngram3 every pre-`tf_ngram3p` index holds ("values" keeps it).
                     tantivy: Some(TantivyFieldConfig {
                         indexed: true,
                         tokenizer: (name == "level").then(|| "raw".to_string()),
-                        flatten: (name == "legacy").then(|| "kv".to_string()),
+                        flatten: (name == "legacy").then(|| "values".to_string()),
                         ..Default::default()
                     }),
                     ..Default::default()

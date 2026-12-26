@@ -104,7 +104,7 @@ fn bench_variant_build(c: &mut Criterion) {
     let mut group = c.benchmark_group("tantivy_variant_full_build");
     group.sample_size(10);
     group.throughput(Throughput::Elements(rows as u64));
-    for flatten in ["json", "kv"] {
+    for flatten in ["json", "values"] {
         let mut table = table();
         table.fields[3].data_type = "Variant".into();
         table.fields[3].tantivy.as_mut().unwrap().flatten = Some(flatten.into());

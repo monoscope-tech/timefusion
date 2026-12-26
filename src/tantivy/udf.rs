@@ -302,9 +302,7 @@ fn string_extractor(arr: &ArrayRef) -> Box<dyn Fn(usize) -> Option<String> + '_>
         // Variant Struct{metadata,value}: render lazily per row via the SAME
         // serializer the tantivy index uses, or row-eval disagrees with the
         // index and predicates on Variant columns silently never match.
-        DataType::Struct(_) if crate::schema::is_variant_type(arr.data_type()) => {
-            Box::new(move |i| crate::tantivy::variant_to_text(arr, i, false).ok().flatten())
-        }
+        DataType::Struct(_) if crate::schema::is_variant_type(arr.data_type()) => Box::new(move |i| crate::tantivy::variant_to_text(arr, i).ok().flatten()),
         // Integers render as the decimal term the index holds.
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
             Box::new(move |i| (!arr.is_null(i)).then(|| arrow::util::display::array_value_to_string(arr, i).ok()).flatten())

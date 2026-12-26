@@ -2299,6 +2299,8 @@ pub enum RuntimeFlag {
     TimefusionTantivyRangeReads,
     /// Hits above which the tantivy prefilter is refused and the scan runs unnarrowed.
     TimefusionTantivyPrefilterMaxHits,
+    /// Positional phrases over trigram fields (0/1); off answers with the wider conjunction.
+    TimefusionTantivyPhraseQueries,
 }
 
 /// Per-flag override: 0 = config, else value + 1.
@@ -2312,7 +2314,7 @@ impl RuntimeFlag {
     pub fn range(self) -> std::ops::RangeInclusive<u32> {
         match self {
             Self::TimefusionMaintenanceCpuTokens => 8..=256,
-            Self::TimefusionParquetReadAhead | Self::TimefusionTantivyRangeReads => 0..=1,
+            Self::TimefusionParquetReadAhead | Self::TimefusionTantivyRangeReads | Self::TimefusionTantivyPhraseQueries => 0..=1,
             Self::TimefusionTantivyPrefilterMaxHits => 100..=100_000,
         }
     }
@@ -2339,6 +2341,7 @@ impl AppConfig {
             RuntimeFlag::TimefusionParquetReadAhead => u32::from(self.parquet.timefusion_parquet_read_ahead),
             RuntimeFlag::TimefusionTantivyRangeReads => u32::from(self.tantivy.timefusion_tantivy_range_reads),
             RuntimeFlag::TimefusionTantivyPrefilterMaxHits => u32::try_from(self.tantivy.timefusion_tantivy_prefilter_max_hits).unwrap_or(u32::MAX),
+            RuntimeFlag::TimefusionTantivyPhraseQueries => u32::from(self.tantivy.timefusion_tantivy_phrase_queries),
         })
     }
 

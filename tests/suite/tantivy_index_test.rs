@@ -34,7 +34,7 @@ fn small_table() -> TableSchema {
             field("message", "Utf8", true, Some(tantivy_cfg("default", None))),
             field("summary", "List(Utf8)", false, Some(tantivy_cfg("default", None))),
             field("body", "Variant", true, Some(tantivy_cfg("default", Some("json")))),
-            field("attributes", "Variant", true, Some(tantivy_cfg("default", Some("kv")))),
+            field("attributes", "Variant", true, Some(tantivy_cfg("default", Some("values")))),
         ],
     )
 }
@@ -103,7 +103,15 @@ pub(crate) fn build_variant(jsons: Vec<&str>) -> ArrayRef {
 fn corpus() -> Vec<Row<'static>> {
     vec![
         (1_000_000, "a", "INFO", "hello world", vec!["alpha", "beta", "greeting"], r#"{"msg":"timeout occurred"}"#, r#"{"http":{"status":"200"}}"#),
-        (2_000_000, "b", "ERROR", "panic on shutdown", vec!["gamma", "fatal", "shutdown"], r#"{"msg":"db connection lost"}"#, r#"{"http":{"status":"500"}}"#),
+        (
+            2_000_000,
+            "b",
+            "ERROR",
+            "panic on shutdown",
+            vec!["gamma", "fatal", "shutdown"],
+            r#"{"msg":"db connection lost"}"#,
+            r#"{"http":{"status":"500","bytes":777,"cached":true}}"#,
+        ),
         (3_000_000, "c", "INFO", "goodbye world timeout", vec![], "", ""),
     ]
 }
@@ -155,12 +163,15 @@ fn multi_batch_indexes_sliced_and_null_variant_batches() {
 }
 
 // Returns matching ids, sorted and comma-joined. `summary` (List(Utf8)) is joined into one
-// text field; `attributes` uses kv flatten (emits "http.status:500"); `body` uses json flatten.
+// text field; `attributes` holds only string leaves; `body` its whole JSON.
 #[test_case("message", "\"panic on shutdown\"" => "b" ; "phrase on default tokenizer")]
 #[test_case("message", "world" => "a,c" ; "term matching two rows")]
 #[test_case("body", "timeout" => "a" ; "variant json flatten full text")]
-#[test_case("attributes", "500" => "b" ; "variant kv flatten indexes status value")]
-#[test_case("attributes", "200" => "a" ; "variant kv flatten other status")]
+#[test_case("attributes", "500" => "b" ; "a string leaf")]
+#[test_case("attributes", "200" => "a" ; "the same leaf of another row")]
+#[test_case("attributes", "true" => "b" ; "a boolean leaf")]
+#[test_case("attributes", "777" => "" ; "numbers are never looked up")]
+#[test_case("attributes", "status" => "" ; "neither are keys")]
 #[test_case("summary", "beta" => "a" ; "list utf8 joined and searchable")]
 #[test_case("summary", "gamma" => "b" ; "list utf8 second row")]
 fn parsed_query_matches(field: &str, query: &str) -> String {
