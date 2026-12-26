@@ -1393,7 +1393,7 @@ async fn tantivy_reconcile_backfills_new_files_and_gcs_orphans() -> Result<()> {
         Arc::new(cfg.tantivy.clone()),
         std::env::temp_dir().join(format!("tf-scratch-{}", uuid::Uuid::new_v4())),
     ));
-    let db = Arc::new(Database::with_config(Arc::clone(&cfg)).await?.with_tantivy_indexer(svc));
+    let db = Arc::new(Database::with_config(Arc::clone(&cfg)).await?.with_tantivy_indexer(svc.clone()));
     let project_id = new_project_id();
     let ts = hours_ago(3);
 
@@ -1419,6 +1419,13 @@ async fn tantivy_reconcile_backfills_new_files_and_gcs_orphans() -> Result<()> {
         uncovered_before,
         "backfilling an empty table must not erase the all-table coverage census"
     );
+
+    // A file whose index another task is still producing looks uncovered, yet is not backfill's.
+    let live: Vec<String> = db.list_file_uris(&project_id, TABLE).await?.into_iter().filter(|u| u.contains(&project_id)).collect();
+    let claims: Vec<_> = live.iter().map(|uri| svc.claim(uri).expect("unclaimed")).collect();
+    db.tantivy_reconcile_table(TABLE).await?;
+    assert!(load_manifest(tantivy_store.as_ref(), TABLE, &project_id).await?.entries.is_empty(), "backfill must leave claimed files to their claimant");
+    drop(claims);
 
     let (built, removed, _) = db.tantivy_reconcile_table(TABLE).await?;
     assert!(built >= 2, "expected both uncovered live files indexed, built={built}");

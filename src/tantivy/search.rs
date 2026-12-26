@@ -19,7 +19,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use futures::{StreamExt, TryStreamExt};
 use itertools::{Either, Itertools};
 use lru::LruCache;
@@ -2128,9 +2128,36 @@ pub struct TantivyIndexService {
     /// Data-volume root for index-build scratch space. Explicit rather than
     /// `std::env::temp_dir()`, which is not sized for it.
     scratch_root: PathBuf,
+    /// Files some task is producing an index for.
+    claimed: DashSet<String>,
+}
+
+/// Exclusive right to index one file, released on drop.
+pub struct IndexClaim<'a>(&'a DashSet<String>, String);
+
+impl Drop for IndexClaim<'_> {
+    fn drop(&mut self) {
+        self.0.remove(&self.1);
+    }
 }
 
 impl TantivyIndexService {
+    /// `None` while another task holds `uri`.
+    pub fn claim(&self, uri: &str) -> Option<IndexClaim<'_>> {
+        self.claimed.insert(uri.to_owned()).then(|| IndexClaim(&self.claimed, uri.to_owned()))
+    }
+
+    /// Whether the stored manifest already holds an index backfill would keep for this file. A
+    /// shard its root does not list, left by an interrupted publish, is invisible to searches.
+    pub async fn covers_current(&self, table: &str, project_id: &str, rel: &str, uri: &str) -> bool {
+        let (store, name) = (self.object_store.as_ref(), super::shard_of(rel));
+        let Some(schema) = crate::schema::get_schema(table) else { return false };
+        super::load_manifest_root(store, table, project_id).await.is_ok_and(|(root, _)| root.shards.contains(&name))
+            && super::load_manifest_shard(store, table, project_id, &name)
+                .await
+                .is_ok_and(|shard| shard.entries.values().any(|e| e.covers_current_elements(schema) && e.covered_files.iter().any(|u| u == uri)))
+    }
+
     /// Repack recent `tar.zst` indexes as bundles, newest first, until `deadline`. A cold
     /// `tar.zst` index is skipped by searches until a whole-blob install lands, and the warm
     /// queue drops most of those; a bundle is searched in place by range reads instead.
@@ -2164,7 +2191,7 @@ impl TantivyIndexService {
 
     pub fn new(object_store: Arc<dyn ObjectStore>, config: Arc<TantivyConfig>, scratch_root: PathBuf) -> Self {
         crate::tantivy::reap_orphaned_scratch_dirs(&scratch_root);
-        Self { object_store, config, newest_indexed_micros: AtomicI64::new(i64::MIN), reader: Mutex::new(None), scratch_root }
+        Self { object_store, config, newest_indexed_micros: AtomicI64::new(i64::MIN), reader: Mutex::new(None), scratch_root, claimed: DashSet::new() }
     }
 
     /// Attach the reader whose cache publishes should seed. Optional: without
@@ -2676,7 +2703,8 @@ impl TantivyIndexService {
         let live: HashSet<&str> = live_uris.iter().map(String::as_str).collect();
         // Must stay inside `mutate`: outside the per-manifest lock this
         // read-modify-write races concurrent upserts and un-covers files.
-        let (stale, retired, kept_len, changed) = super::mutate(self.object_store.as_ref(), table, project_id, |m| {
+        let (entries_removed, retired, kept_len, changed) = super::mutate(self.object_store.as_ref(), table, project_id, |m| {
+            let now = Utc::now();
             let (stale, mut kept): (BTreeMap<_, _>, BTreeMap<_, _>) =
                 std::mem::take(&mut m.entries).into_iter().partition(|(_, e)| !e.covered_files.iter().any(|u| live.contains(u.as_str())));
             let pruned = kept
@@ -2690,29 +2718,28 @@ impl TantivyIndexService {
                 })
                 .count();
             m.entries = kept;
-            // Redundant fragments retire rather than delete: in-flight readers may still hold them.
+            // Blobs retire rather than delete: readers may still hold them, and the merge that
+            // builds a rewrite's index reads its inputs' for minutes after they leave the table.
             let redundant = m.redundant_keys();
-            let now = Utc::now();
-            for key in &redundant {
-                if let Some(blob) = m.entries.remove(key).and_then(|e| e.index) {
-                    m.retired_blobs.entry(blob).or_insert(now);
-                }
+            let dropped = redundant.iter().filter_map(|key| m.entries.remove(key)).collect::<Vec<_>>();
+            let (kept_len, stale_len) = (m.entries.len(), stale.len());
+            let dirty = stale_len > 0 || pruned > 0 || !redundant.is_empty();
+            for blob in stale.into_values().chain(dropped).filter_map(|e| e.index) {
+                m.retired_blobs.entry(blob).or_insert(now);
             }
-            let (kept_len, dirty) = (m.entries.len(), !stale.is_empty() || pruned > 0 || !redundant.is_empty());
-            // A day exceeds the normal manifest TTL and statement lifetime.
-            // Cold reads racing later collection fail back to the canonical scan;
-            // warm readers retain their own mappings to the immutable generation.
-            let cutoff = now - chrono::Duration::days(1);
+            // Exceeds the manifest TTL, statement lifetime and any merge. Cold reads racing
+            // later collection fail back to the canonical scan; warm readers retain their own
+            // mappings to the immutable generation.
+            let cutoff = now - chrono::Duration::hours(6);
             let active: HashSet<&str> = m.entries.values().filter_map(|entry| entry.index.as_deref()).collect();
             let retired: Vec<String> =
                 m.retired_blobs.iter().filter(|(blob, at)| **at < cutoff && !active.contains(blob.as_str())).map(|(blob, _)| blob.clone()).collect();
-            ((stale, retired, kept_len, dirty), dirty)
+            ((stale_len, retired, kept_len, dirty), dirty)
         })
         .await?;
-        let entries_removed = stale.len();
         // A blob already gone counts as deleted, so re-runs after an interrupted
         // GC don't report errors.
-        let results: Vec<(String, bool)> = futures::stream::iter(stale.into_values().filter_map(|e| e.index).chain(retired))
+        let results: Vec<(String, bool)> = futures::stream::iter(retired)
             .map(|blob| async move {
                 let deleted = match super::delete(self.object_store.as_ref(), &object_store::path::Path::from(blob.as_str())).await {
                     Ok(()) => true,

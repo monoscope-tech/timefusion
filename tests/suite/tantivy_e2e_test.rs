@@ -581,6 +581,7 @@ async fn replay_index_queue_retires_only_replaced_files_and_completed_builds() -
     db.insert_records_batch(&project, TABLE, vec![make_batch(&project, &[("id2", "test", "ready")])], true, None).await?;
     svc.object_store.delete(&timefusion::tantivy::manifest_root_path(TABLE, &project)).await?;
     assert!(timefusion::tantivy::load_manifest(svc.object_store.as_ref(), TABLE, &project).await?.entries.is_empty());
+    assert!(!svc.covers_current(TABLE, &project, parquet_rel_of_uri(&live).unwrap(), &live).await, "a shard its root does not list covers nothing");
     let search = Arc::new(TantivySearchService::new(svc.object_store.clone(), dir, svc.config.clone()));
     svc.with_reader(&search);
     let db = Arc::new(db.with_tantivy_search(search));

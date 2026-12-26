@@ -540,6 +540,11 @@ impl Database {
             let mut jobs = futures::stream::iter(work.into_iter().map(|(pid, rel, uri)| {
                 let (svc, store, table) = (svc.clone(), delta_store.clone(), table_owned.clone());
                 async move {
+                    // The plan is minutes old by the time a job starts.
+                    let _claim = svc.claim(&uri)?;
+                    if svc.covers_current(&table, &pid, &rel, &uri).await {
+                        return None;
+                    }
                     // Fragments whose docs are this file's rows consolidate without re-tokenizing it.
                     let one = std::slice::from_ref(&uri);
                     let built = match svc.remap_merge(&table, &pid, one, one, store.clone(), true).await {
@@ -551,7 +556,7 @@ impl Database {
                             svc.build_index_for_file_deferred(&table, &pid, &rel, &uri, store).await
                         }
                     };
-                    (pid.clone(), built)
+                    Some((pid.clone(), built))
                 }
             }))
             .buffer_unordered(self.config.tantivy.timefusion_tantivy_build_concurrency.max(1));
@@ -562,7 +567,8 @@ impl Database {
             loop {
                 let (pid, result) = tokio::select! {
                     item = jobs.next() => match item {
-                        Some(v) => v,
+                        Some(Some(v)) => v,
+                        Some(None) => continue,
                         None => break,
                     },
                     _ = flush_tick.tick() => {
