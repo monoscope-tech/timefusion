@@ -188,6 +188,7 @@ async fn nested_variant_json_survives_pgwire_and_flush() -> anyhow::Result<()> {
 }
 
 /// Real metrics scans must retain inherited projection names after Variant rewrites.
+/// The points carry no `id`, as Monoscope sends them.
 #[test_case::test_case("SELECT coalesce(attributes, 'null') FROM otel_metrics WHERE project_id='e2e_projection'", "coalesce(otel_metrics.attributes,Utf8(\"null\"))", Type::TEXT, Some(serde_json::Value::Null); "direct coalesce")]
 #[test_case::test_case("SELECT * FROM (SELECT coalesce(attributes, 'null') FROM otel_metrics WHERE project_id='e2e_projection') q", "coalesce(otel_metrics.attributes,Utf8(\"null\"))", Type::TEXT, Some(serde_json::Value::Null); "inherited coalesce")]
 #[test_case::test_case("WITH q AS (SELECT coalesce(attributes, 'null') AS value FROM otel_metrics WHERE project_id='e2e_projection') SELECT value FROM q", "value", Type::TEXT, Some(serde_json::Value::Null); "explicit alias")]
@@ -200,9 +201,9 @@ async fn variant_projection_names_survive_pgwire(sql: &str, name: &str, wire_typ
     env.db().cancel_maintenance();
     let dt = chrono::DateTime::<chrono::Utc>::from_timestamp_micros(FROZEN_START_MICROS).unwrap();
     client.execute(
-        "INSERT INTO otel_metrics (project_id, timestamp, date, ingested_at, id, series_id, metric_name, metric_unit, metric_type, flags, dropped_attributes_count, message_size_bytes, attributes) \
-         VALUES ('e2e_projection', $1, $2, $1, 'populated', 's1', 'requests', '1', 'GAUGE', 0, 0, 10, '{\"label\":\"a\"}'), \
-                ('e2e_projection', $1, $2, $1, 'null', 's2', 'requests', '1', 'GAUGE', 0, 0, 10, NULL)",
+        "INSERT INTO otel_metrics (project_id, timestamp, date, ingested_at, series_id, metric_name, metric_unit, metric_type, flags, dropped_attributes_count, message_size_bytes, attributes) \
+         VALUES ('e2e_projection', $1, $2, $1, 's1', 'requests', '1', 'GAUGE', 0, 0, 10, '{\"label\":\"a\"}'), \
+                ('e2e_projection', $1, $2, $1, 's2', 'requests', '1', 'GAUGE', 0, 0, 10, NULL)",
         &[&dt, &dt.date_naive()],
     ).await?;
     let cache = timefusion::read::plan_cache::global().expect("production plan cache");
@@ -216,8 +217,8 @@ async fn variant_projection_names_survive_pgwire(sql: &str, name: &str, wire_typ
         if phase == 2 {
             let now = chrono::DateTime::<chrono::Utc>::from_timestamp_micros(support::now_micros()).unwrap();
             client.execute(
-                "INSERT INTO otel_metrics (project_id, timestamp, date, ingested_at, id, series_id, metric_name, metric_unit, metric_type, flags, dropped_attributes_count, message_size_bytes, attributes) \
-                 VALUES ('e2e_projection', $1, $2, $1, 'new', 's3', 'requests', '1', 'GAUGE', 0, 0, 10, '{\"label\":\"b\"}')",
+                "INSERT INTO otel_metrics (project_id, timestamp, date, ingested_at, series_id, metric_name, metric_unit, metric_type, flags, dropped_attributes_count, message_size_bytes, attributes) \
+                 VALUES ('e2e_projection', $1, $2, $1, 's3', 'requests', '1', 'GAUGE', 0, 0, 10, '{\"label\":\"b\"}')",
                 &[&now, &now.date_naive()],
             ).await?;
             expected.push(Some(r#"{"label":"b"}"#.to_string()));

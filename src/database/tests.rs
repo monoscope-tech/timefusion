@@ -12692,6 +12692,50 @@ async fn otel_metrics_dedup_collapses_on_its_series_key_via_the_streaming_collap
     Ok(())
 }
 
+/// A table stored while `id` was still required must accept points without one: the
+/// flush relaxes the stored column, and a re-sent point still collapses with its old copy.
+#[tokio::test]
+async fn metrics_without_an_id_flush_into_a_table_that_required_one() -> Result<()> {
+    let db = Database::with_config(create_test_config("metrics-no-id")).await?;
+    let declared = get_schema("otel_metrics").expect("schema");
+    let required = |c: deltalake::kernel::StructField| {
+        let nullable = c.is_nullable() && c.name() != "id";
+        deltalake::kernel::StructField::new(c.name(), c.data_type().clone(), nullable)
+    };
+    let root = db.config.core.object_root(db.default_s3_bucket.as_ref().expect("bucket"), "otel_metrics");
+    let old = CreateBuilder::new()
+        .with_location(format!("{root}/?endpoint={}", db.default_s3_endpoint.as_ref().expect("endpoint")))
+        .with_storage_options(db.build_storage_options())
+        .with_columns(declared.columns()?.into_iter().map(required))
+        .with_partition_columns(declared.partitions.clone())
+        .await?;
+    let project = format!("noid_{}", uuid::Uuid::new_v4().simple());
+    let ts = (Utc::now() - chrono::Duration::days(2)).timestamp_micros();
+    let date = chrono::DateTime::from_timestamp_micros(ts).unwrap().date_naive();
+    let point = |id: Option<&str>, series: &str| {
+        json_to_batch_for(
+            "otel_metrics",
+            vec![serde_json::json!({
+                "project_id": project, "timestamp": ts, "date": date.to_string(), "ingested_at": ts, "id": id, "series_id": series,
+                "metric_name": "cpu", "metric_unit": "1", "metric_type": "gauge", "flags": 0, "dropped_attributes_count": 0, "message_size_bytes": 0,
+            })],
+        )
+    };
+    old.write(vec![point(Some("a"), "s1")?]).await?;
+
+    let table = db.get_or_create_unified_table("otel_metrics").await?;
+    let id_nullable = |table: &DeltaTable| table.snapshot().expect("snapshot").schema().field("id").expect("id column").is_nullable();
+    assert!(!id_nullable(&*table.read().await), "the fixture must start with a required id");
+    for series in ["s1", "s2"] {
+        db.insert_records_batch(&project, "otel_metrics", vec![point(None, series)?], true, None).await?;
+    }
+    assert!(id_nullable(&*table.read().await));
+    assert_eq!(delta_physical_row_count(&table).await?, 3);
+    let (dropped, complete, _) = db.dedup_partition_range_limited(&table, "otel_metrics", &project, date, None, None).await?;
+    assert_eq!((dropped, complete), (1, true), "the old and the id-less copy of `s1` are one point");
+    Ok(())
+}
+
 /// A Delta-backed query records where its provider scan planned, so `timefusion_stats`
 /// can attribute the per-scan planning cost.
 #[tokio::test(flavor = "multi_thread")]
