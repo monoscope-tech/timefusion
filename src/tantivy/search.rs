@@ -2147,14 +2147,15 @@ impl TantivyIndexService {
         self.claimed.insert(uri.to_owned()).then(|| IndexClaim(&self.claimed, uri.to_owned()))
     }
 
-    /// Whether the stored manifest already holds an index backfill would keep for this file.
+    /// Whether the stored manifest already holds an index backfill would keep for this file. A
+    /// shard its root does not list, left by an interrupted publish, is invisible to searches.
     pub async fn covers_current(&self, table: &str, project_id: &str, rel: &str, uri: &str) -> bool {
-        let (Some(schema), Ok(shard)) =
-            (crate::schema::get_schema(table), super::load_manifest_shard(self.object_store.as_ref(), table, project_id, &super::shard_of(rel)).await)
-        else {
-            return false;
-        };
-        shard.entries.values().any(|e| e.covers_current_elements(schema) && e.covered_files.iter().any(|u| u == uri))
+        let (store, name) = (self.object_store.as_ref(), super::shard_of(rel));
+        let Some(schema) = crate::schema::get_schema(table) else { return false };
+        super::load_manifest_root(store, table, project_id).await.is_ok_and(|(root, _)| root.shards.contains(&name))
+            && super::load_manifest_shard(store, table, project_id, &name)
+                .await
+                .is_ok_and(|shard| shard.entries.values().any(|e| e.covers_current_elements(schema) && e.covered_files.iter().any(|u| u == uri)))
     }
 
     /// Repack recent `tar.zst` indexes as bundles, newest first, until `deadline`. A cold
