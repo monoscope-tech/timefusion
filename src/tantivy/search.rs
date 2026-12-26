@@ -2033,11 +2033,9 @@ mod reader_tests {
         assert_eq!(hits("body"), hits("legacy"), "{query}");
     }
 
-    fn body_index(texts: &[String]) -> (Index, Field) {
+    fn body_index(tokenizer: &str, texts: &[String]) -> (Index, Field) {
         let mut schema = tantivy::schema::Schema::builder();
-        let indexing = tantivy::schema::TextFieldIndexing::default()
-            .set_tokenizer(crate::tantivy::NGRAM3W_TOKENIZER)
-            .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+        let indexing = tantivy::schema::TextFieldIndexing::default().set_tokenizer(tokenizer).set_index_option(IndexRecordOption::WithFreqsAndPositions);
         let body = schema.add_text_field("body", tantivy::schema::TextOptions::default().set_indexing_options(indexing));
         let index = Index::create_in_ram(schema.build());
         crate::tantivy::register_tokenizers(&index);
@@ -2050,7 +2048,9 @@ mod reader_tests {
     }
 
     fn body_hits(index: &Index, body: Field, literal: &str) -> usize {
-        let query = analyzed_conjunction_query(index, body, crate::tantivy::NGRAM3W_TOKENIZER, literal, true, true).expect("query");
+        let FieldType::Str(options) = index.schema().get_field_entry(body).field_type().clone() else { panic!("text field") };
+        let tokenizer = options.get_indexing_options().expect("indexed").tokenizer().to_owned();
+        let query = analyzed_conjunction_query(index, body, &tokenizer, literal, true, true).expect("query");
         index.reader().expect("reader").searcher().search(&*query, &tantivy::collector::Count).expect("search")
     }
 
@@ -2062,8 +2062,10 @@ mod reader_tests {
             let chars: Vec<char> = text.chars().collect();
             let start = at.index(chars.len() - 2);
             let literal: String = chars[start..(start + len).min(chars.len())].iter().collect();
-            let (index, body) = body_index(&[text]);
-            prop_assert_eq!(body_hits(&index, body, &literal), 1);
+            for tokenizer in [crate::tantivy::NGRAM3W_TOKENIZER, crate::tantivy::NGRAM3P_TOKENIZER] {
+                let (index, body) = body_index(tokenizer, std::slice::from_ref(&text));
+                prop_assert_eq!(body_hits(&index, body, &literal), 1, "{}", tokenizer);
+            }
         }
     }
 
@@ -2072,7 +2074,7 @@ mod reader_tests {
     #[test]
     fn windowed_grams_reject_scattered_ones() {
         let apart = |filler: usize| format!("deadlo {} lock", "x".repeat(filler));
-        let (index, body) = body_index(&[apart(5), apart(4000), format!("{}deadlock", "x".repeat(4000))]);
+        let (index, body) = body_index(crate::tantivy::NGRAM3W_TOKENIZER, &[apart(5), apart(4000), format!("{}deadlock", "x".repeat(4000))]);
         assert_eq!(body_hits(&index, body, "deadlock"), 1);
         assert_eq!(body_hits(&index, body, "lock"), 3);
     }
