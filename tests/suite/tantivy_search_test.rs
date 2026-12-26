@@ -592,10 +592,15 @@ async fn gc_after_compaction_clears_manifest_and_blobs() {
     let env = Env::zstd3("otel_logs_and_spans", "p1");
     env.publish(&[(1_000_000, "a", "INFO")], &["file_a"]).await;
     env.publish(&[(2_000_000, "b", "ERROR")], &["file_b"]).await;
-    assert_eq!(env.manifest().await.entries.len(), 2);
+    let before = env.manifest().await;
+    assert_eq!(before.entries.len(), 2);
 
     // file_a has been compacted away; only its entry should be dropped.
     let report = env.gc(&["file_b"]).await;
+    for entry in before.entries.values() {
+        let blob = Path::from(entry.index.as_deref().unwrap());
+        env.store.head(&blob).await.expect("a merge building the rewrite's index may still be reading its inputs' blobs");
+    }
     assert_eq!(report.entries_removed, 1, "only one entry should be stale");
     assert_eq!(report.kept, 1, "the entry covering file_b should be kept");
 

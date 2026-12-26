@@ -9506,6 +9506,8 @@ impl Database {
         if files.is_empty() {
             return;
         }
+        // Until this returns the outputs look uncovered; backfill must not index them too.
+        let _claims: Vec<_> = files.iter().filter_map(|(_, _, uri)| svc.claim(uri)).collect();
         let store = { table_ref.read().await.log_store().object_store(None) };
         let table = table_name.to_owned();
         // Carry coverage forward first. A wave output holds exactly its inputs'
@@ -11487,6 +11489,52 @@ mod certify_on_completion_tests {
             expected,
             "carrying the covered bin must not hide the other bin's unindexed row"
         );
+        Ok(())
+    }
+
+    /// A deletion vector leaves the file's bytes, and so its index, unchanged; readers warmed
+    /// before the mask must still see it.
+    #[serial]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_masked_dedup_leaves_its_files_indexes_alone() -> Result<()> {
+        use crate::tantivy::search::{TantivyIndexService, TantivySearchService, parquet_rel_of_uri};
+        let (db, project, date, table) = seed_dup_day(TestConfigBuilder::new("masked_index").build(), &["other"]).await?;
+        let scratch = tempfile::tempdir()?;
+        let indexes: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let config = Arc::new(db.config.tantivy.clone());
+        let indexer = Arc::new(TantivyIndexService::new(indexes.clone(), config.clone(), scratch.path().join("scratch")));
+        let search = Arc::new(TantivySearchService::new(indexes.clone(), scratch.path().join("cache"), config));
+        indexer.with_reader(&search);
+        let db = db.with_tantivy_indexer(indexer.clone()).with_tantivy_search(search);
+        let store = table.read().await.log_store().object_store(None);
+        for uri in db.list_file_uris(&project, TABLE).await?.iter().filter(|uri| uri.contains(&project)) {
+            indexer.build_index_for_file(TABLE, &project, parquet_rel_of_uri(uri).unwrap(), uri, store.clone()).await?;
+        }
+        let entries = async || crate::tantivy::load_manifest(indexes.as_ref(), TABLE, &project).await.map(|m| m.entries);
+        let before = entries().await?;
+        assert!(before.len() == 2 && before.values().all(|e| e.ordinals_valid));
+        let mut session = Arc::new(db.clone()).create_session_context();
+        db.setup_session_context(&mut session)?;
+        let start = day_slice(date).start_micros;
+        let window = crate::tantivy::histogram::HistogramWindow::new(start, start + crate::maintenance_coordinator::DAY_MICROS, 3_600_000_000, 0, 24)?;
+        let answers = async || -> Result<(Vec<usize>, u64, usize)> {
+            let mut hits = vec![];
+            for name in ["first", "second", "extra"] {
+                let sql = format!(
+                    "SELECT id FROM {TABLE} WHERE project_id = '{project}' AND timestamp >= to_timestamp_micros({start}) AND timestamp < to_timestamp_micros({}) AND name ILIKE '%{name}%'",
+                    start + crate::maintenance_coordinator::DAY_MICROS
+                );
+                hits.push(session.sql(&sql).await?.collect().await?.iter().map(RecordBatch::num_rows).sum());
+            }
+            let counted = db.capture_histogram(&project, TABLE, window, None, 1 << 20, session.task_ctx()).await?.count().await?;
+            Ok((hits, counted.counts.values().sum(), counted.indexed_sources))
+        };
+        // `name` never differs between real versions, so its filter runs below the read-time dedup.
+        assert_eq!(answers().await?, (vec![1, 1, 1], 2, 2));
+        let (dropped, _, masked) = db.dedup_partition_range_limited(&table, TABLE, &project, date, None, None).await?;
+        assert!(dropped == 1 && masked.is_some_and(|m| !m.is_empty()), "the duplicate must be masked in place");
+        assert_eq!(format!("{before:?}"), format!("{:?}", entries().await?));
+        assert_eq!(answers().await?, (vec![0, 1, 1], 2, 2), "the masked row is gone from every index path");
         Ok(())
     }
 

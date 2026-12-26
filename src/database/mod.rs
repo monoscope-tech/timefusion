@@ -5987,11 +5987,13 @@ pub(crate) struct WaveResult {
 
 /// Match a wave's committed Add actions to the absolute URIs from the exact
 /// post-commit snapshot. Index manifests store absolute URIs; Add actions use
-/// table-relative paths.
+/// table-relative paths. A masked bin adds none: its file keeps the bytes, and so the
+/// index, it had.
 fn wave_added_parquet(bins: &[StagedBin], live_uris: &[String]) -> Vec<(String, String, String)> {
     let by_rel: HashMap<&str, &str> =
         live_uris.iter().filter_map(|uri| crate::tantivy::search::parquet_rel_of_uri(uri).map(|rel| (rel, uri.as_str()))).collect();
     bins.iter()
+        .filter(|bin| !bin.masked_in_place())
         .flat_map(|bin| {
             bin.adds.iter().filter_map(|action| {
                 let deltalake::kernel::Action::Add(add) = action else { return None };
