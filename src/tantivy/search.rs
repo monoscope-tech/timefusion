@@ -28,7 +28,7 @@ use parking_lot::Mutex;
 use tantivy::{Index, IndexReader};
 
 use crate::tantivy::{
-    MANIFEST_SHARD_FETCHES, Manifest, ManifestRoot, ManifestShard, SCHEMA_VERSION, ShardDates,
+    ENTRY_VERSION, MANIFEST_SHARD_FETCHES, Manifest, ManifestRoot, ManifestShard, ShardDates,
     histogram::Membership,
     udf::{PredNode, TextMatchPred},
     upsert_manifest,
@@ -444,7 +444,7 @@ impl TantivySearchService {
     }
 
     async fn histogram_reader(&self, table: &str, project_id: &str, key: &str, entry: &ManifestEntry) -> Result<(Index, tantivy::Searcher)> {
-        anyhow::ensure!(entry.schema_version == SCHEMA_VERSION && entry.error.is_none(), "histogram index is not usable");
+        anyhow::ensure!(entry.is_readable() && entry.error.is_none(), "histogram index is not usable");
         anyhow::ensure!(entry.physical_ordinals() && entry.covered_files.len() == 1, "histogram requires physical single-file coverage");
         let blob = entry.index.as_deref().context("histogram index is missing")?;
         let opened = self.open_index(table, project_id, file_uuid(key), blob, entry.bundle_head).await?;
@@ -531,7 +531,7 @@ impl TantivySearchService {
         }
         let plan_started = Instant::now();
         let redundant = m.redundant_keys();
-        let current = || m.entries.iter().filter(|(key, e)| e.schema_version == SCHEMA_VERSION && !redundant.contains(*key));
+        let current = || m.entries.iter().filter(|(key, e)| e.is_readable() && !redundant.contains(*key));
         // This API evaluates joined-text predicates. Element indexes require
         // their own exact-membership query; a field name alone is not coverage.
         if current().any(|(_, e)| {
@@ -852,7 +852,7 @@ impl TantivySearchService {
             let recent: Vec<(String, String)> = m
                 .entries
                 .iter()
-                .filter(|(_, e)| e.schema_version == SCHEMA_VERSION && e.max_timestamp_micros.is_some_and(|mx| mx >= cutoff))
+                .filter(|(_, e)| e.is_readable() && e.max_timestamp_micros.is_some_and(|mx| mx >= cutoff))
                 .filter_map(|(key, e)| Some((file_uuid(key).to_string(), e.index.as_ref()?.clone())))
                 .collect();
             // Concurrent, at the same width as a query's fan-out; already-resident
@@ -1199,7 +1199,7 @@ fn prune_empty_parents(dir: &Path, root: &Path) {
 /// The reader's usability predicate: an entry it would consult for coverage.
 /// Anything this rejects cannot be evidence that a file is covered.
 fn usable_entry(e: &ManifestEntry) -> bool {
-    e.index.is_some() && e.error.is_none() && e.schema_version == SCHEMA_VERSION
+    e.is_usable()
 }
 
 /// Whether a manifest entry's `[min,max]` timestamp span could contain rows in
@@ -2400,7 +2400,7 @@ impl TantivyIndexService {
             index: Some(blob_path.to_string()),
             rows: stats.rows,
             built_at: Utc::now(),
-            schema_version: SCHEMA_VERSION,
+            schema_version: ENTRY_VERSION,
             min_timestamp_micros: stats.min_timestamp_micros,
             max_timestamp_micros: stats.max_timestamp_micros,
             error: None,
