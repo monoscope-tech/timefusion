@@ -88,3 +88,29 @@ async fn per_file_split_under_the_tantivy_prefilter_reads_each_file_once() -> an
     }
     anyhow::bail!("the tantivy prefilter never served the read, so nothing was tested")
 }
+
+/// A certified partition scans presorted, so the outer TopK becomes an ordered merge;
+/// its LIMIT used to land below the window, which then counted only the rows kept.
+#[serial_test::serial]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_counts_every_group_of_a_certified_partition_under_a_limit() -> anyhow::Result<()> {
+    let env = E2eEnvBuilder::default().without_light_optimize().start().await?;
+    let client = env.pg_client().await?;
+    let (project, day) = ("wl", DAY0);
+    for k in 0..5 {
+        insert_named(&client, project, &format!("r{k}"), "span", day + k * 60 * SEC).await?;
+    }
+    env.force_flush().await?;
+    certify_table(&env, "otel_logs_and_spans", project, day).await?;
+    let sql = format!(
+        "SELECT time_bucket('1 seconds', timestamp), count(*) OVER () FROM otel_logs_and_spans \
+         WHERE project_id = '{project}' AND timestamp >= {} AND timestamp < {} GROUP BY 1 ORDER BY 1 DESC",
+        lit(day),
+        lit(day + DAY)
+    );
+    for (suffix, rows) in [("", 5), (" LIMIT 1", 1), (" LIMIT 2 OFFSET 1", 2)] {
+        let got: Vec<i64> = client.query(&format!("{sql}{suffix}"), &[]).await?.iter().map(|r| r.get(1)).collect();
+        assert_eq!(got, vec![5; rows], "window count{suffix}");
+    }
+    Ok(())
+}
