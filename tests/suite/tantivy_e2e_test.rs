@@ -1030,9 +1030,11 @@ async fn a_deleted_index_blob_falls_back_to_a_full_scan() -> Result<()> {
     Ok(())
 }
 
-/// A pre-`tf_ngram3p` index keeps serving and is rebuilt positional by the backfill.
+/// An index in an older format keeps serving until the backfill re-tokenizes its file.
+#[test_case(|e| e.positional = false; "built before positional grams")]
+#[test_case(|e| e.fields.extend(["summary".into()]); "holding a field no longer indexed")]
 #[tokio::test(flavor = "multi_thread")]
-async fn backfill_rebuilds_an_index_built_before_positional_grams() -> Result<()> {
+async fn backfill_rebuilds_an_index_in_an_older_format(age: fn(&mut timefusion::tantivy::ManifestEntry)) -> Result<()> {
     use timefusion::{
         support::test_helpers::{json_to_batch_for, minio_test_config},
         tantivy::{load_manifest, save_manifest},
@@ -1066,18 +1068,29 @@ async fn backfill_rebuilds_an_index_built_before_positional_grams() -> Result<()
         anyhow::ensure!(tokio::time::Instant::now() < deadline, "backfill must index the sealed file");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    let seeded = || search.stats.cache_seeded.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(seeded(), 1, "a first index is installed for searches");
     let mut legacy = load_manifest(store.as_ref(), TABLE, &project).await?;
-    legacy.entries.values_mut().for_each(|e| e.positional = false);
+    legacy.entries.values_mut().for_each(age);
     save_manifest(store.as_ref(), TABLE, &project, &legacy).await?;
-    assert_eq!(current(&legacy), 0, "a pre-positional entry is stale");
+    assert_eq!(current(&legacy), 0, "an older entry is stale");
     assert!(legacy.entries.values().all(|e| e.covers_current_fields(schema)), "and still serves queries");
     db.spawn_tantivy_backfill();
     while current(&load_manifest(store.as_ref(), TABLE, &project).await?) == 0 {
-        anyhow::ensure!(tokio::time::Instant::now() < deadline, "backfill must rebuild the stale entry positional");
+        anyhow::ensure!(tokio::time::Instant::now() < deadline, "backfill must rebuild the stale entry");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    assert_eq!(seeded(), 1, "a conversion must not displace hot indexes");
     let hits = search.search_with_stats(TABLE, &project, &leaf("status_message", "ER_LOCK_DEADLOCK"), 1000, None).await?.expect("covered");
     assert_eq!(hits.hits.len(), 1);
+    // A conversion that cannot read its file leaves the index that serves it.
+    let before = format!("{:?}", load_manifest(store.as_ref(), TABLE, &project).await?.entries);
+    let indexer = db.tantivy_indexer().unwrap();
+    let missing: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let uri = legacy.entries.values().next().unwrap().covered_files[0].clone();
+    let rel = timefusion::tantivy::search::parquet_rel_of_uri(&uri).unwrap();
+    assert!(indexer.build_index_for_file_deferred(TABLE, &project, rel, &uri, missing, true).await.is_err());
+    assert_eq!(format!("{:?}", load_manifest(store.as_ref(), TABLE, &project).await?.entries), before);
     db.shutdown().await?;
     Ok(())
 }
@@ -2363,9 +2376,14 @@ async fn a_body_text_search_routes_through_the_json_index(fillers: i64, narrow: 
         (1, "hit-upper", r#"{"stage":"ready","msg":"upstream TIMEOUT","detail":"FAILED: job retry","err":{"kind":"TIMEOUT","code":504}}"#),
         (2, "hit-nested", r#"{"stage":"ready","detail":"retry failed: job","err":{"kind":"timeout"}}"#),
     ];
+    // Both hold every gram of "quagmire" within one window of a long text; only one holds the word.
+    let [long_hit, long_scattered] =
+        ["a quagmire here", "quagmi then a gmire"].map(|text| format!(r#"{{"stage":"ready","doc":"{} {text}"}}"#, "0123456789 ".repeat(300)));
+    flushed.extend([(1, "long-hit", long_hit.as_str()), (2, "long-scattered", long_scattered.as_str())]);
+    let named = flushed.len();
     flushed.extend((0..fillers).map(|i| (3 + i % 40, "", r#"{"stage":"ready","msg":"ok"}"#)));
     let ids: Vec<String> = (0..fillers).map(|i| format!("ok{i}")).collect();
-    flushed.iter_mut().skip(2).zip(&ids).for_each(|(row, id)| row.1 = id);
+    flushed.iter_mut().skip(named).zip(&ids).for_each(|(row, id)| row.1 = id);
     for db in [&on, &off] {
         db.insert_records_batch(&p, TABLE, vec![batch(&flushed)?], false, None).await?;
         flush_all(db).await?;
@@ -2382,6 +2400,7 @@ async fn a_body_text_search_routes_through_the_json_index(fillers: i64, narrow: 
     }
     for (predicate, expected, routed) in [
         ("body::text ~* 'timeout'", &["hit-buffered", "hit-upper", "hit-nested"][..], true),
+        ("body::text ~* 'quagmire'", &["long-hit"], true),
         ("(body::text ~* 'job re' OR body::text ~* 'job xx')", &["hit-buffered", "hit-upper"], true),
         ("body::text ~* 'failed: job retry'", &["hit-buffered", "hit-upper"], true),
         ("body::text ~ 'failed: job retry'", &["hit-buffered"], true),
@@ -2427,6 +2446,21 @@ async fn a_body_text_search_routes_through_the_json_index(fillers: i64, narrow: 
         assert_eq!(counter_value(PREFILTER_USED), before + u64::from(routed), "{predicate}: routed must be {routed}");
         assert_eq!(ids, expected, "{predicate}");
         assert_eq!(ids, ordered_ids(&ctx_off, &sql).await?);
+    }
+
+    let candidates = on.tantivy_search().unwrap().search_detailed(TABLE, &p, &leaf("body", "quagmire"), 100, None, true).await?;
+    assert!(candidates.is_ok_and(|r| r.hits.len() == 2), "the index must offer the scattered text too, or nothing here tests its rejection");
+    for select in ["count(*)", "time_bucket('1 hour', timestamp), count(*)"] {
+        let grouped = if select.starts_with("time") { "GROUP BY 1" } else { "" };
+        let sql = format!(
+            "SELECT {select} FROM {TABLE} WHERE project_id='{p}' AND timestamp BETWEEN to_timestamp_micros({}) AND to_timestamp_micros({now}) AND body::text ~* 'quagmire' {grouped}",
+            now - 3 * 3_600_000_000
+        );
+        let before = counter_value(PREFILTER_USED);
+        let rows = ctx.sql(&sql).await?.collect().await?;
+        assert_eq!(counter_value(PREFILTER_USED), before + 1, "{select}");
+        let counts = rows.iter().flat_map(|b| b.column(b.num_columns() - 1).as_primitive::<arrow::datatypes::Int64Type>().values().to_vec());
+        assert_eq!(counts.sum::<i64>(), 1, "{select}");
     }
 
     for mins in [5, 10, 15, 59, 60] {

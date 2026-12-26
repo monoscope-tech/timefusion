@@ -1327,10 +1327,14 @@ impl ManifestEntry {
     }
 
     pub fn covers_current_elements(&self, table: &TableSchema) -> bool {
-        self.covers_current_fields(table) && (self.positional || !has_positional_fields(table))
+        self.covers_current_fields(table) && self.current_format(table)
     }
-    /// [`Self::covers_current_elements`] short of positional grams: such an entry serves queries
-    /// and only awaits a rebuild.
+    /// Built positional, and without fields the table has stopped indexing: those only cost space.
+    fn current_format(&self, table: &TableSchema) -> bool {
+        (self.positional || !has_positional_fields(table)) && self.fields.iter().all(|name| indexed_fields(table).any(|(fd, _)| fd.name == *name))
+    }
+    /// [`Self::covers_current_elements`] in any format: such an entry serves queries and only
+    /// awaits a rebuild.
     pub fn covers_current_fields(&self, table: &TableSchema) -> bool {
         (self.element_fields.is_empty() || (self.physical_ordinals() && self.covered_files.len() == 1)) && self.holds_current_fields(table)
     }
@@ -1339,9 +1343,9 @@ impl ManifestEntry {
             && self.element_fields == element_field_names(&table.fields)
             && indexed_fields(table).all(|(fd, cfg)| self.fields.contains(&fd.name) || fd.name == TS_FIELD || fd.name == ID_FIELD || aliases_id_field(fd, cfg))
     }
-    /// Can seed a remap merge: the table's current fields, docs locatable in its key's file.
+    /// Can seed a remap merge: docs locatable in its key's file, in a format worth copying.
     pub fn remap_source(&self, table: &TableSchema) -> bool {
-        (self.key_ordinals || self.physical_ordinals()) && (self.positional || !has_positional_fields(table)) && self.holds_current_fields(table)
+        (self.key_ordinals || self.physical_ordinals()) && self.current_format(table) && self.holds_current_fields(table)
     }
     /// Entry recorded when the index build itself failed: no index, no rows,
     /// but the covered files are still tracked so GC can reap it later.

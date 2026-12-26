@@ -489,6 +489,7 @@ impl Database {
                 .map(|s| s.log_data().iter().filter(|f| f.modification_time() < stable_before).map(|f| f.path().into_owned()).collect())
                 .unwrap_or_default();
             let mut queues = Vec::with_capacity(by_pid.len());
+            let mut converting: HashSet<String> = HashSet::new();
             // `skip_today` keeps the backfill from racing the hot-tail packer, which rewrites
             // today's files and would void the index. Only base tables are hot-packed.
             let hot_packed = crate::schema::registry().get(table_name).is_some_and(|s| !s.fields.iter().any(|f| f.name == "rollup_generation"));
@@ -514,6 +515,7 @@ impl Database {
                 let mut rebuilds = stale.remove(&pid).unwrap_or_default();
                 skipped_today = skipped_today.saturating_add(drop_hot_partition(&mut rebuilds, skip_today.as_deref(), converged));
                 sort_backfill_uris_newest_first(&mut rebuilds);
+                converting.extend(rebuilds.iter().cloned());
                 uris.extend(rebuilds);
                 let queue = uris.into_iter().filter_map(|uri| Some((parquet_rel_of_uri(&uri)?.to_string(), uri))).collect::<VecDeque<_>>();
                 queues.push((pid, queue));
@@ -537,9 +539,15 @@ impl Database {
             // per-project lock, so publishing per build would pay that cost per file.
             let mut pending: HashMap<String, Vec<(String, crate::tantivy::ManifestEntry)>> = HashMap::new();
             let mut pending_since: HashMap<String, std::time::Instant> = HashMap::new();
+            let pass_ends = std::time::Instant::now() + std::time::Duration::from_secs(self.config.tantivy.timefusion_tantivy_backfill_interval_secs.max(60));
             let mut jobs = futures::stream::iter(work.into_iter().map(|(pid, rel, uri)| {
+                let converting = converting.contains(&uri);
                 let (svc, store, table) = (svc.clone(), delta_store.clone(), table_owned.clone());
                 async move {
+                    // Only a new pass finds files that have since lost coverage; a stale index can wait.
+                    if converting && std::time::Instant::now() > pass_ends {
+                        return None;
+                    }
                     // The plan is minutes old by the time a job starts.
                     let _claim = svc.claim(&uri)?;
                     if svc.covers_current(&table, &pid, &rel, &uri).await {
@@ -553,7 +561,7 @@ impl Database {
                             if let Err(error) = result {
                                 debug!(table, project_id = %pid, %error, event = "tantivy_remap_merge_failed");
                             }
-                            svc.build_index_for_file_deferred(&table, &pid, &rel, &uri, store).await
+                            svc.build_index_for_file_deferred(&table, &pid, &rel, &uri, store, converting).await
                         }
                     };
                     Some((pid.clone(), built))

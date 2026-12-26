@@ -2033,11 +2033,9 @@ mod reader_tests {
         assert_eq!(hits("body"), hits("legacy"), "{query}");
     }
 
-    fn body_index(texts: &[String]) -> (Index, Field) {
+    fn body_index(tokenizer: &str, texts: &[String]) -> (Index, Field) {
         let mut schema = tantivy::schema::Schema::builder();
-        let indexing = tantivy::schema::TextFieldIndexing::default()
-            .set_tokenizer(crate::tantivy::NGRAM3W_TOKENIZER)
-            .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+        let indexing = tantivy::schema::TextFieldIndexing::default().set_tokenizer(tokenizer).set_index_option(IndexRecordOption::WithFreqsAndPositions);
         let body = schema.add_text_field("body", tantivy::schema::TextOptions::default().set_indexing_options(indexing));
         let index = Index::create_in_ram(schema.build());
         crate::tantivy::register_tokenizers(&index);
@@ -2050,7 +2048,9 @@ mod reader_tests {
     }
 
     fn body_hits(index: &Index, body: Field, literal: &str) -> usize {
-        let query = analyzed_conjunction_query(index, body, crate::tantivy::NGRAM3W_TOKENIZER, literal, true, true).expect("query");
+        let FieldType::Str(options) = index.schema().get_field_entry(body).field_type().clone() else { panic!("text field") };
+        let tokenizer = options.get_indexing_options().expect("indexed").tokenizer().to_owned();
+        let query = analyzed_conjunction_query(index, body, &tokenizer, literal, true, true).expect("query");
         index.reader().expect("reader").searcher().search(&*query, &tantivy::collector::Count).expect("search")
     }
 
@@ -2062,8 +2062,10 @@ mod reader_tests {
             let chars: Vec<char> = text.chars().collect();
             let start = at.index(chars.len() - 2);
             let literal: String = chars[start..(start + len).min(chars.len())].iter().collect();
-            let (index, body) = body_index(&[text]);
-            prop_assert_eq!(body_hits(&index, body, &literal), 1);
+            for tokenizer in [crate::tantivy::NGRAM3W_TOKENIZER, crate::tantivy::NGRAM3P_TOKENIZER] {
+                let (index, body) = body_index(tokenizer, std::slice::from_ref(&text));
+                prop_assert_eq!(body_hits(&index, body, &literal), 1, "{}", tokenizer);
+            }
         }
     }
 
@@ -2072,7 +2074,7 @@ mod reader_tests {
     #[test]
     fn windowed_grams_reject_scattered_ones() {
         let apart = |filler: usize| format!("deadlo {} lock", "x".repeat(filler));
-        let (index, body) = body_index(&[apart(5), apart(4000), format!("{}deadlock", "x".repeat(4000))]);
+        let (index, body) = body_index(crate::tantivy::NGRAM3W_TOKENIZER, &[apart(5), apart(4000), format!("{}deadlock", "x".repeat(4000))]);
         assert_eq!(body_hits(&index, body, "deadlock"), 1);
         assert_eq!(body_hits(&index, body, "lock"), 3);
     }
@@ -2181,6 +2183,17 @@ pub struct TantivyIndexService {
     scratch_root: PathBuf,
     /// Files some task is producing an index for.
     claimed: DashSet<String>,
+}
+
+/// How a built index reaches the manifest and the reader.
+#[derive(Clone, Copy, PartialEq)]
+enum Publish {
+    Now,
+    /// The caller commits the returned entry.
+    Batched,
+    /// `Batched`, replacing an index that still serves: a failed build keeps the old one, and the
+    /// new one stays out of the reader's disk cache, where a backlog of old files would evict hot ones.
+    Conversion,
 }
 
 /// Exclusive right to index one file, released on drop.
@@ -2314,7 +2327,7 @@ impl TantivyIndexService {
         })
         .await
         .context("join build")?;
-        self.publish_built_index(table_name, project_id, &key, blob_path, added_files, ordinals, pack_result, false).await.map(|_| ())
+        self.publish_built_index(table_name, project_id, &key, blob_path, added_files, ordinals, pack_result, Publish::Now).await.map(|_| ())
     }
 
     /// Build & publish an index for a single already-committed parquet file,
@@ -2326,7 +2339,7 @@ impl TantivyIndexService {
     pub async fn build_index_for_file(
         &self, table_name: &str, project_id: &str, parquet_rel: &str, parquet_uri: &str, delta_store: Arc<dyn ObjectStore>,
     ) -> Result<()> {
-        self.build_index_for_file_inner(table_name, project_id, parquet_rel, parquet_uri, delta_store, false).await.map(|_| ())
+        self.build_index_for_file_inner(table_name, project_id, parquet_rel, parquet_uri, delta_store, Publish::Now).await.map(|_| ())
     }
 
     /// As `build_index_for_file`, but returns the manifest entry INSTEAD of
@@ -2337,30 +2350,33 @@ impl TantivyIndexService {
     /// crash before the batch commit leaves an orphan blob and an uncovered
     /// file that the next (idempotent) pass rebuilds, so keep batches bounded.
     pub async fn build_index_for_file_deferred(
-        &self, table_name: &str, project_id: &str, parquet_rel: &str, parquet_uri: &str, delta_store: Arc<dyn ObjectStore>,
+        &self, table_name: &str, project_id: &str, parquet_rel: &str, parquet_uri: &str, delta_store: Arc<dyn ObjectStore>, converting: bool,
     ) -> Result<(String, ManifestEntry)> {
-        self.build_index_for_file_inner(table_name, project_id, parquet_rel, parquet_uri, delta_store, true).await
+        let publish = if converting { Publish::Conversion } else { Publish::Batched };
+        self.build_index_for_file_inner(table_name, project_id, parquet_rel, parquet_uri, delta_store, publish).await
     }
 
     async fn build_index_for_file_inner(
-        &self, table_name: &str, project_id: &str, parquet_rel: &str, parquet_uri: &str, delta_store: Arc<dyn ObjectStore>, defer: bool,
+        &self, table_name: &str, project_id: &str, parquet_rel: &str, parquet_uri: &str, delta_store: Arc<dyn ObjectStore>, publish: Publish,
     ) -> Result<(String, ManifestEntry)> {
         let path = super::index_path_for_parquet(table_name, parquet_rel);
         let table = crate::schema::get_schema(table_name).with_context(|| format!("schema not found for {table_name}"))?;
         let result = super::build_parquet_and_pack(delta_store, parquet_rel, table, self.pack(), MergeMode::Now, &self.scratch_root).await;
-        self.publish_built_index(table_name, project_id, parquet_rel, path, vec![parquet_uri.to_string()], Ordinality::Physical, result, defer).await
+        self.publish_built_index(table_name, project_id, parquet_rel, path, vec![parquet_uri.to_string()], Ordinality::Physical, result, publish).await
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn publish_built_index(
         &self, table_name: &str, project_id: &str, manifest_key: &str, blob_path: object_store::path::Path, covered_files: Vec<String>, ordinals: Ordinality,
-        result: Result<(bytes::Bytes, crate::tantivy::IndexBuildStats)>, defer: bool,
+        result: Result<(bytes::Bytes, crate::tantivy::IndexBuildStats)>, publish: Publish,
     ) -> Result<(String, ManifestEntry)> {
         let (blob, stats) = match result {
             Ok(v) => v,
             Err(e) => {
-                let entry = ManifestEntry::failed(format!("build failed: {e}"), covered_files);
-                let _ = upsert_manifest(self.object_store.as_ref(), table_name, project_id, manifest_key, entry).await;
+                if publish != Publish::Conversion {
+                    let entry = ManifestEntry::failed(format!("build failed: {e}"), covered_files);
+                    let _ = upsert_manifest(self.object_store.as_ref(), table_name, project_id, manifest_key, entry).await;
+                }
                 warn!("tantivy build failed for {project_id}/{table_name}: {e}");
                 return Err(e);
             }
@@ -2373,7 +2389,9 @@ impl TantivyIndexService {
         let blob_path = super::generation_blob_path(&blob_path, uuid::Uuid::new_v4());
         super::upload(self.object_store.as_ref(), &blob_path, blob.clone()).await?;
         let bundle_head = super::hotcache::is_bundle(&blob).then(|| super::hotcache::head_len(&blob)).transpose()?;
-        self.seed_reader_cache(table_name, project_id, manifest_key, blob_path.as_ref(), blob).await;
+        if publish != Publish::Conversion {
+            self.seed_reader_cache(table_name, project_id, manifest_key, blob_path.as_ref(), blob).await;
+        }
         let entry = ManifestEntry {
             element_fields: stats.element_fields,
             fields: stats.fields,
@@ -2391,7 +2409,7 @@ impl TantivyIndexService {
             bundle_head,
             positional: true,
         };
-        if !defer {
+        if publish == Publish::Now {
             upsert_manifest(self.object_store.as_ref(), table_name, project_id, manifest_key, entry.clone()).await?;
         }
         // Our own write must never wait out the manifest TTL. Applied for a
@@ -2583,8 +2601,17 @@ impl TantivyIndexService {
         .await
         .context("join tantivy merge")??;
         let rel = rel_of(first_added);
-        self.publish_built_index(table, project_id, &rel, super::index_path_for_parquet(table, &rel), added.to_vec(), Ordinality::Unknown, Ok(merged), false)
-            .await?;
+        self.publish_built_index(
+            table,
+            project_id,
+            &rel,
+            super::index_path_for_parquet(table, &rel),
+            added.to_vec(),
+            Ordinality::Unknown,
+            Ok(merged),
+            Publish::Now,
+        )
+        .await?;
         metrics::counter!(crate::database::scan_metric_names::TANTIVY_MERGED_FORWARD).increment(added.len() as u64);
         info!(table, project_id, merged = carried.len(), rows, output_rows, event = "tantivy_merged_forward");
         Ok(true)
@@ -2728,7 +2755,19 @@ impl TantivyIndexService {
             };
             let rel = rel_of(uri);
             let path = super::index_path_for_parquet(table, &rel);
-            published.push(self.publish_built_index(table, project_id, &rel, path, vec![uri.clone()], Ordinality::Remapped, Ok((blob, stats)), defer).await?);
+            published.push(
+                self.publish_built_index(
+                    table,
+                    project_id,
+                    &rel,
+                    path,
+                    vec![uri.clone()],
+                    Ordinality::Remapped,
+                    Ok((blob, stats)),
+                    if defer { Publish::Batched } else { Publish::Now },
+                )
+                .await?,
+            );
         }
         metrics::counter!(crate::database::scan_metric_names::TANTIVY_MERGED_FORWARD).increment(added.len() as u64);
         info!(table, project_id, sources = sources.len(), outputs = added.len(), rows, event = "tantivy_remap_merged");
