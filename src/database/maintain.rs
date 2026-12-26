@@ -10516,11 +10516,11 @@ impl Database {
         Ok(self.vacuum_table("", table_name, &table_ref, retention).await)
     }
 
-    /// Drop one project's `date=` partitions older than `days` from every unified table,
+    /// Drop one project's `date=` partitions older than `days` from `source` and the rollups built from it,
     /// returning `(table, files, bytes)`. Whole files leave in one Remove-only commit per
     /// table: nothing is scanned or rewritten, and VACUUM and the index GC reclaim the bytes.
     /// Which projects expire is the caller's policy; a project on its own bucket is refused.
-    pub async fn expire_project(&self, project_id: &str, days: u16, dry_run: bool) -> Result<Vec<(String, usize, i64)>> {
+    pub async fn expire_project(&self, project_id: &str, source: &str, days: u16, dry_run: bool) -> Result<Vec<(String, usize, i64)>> {
         use deltalake::{
             kernel::{Action, transaction::TableReference},
             protocol::{DeltaOperation, SaveMode},
@@ -10531,9 +10531,11 @@ impl Database {
             !self.storage_configs.read().await.keys().any(|(owner, _)| owner == project_id),
             "project {project_id} keeps its data in its own bucket"
         );
+        anyhow::ensure!(get_schema(source).is_some() && !is_rollup_tier(source), "'{source}' is not a source table");
+        let covered = |name: &str| name.strip_prefix(source).is_some_and(|rest| rest.is_empty() || rest.starts_with("_rollup_"));
         let cutoff = (crate::support::today_utc() - chrono::Duration::days(days.into())).to_string();
         let mut expired = Vec::new();
-        for (_, name, table_ref) in self.all_tables().await.into_iter().filter(|(owner, ..)| owner.is_empty()) {
+        for (_, name, table_ref) in self.all_tables().await.into_iter().filter(|(owner, name, _)| owner.is_empty() && covered(name)) {
             let Some(schema) = get_schema(&name).filter(|s| ["project_id", "date"].iter().all(|key| s.partitions.iter().any(|p| p == key))) else { continue };
             let commit_lock = self.commit_lock(project_id, &name).await;
             let guard = commit_lock.lock().await;

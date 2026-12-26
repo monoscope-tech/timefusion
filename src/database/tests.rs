@@ -12740,6 +12740,7 @@ async fn vacuum_reloads_a_snapshot_whose_checkpoint_was_cleaned_up() -> Result<(
 async fn expiring_a_project_drops_only_its_old_days() -> Result<()> {
     use crate::maintenance_coordinator::Operation;
     const TIER: &str = "otel_logs_and_spans_rollup_routes_30m";
+    const SPANS: &str = "otel_logs_and_spans";
     let db = Database::with_config(rollup_backfill_config("expire-project", 60)).await?;
     db.cancel_maintenance();
     let (leaves, stays) = (format!("leaves_{}", uuid::Uuid::new_v4().simple()), format!("stays_{}", uuid::Uuid::new_v4().simple()));
@@ -12763,15 +12764,17 @@ async fn expiring_a_project_drops_only_its_old_days() -> Result<()> {
     db.reconcile_maintenance_task_cursors().await?;
     let queued = db.journal().tasks().count();
 
-    assert!(db.expire_project(&leaves, 29, false).await.is_err(), "inside the promised 30 days");
-    let planned = db.expire_project(&leaves, 31, true).await?;
+    assert!(db.expire_project(&leaves, SPANS, 29, false).await.is_err(), "inside the promised 30 days");
+    assert!(db.expire_project(&leaves, "otel_logs", 31, false).await.is_err(), "an unknown table is not an empty one");
+    assert!(db.expire_project(&leaves, "otel_metrics", 31, false).await?.is_empty(), "another source's expiry leaves spans alone");
+    let planned = db.expire_project(&leaves, SPANS, 31, true).await?;
     assert_eq!(days(&leaves, "otel_logs_and_spans").await?, named(&[40, 31, 2]), "a dry run deletes nothing");
-    assert_eq!(db.expire_project(&leaves, 31, false).await?, planned, "the dry run reports what the real run removes");
+    assert_eq!(db.expire_project(&leaves, SPANS, 31, false).await?, planned, "the source and its rollups, as the dry run planned");
     for table in ["otel_logs_and_spans", TIER] {
         assert_eq!(days(&leaves, table).await?, named(&[31, 2]), "{table}");
         assert_eq!(days(&stays, table).await?, named(&[40]), "{table}: another project's history is untouched");
     }
-    assert!(db.expire_project(&leaves, 31, false).await?.is_empty(), "nothing is left past the cutoff");
+    assert!(db.expire_project(&leaves, SPANS, 31, false).await?.is_empty(), "nothing is left past the cutoff");
     db.reconcile_maintenance_task_cursors().await?;
     assert_eq!(db.journal().tasks().count(), queued, "expired days must not be queued for a rebuild");
     Ok(())
