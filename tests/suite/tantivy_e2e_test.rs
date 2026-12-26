@@ -1032,7 +1032,7 @@ async fn a_deleted_index_blob_falls_back_to_a_full_scan() -> Result<()> {
 
 /// An index in an older format keeps serving until the backfill re-tokenizes its file.
 #[test_case(|e| e.positional = false; "built before positional grams")]
-#[test_case(|e| drop(e.fields.insert("summary".into())); "holding a field no longer indexed")]
+#[test_case(|e| e.fields.extend(["summary".into()]); "holding a field no longer indexed")]
 #[tokio::test(flavor = "multi_thread")]
 async fn backfill_rebuilds_an_index_in_an_older_format(age: fn(&mut timefusion::tantivy::ManifestEntry)) -> Result<()> {
     use timefusion::{

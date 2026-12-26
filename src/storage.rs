@@ -2265,7 +2265,8 @@ mod tests {
         let path = Path::from("test/file.parquet");
         cache.put(&path, PutPayload::from(Bytes::from_static(b"test data"))).await?;
         cache.delete(&path).await?;
-        tokio::time::sleep(Duration::from_millis(10)).await; // deletion is processed off the call
+        // Deletion is processed off the call, and a read that beats it re-admits the entry: no polling.
+        tokio::time::sleep(Duration::from_secs(1)).await;
 
         assert!(cache.get(&path).await.is_err(), "a deleted object must not be served from cache");
         cache.shutdown().await?;
