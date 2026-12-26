@@ -71,8 +71,27 @@ pub(crate) fn ensure_count(count: usize, elem_size: usize, buf: &BytesMut) -> Pg
     }
 }
 
-/// Check if message_length matches and move the cursor to right position then
-/// call the `decode_fn` for the body
+/// Ensure the buffer holds at least `size` more bytes, so a following
+/// fixed-width read or slice cannot panic on a truncated message body.
+///
+/// While `codec::decode_packet` validates that the whole packet is buffered,
+/// a packet can still declare a body that is too short for the fields the
+/// message type requires. Those malformed bodies must surface as
+/// [`PgWireError::TruncatedMessage`] rather than a panic.
+pub(crate) fn ensure_remaining(buf: &BytesMut, size: usize) -> PgWireResult<()> {
+    if buf.remaining() >= size {
+        Ok(())
+    } else {
+        Err(PgWireError::TruncatedMessage(size, buf.remaining()))
+    }
+}
+
+/// Wait for a complete frame, then decode only its body.
+///
+/// The body is split from the receive buffer before calling `decode_fn`, so
+/// reads and bounds checks cannot include bytes from subsequent frames. The
+/// entire frame is consumed even if decoding fails or leaves body bytes unread;
+/// incomplete frames and invalid headers leave the receive buffer unchanged.
 pub(crate) fn decode_packet<T, F>(
     buf: &mut BytesMut,
     offset: usize,
@@ -83,14 +102,10 @@ where
     F: Fn(&mut BytesMut, usize) -> PgWireResult<T>,
 {
     if let Some(msg_len) = get_length(buf, offset) {
-        // The length field counts its own 4 bytes, so any real message is >= 4. A smaller
-        // declared length makes the body decoders underflow `msg_len - 4` (a usize wrap) and
-        // panic the connection task on `split_to`. Reject it as invalid input instead.
+        // Every framed message includes the four-byte length field. Reject an
+        // invalid length before advancing the buffer or decoding its body.
         if msg_len < 4 {
-            return Err(PgWireError::IoError(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("message length {msg_len} is below the 4-byte minimum"),
-            )));
+            return Err(PgWireError::InvalidMessageLength(msg_len));
         }
         if msg_len > max_size {
             return Err(PgWireError::MessageTooLarge(max_size, msg_len));
@@ -98,7 +113,8 @@ where
 
         if buf.remaining() >= msg_len + offset {
             buf.advance(offset + 4);
-            return decode_fn(buf, msg_len).map(|r| Some(r));
+            let mut body = buf.split_to(msg_len - 4);
+            return decode_fn(&mut body, msg_len).map(Some);
         }
     }
 

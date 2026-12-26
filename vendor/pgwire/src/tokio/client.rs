@@ -474,10 +474,17 @@ async fn connect_socket(
 ) -> PgWireClientResult<Framed<ClientSocket, PgWireMessageClientCodec>> {
     let mut socket = match get_addr(config)? {
         PgSocketAddr::Ip(socket_addr) => {
-            ClientSocket::Plain(TcpStream::connect(socket_addr).await?)
+            let stream = TcpStream::connect(socket_addr).await?;
+            // Disable Nagle: protocol messages are small and latency-sensitive;
+            // with Nagle enabled, pipelined messages (Parse/Bind/Execute/...)
+            // stall behind delayed ACKs of the previous message.
+            stream.set_nodelay(true)?;
+            ClientSocket::Plain(stream)
         }
         PgSocketAddr::Host(socket_addr) => {
-            ClientSocket::Plain(TcpStream::connect(socket_addr).await?)
+            let stream = TcpStream::connect(socket_addr).await?;
+            stream.set_nodelay(true)?;
+            ClientSocket::Plain(stream)
         }
         #[cfg(unix)]
         PgSocketAddr::Unix(socket_addr) => {
@@ -532,7 +539,7 @@ mod tests {
     use crate::api::results::{Response, Tag};
     use crate::api::store::PortalStore;
     use crate::api::{ClientInfo as ServerClientInfo, ClientPortalStore};
-    use crate::error::{ErrorInfo, PgWireResult};
+    use crate::error::{ErrorInfo, PgWireResult, SEVERITY_ERROR};
     use crate::messages::ProtocolVersion;
     use crate::messages::response::TransactionStatus;
     use crate::messages::startup::SecretKey;
@@ -565,7 +572,7 @@ mod tests {
                 "BEGIN" => Ok(vec![Response::TransactionStart(Tag::new("BEGIN"))]),
                 "COMMIT" | "ROLLBACK" => Ok(vec![Response::TransactionEnd(Tag::new("COMMIT"))]),
                 "FAIL" => Ok(vec![Response::Error(Box::new(ErrorInfo::new(
-                    "ERROR".to_owned(),
+                    SEVERITY_ERROR.to_owned(),
                     "XX000".to_owned(),
                     "boom".to_owned(),
                 )))]),

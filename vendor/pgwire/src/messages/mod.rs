@@ -152,8 +152,10 @@ pub trait Message: Sized {
     /// Default implementation for decoding message.
     ///
     /// Message type and length are decoded in this implementation and it calls
-    /// `decode_body` for remaining parts. Return `None` if the packet is not
-    /// complete for parsing.
+    /// `decode_body` with only the current frame's body, never subsequent
+    /// buffered frames. A complete frame is consumed even if body decoding
+    /// fails or leaves bytes unread. Return `None` without consuming any bytes
+    /// if the packet is not complete for parsing.
     fn decode(buf: &mut BytesMut, ctx: &DecodeContext) -> PgWireResult<Option<Self>> {
         let offset = Self::message_type().is_some().into();
 
@@ -551,6 +553,7 @@ impl PgWireBackendMessage {
 
 #[cfg(test)]
 mod test {
+    use crate::error::{SEVERITY_ERROR, SEVERITY_NOTICE};
     use crate::messages::DecodeContext;
 
     use super::cancel::CancelRequest;
@@ -697,7 +700,7 @@ mod test {
         ctx.awaiting_frontend_startup = false;
 
         let mut error = ErrorResponse::default();
-        error.fields.push((b'R', "ERROR".to_owned()));
+        error.fields.push((b'R', SEVERITY_ERROR.to_owned()));
         error.fields.push((b'K', "cli".to_owned()));
 
         roundtrip!(error, ErrorResponse, &ctx);
@@ -710,7 +713,7 @@ mod test {
         ctx.awaiting_frontend_startup = false;
 
         let mut error = NoticeResponse::default();
-        error.fields.push((b'R', "NOTICE".to_owned()));
+        error.fields.push((b'R', SEVERITY_NOTICE.to_owned()));
         error.fields.push((b'K', "cli".to_owned()));
 
         roundtrip!(error, NoticeResponse, &ctx);

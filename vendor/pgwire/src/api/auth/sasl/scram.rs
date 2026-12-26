@@ -11,13 +11,16 @@ use base64::engine::general_purpose::STANDARD;
 use x509_certificate::SignatureAlgorithm;
 use x509_certificate::certificate::CapturedX509Certificate;
 
+use super::SaslMechanismFactory;
 use crate::api::ClientInfo;
+use crate::api::auth::mechanism::{AuthMechanism, AuthMechanismFactory, AuthState};
 /// Re-exports client-side SCRAM authentication types.
 #[cfg(feature = "client-api")]
 pub use crate::api::auth::sasl::scram::client::*;
 use crate::api::auth::{AuthSource, LoginInfo, Password};
 use crate::error::{PgWireError, PgWireResult};
 use crate::messages::startup::{Authentication, PasswordMessageFamily};
+use async_trait::async_trait;
 
 use super::SASLState;
 
@@ -29,20 +32,108 @@ use ring::{digest, hmac, pbkdf2};
 /// Default SCRAM iteration count.
 pub const SCRAM_ITERATIONS: usize = 4096;
 
-/// SCRAM authentication configuration and state.
-#[derive(Debug)]
-pub struct ScramAuth {
-    auth_db: Arc<dyn AuthSource>,
-    authenticator: ScramServerAuth,
+/// SCRAM credential material used to authenticate a client.
+///
+/// Servers that know (or can compute) the client's salted password use
+/// [`ScramSecret::SaltedPassword`]. Servers that only store a
+/// postgres-style verifier
+/// (`SCRAM-SHA-256$<iterations>:<salt>:<stored_key>:<server_key>`) use
+/// [`ScramSecret::Verifier`] and never need access to password material.
+pub enum ScramSecret {
+    /// The salted password `Hi(password, salt, iterations)` and its salt.
+    SaltedPassword {
+        /// salt used to derive the salted password
+        salt: Vec<u8>,
+        /// salted password
+        salted_password: Vec<u8>,
+    },
+    /// Postgres-style verifier: salt, iterations, stored key and server key.
+    ///
+    /// The client proof is verified against `stored_key` and the server
+    /// signature is computed from `server_key`, so the salted password never
+    /// has to be present on the server.
+    Verifier {
+        /// salt used to derive the verifier
+        salt: Vec<u8>,
+        /// iteration count used to derive the verifier
+        iterations: usize,
+        /// `SHA256(ClientKey)`
+        stored_key: Vec<u8>,
+        /// `HMAC(SaltedPassword, "Server Key")`
+        server_key: Vec<u8>,
+    },
 }
 
-impl ScramAuth {
+impl fmt::Debug for ScramSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // never render key material; salt and iterations are not secret
+        // (they are transmitted in the clear in the SCRAM exchange)
+        match self {
+            ScramSecret::SaltedPassword { salt, .. } => f
+                .debug_struct("SaltedPassword")
+                .field("salt", salt)
+                .field("salted_password", &"<REDACTED>")
+                .finish(),
+            ScramSecret::Verifier {
+                salt, iterations, ..
+            } => f
+                .debug_struct("Verifier")
+                .field("salt", salt)
+                .field("iterations", iterations)
+                .field("stored_key", &"<REDACTED>")
+                .field("server_key", &"<REDACTED>")
+                .finish(),
+        }
+    }
+}
+
+impl ScramSecret {
+    /// Derives a [`ScramSecret::Verifier`] from a salted password.
+    pub fn verifier_from_salted_password(
+        salt: Vec<u8>,
+        salted_password: Vec<u8>,
+        iterations: usize,
+    ) -> Self {
+        let client_key = hmac(&salted_password, b"Client Key");
+        let stored_key = h(&client_key);
+        let server_key = hmac(&salted_password, b"Server Key");
+        Self::Verifier {
+            salt,
+            iterations,
+            stored_key,
+            server_key,
+        }
+    }
+}
+
+/// SCRAM authentication configuration and state.
+#[derive(Debug)]
+pub struct ScramAuth<I = ()> {
+    auth_db: Arc<dyn AuthSource<I>>,
+    authenticator: ScramServerAuth,
+    supported_mechanisms: Vec<String>,
+}
+
+impl<I> Clone for ScramAuth<I> {
+    fn clone(&self) -> Self {
+        Self {
+            auth_db: self.auth_db.clone(),
+            authenticator: self.authenticator.clone(),
+            supported_mechanisms: self.supported_mechanisms.clone(),
+        }
+    }
+}
+
+impl<I> ScramAuth<I> {
     /// Creates a new SCRAM auth instance.
-    pub fn new(auth_db: Arc<dyn AuthSource>) -> ScramAuth {
-        ScramAuth {
+    pub fn new(auth_db: Arc<dyn AuthSource<I>>) -> ScramAuth<I> {
+        let mut auth = ScramAuth {
             auth_db,
             authenticator: ScramServerAuth::new(),
-        }
+            supported_mechanisms: vec![],
+        };
+        auth.rebuild_supported_mechanisms();
+        auth
     }
 
     /// enable channel binding (SCRAM-SHA-256-PLUS) by configuring server
@@ -51,7 +142,9 @@ impl ScramAuth {
     /// Original pem data is required here. We will decode pem and use the first
     /// certificate as server certificate.
     pub fn configure_certificate(&mut self, certs_pem: &[u8]) -> PgWireResult<()> {
-        self.authenticator.configure_certificate(certs_pem)
+        self.authenticator.configure_certificate(certs_pem)?;
+        self.rebuild_supported_mechanisms();
+        Ok(())
     }
 
     /// Set password hash iteration count, according to SCRAM RFC, a minimal of
@@ -69,6 +162,86 @@ impl ScramAuth {
     /// Returns `true` if channel binding is configured.
     pub fn supports_channel_binding(&self) -> bool {
         self.authenticator.server_cert_sig.is_some()
+    }
+
+    fn rebuild_supported_mechanisms(&mut self) {
+        let mut mechanisms = vec![super::SCRAM_SHA_256_METHOD.to_owned()];
+        if self.supports_channel_binding() {
+            mechanisms.push(super::SCRAM_SHA_256_PLUS_METHOD.to_owned());
+        }
+        self.supported_mechanisms = mechanisms;
+    }
+}
+
+/// Per-connection SCRAM state machine created by [`ScramAuth`].
+struct ScramMechanism<I> {
+    auth: ScramAuth<I>,
+    state: SASLState,
+    identity: Option<I>,
+}
+
+#[async_trait]
+impl<I> AuthMechanism<I> for ScramMechanism<I>
+where
+    I: Send + 'static,
+{
+    async fn begin(
+        &mut self,
+        _client: &(dyn ClientInfo + Send + Sync),
+    ) -> PgWireResult<AuthState<I>> {
+        Ok(AuthState::InProgress(Authentication::SASL(
+            self.auth.sasl_mechanism_names(),
+        )))
+    }
+
+    async fn next(
+        &mut self,
+        client: &(dyn ClientInfo + Send + Sync),
+        message: PasswordMessageFamily,
+    ) -> PgWireResult<AuthState<I>> {
+        let (response, new_state, identity) = self
+            .auth
+            .process_scram_message(client, message, &self.state)
+            .await?;
+        self.state = new_state;
+        if let Some(identity) = identity {
+            self.identity = Some(identity);
+        }
+
+        match response {
+            Authentication::SASLContinue(_) => Ok(AuthState::InProgress(response)),
+            Authentication::SASLFinal(_) => Ok(AuthState::Ok {
+                final_message: Some(response),
+                identity: self.identity.take(),
+            }),
+            _ => Err(PgWireError::InvalidSASLState),
+        }
+    }
+}
+
+impl<I> AuthMechanismFactory<I> for ScramAuth<I>
+where
+    I: Send + 'static,
+{
+    fn create(&self) -> Box<dyn AuthMechanism<I>> {
+        Box::new(ScramMechanism {
+            auth: self.clone(),
+            state: SASLState::ScramClientFirstReceived,
+            identity: None,
+        })
+    }
+}
+
+impl<I> SaslMechanismFactory<I> for ScramAuth<I>
+where
+    I: Send + 'static,
+{
+    fn sasl_mechanism_names(&self) -> Vec<String> {
+        let mut mechanisms = vec![super::SCRAM_SHA_256_METHOD.to_owned()];
+        if self.supports_channel_binding() {
+            mechanisms.push(super::SCRAM_SHA_256_PLUS_METHOD.to_owned());
+        }
+        mechanisms
     }
 }
 
@@ -94,35 +267,52 @@ pub fn random_nonce() -> String {
     STANDARD.encode(rand::random::<[u8; 18]>())
 }
 
-impl ScramAuth {
-    /// Process incoming message and return response, new state
+impl<I> ScramAuth<I>
+where
+    I: Send + 'static,
+{
+    /// Process incoming message and return the response, the new state
+    /// and, on the client-first message, the identity resolved alongside
+    /// the SCRAM credential.
     pub async fn process_scram_message<C>(
         &self,
         client: &C,
         msg: PasswordMessageFamily,
         state: &SASLState,
-    ) -> PgWireResult<(Authentication, SASLState)>
+    ) -> PgWireResult<(Authentication, SASLState, Option<I>)>
     where
-        C: ClientInfo + Unpin + Send,
+        C: ClientInfo + ?Sized,
     {
         match state {
             SASLState::ScramClientFirstReceived => {
                 // initial response, client_first
                 let msg = msg.into_sasl_initial_response()?;
+
+                if !self
+                    .supported_mechanisms
+                    .iter()
+                    .any(|m| m == &msg.auth_method)
+                {
+                    return Err(PgWireError::UnsupportedSASLAuthMethod(
+                        msg.auth_method.clone(),
+                    ));
+                }
+
                 let resp = msg.data.as_ref().ok_or_else(|| {
                     PgWireError::InvalidScramMessage("Empty client-first".to_owned())
                 })?;
 
                 let login_info = LoginInfo::from_client_info(client);
-                let expected_password = self.auth_db.get_password(&login_info).await?;
+                let (secret, identity) = self.auth_db.get_scram_secret(&login_info).await?;
 
                 let (server_first, authenticator) = self
                     .authenticator
-                    .on_client_first_message(resp, expected_password)?;
+                    .on_client_first_message_with_secret(resp, secret)?;
 
                 Ok((
                     Authentication::SASLContinue(server_first.into()),
                     SASLState::ScramServerFirstSent(Box::new(authenticator)),
+                    identity,
                 ))
             }
             SASLState::ScramServerFirstSent(authenticator) => {
@@ -132,6 +322,7 @@ impl ScramAuth {
                 Ok((
                     Authentication::SASLFinal(server_final.into()),
                     SASLState::Finished,
+                    None,
                 ))
             }
             _ => Err(PgWireError::InvalidSASLState),
@@ -140,7 +331,7 @@ impl ScramAuth {
 }
 
 /// State machine for SCRAM server-side authentication
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ScramServerAuth {
     /// base64 encoded certificate signature for tls-server-end-point channel binding
     server_cert_sig: Option<Arc<String>>,
@@ -187,34 +378,87 @@ impl ScramServerAuth {
         self.iterations = iterations;
     }
 
+    /// Returns `true` if channel binding is configured.
+    pub fn supports_channel_binding(&self) -> bool {
+        self.server_cert_sig.is_some()
+    }
+
     /// Client first message with expected username (optional) and expected password
     pub fn on_client_first_message(
         &self,
         client_first_message: &[u8],
         expected_password: Password,
     ) -> PgWireResult<(String, ScramServerAuthWaitingForClientFinal)> {
+        let salt = expected_password
+            .salt()
+            .map(|s| s.to_vec())
+            .ok_or_else(|| {
+                PgWireError::InvalidScramMessage("Salt required for SCRAM auth source".to_owned())
+            })?;
+        let secret = ScramSecret::SaltedPassword {
+            salt,
+            salted_password: expected_password.password().to_vec(),
+        };
+        self.on_client_first_message_with_secret(client_first_message, secret)
+    }
+
+    /// Client first message with a [`ScramSecret`], which allows both
+    /// salted-password based and verifier-based authentication.
+    pub fn on_client_first_message_with_secret(
+        &self,
+        client_first_message: &[u8],
+        secret: ScramSecret,
+    ) -> PgWireResult<(String, ScramServerAuthWaitingForClientFinal)> {
         let client_first = ClientFirst::from_str(decode_str(client_first_message)?)?;
+
+        // RFC 5802 section 6: upon receipt of the client-first message,
+        // the server checks the gs2 channel binding flag:
+        //
+        // - a "p" flag must name a channel binding type the server
+        //   supports (only `tls-server-end-point`, and only when a server
+        //   certificate is configured), otherwise authentication MUST
+        //   fail;
+        // - a "y" flag means the client believed the server does not
+        //   support channel binding: if the server does support it (the
+        //   -PLUS mechanism was advertised), this indicates a downgrade
+        //   attack and authentication MUST fail.
+        match (&client_first.gs2header.c_bind_flag, &self.server_cert_sig) {
+            (CBindFlag::CbName(_), None) => {
+                return Err(PgWireError::InvalidScramMessage(
+                    "Channel binding requested but not supported by server".to_owned(),
+                ));
+            }
+            (CBindFlag::CbName(name), Some(_)) if name != "tls-server-end-point" => {
+                return Err(PgWireError::InvalidScramMessage(format!(
+                    "Unsupported channel binding type: {name}"
+                )));
+            }
+            (CBindFlag::Y, Some(_)) => {
+                return Err(PgWireError::InvalidScramMessage(
+                    "Channel binding downgrade detected: server supports channel binding but client sent \"y\" gs2-cbind-flag".to_owned(),
+                ));
+            }
+            _ => {}
+        }
 
         // create server_first and send
         let mut new_nonce = client_first.bare.nonce.clone();
         new_nonce.push_str(random_nonce().as_str());
 
-        let server_first = ServerFirst::new(
-            new_nonce,
-            STANDARD.encode(
-                expected_password
-                    .salt
-                    .as_ref()
-                    .expect("Salt required for SCRAM auth source"),
-            ),
-            self.iterations,
-        );
+        let (salt, iterations) = match &secret {
+            ScramSecret::SaltedPassword { salt, .. } => (salt, self.iterations),
+            ScramSecret::Verifier {
+                salt, iterations, ..
+            } => (salt, *iterations),
+        };
+
+        let server_first = ServerFirst::new(new_nonce, STANDARD.encode(salt), iterations);
 
         Ok((
             server_first.to_string(),
             ScramServerAuthWaitingForClientFinal {
                 server_cert_sig: self.server_cert_sig.clone(),
-                expected_password,
+                secret,
                 channel_binding: client_first.gs2header,
                 client_first_message_bare: client_first.bare,
                 server_first_message: server_first,
@@ -227,7 +471,7 @@ impl ScramServerAuth {
 #[derive(Debug)]
 pub struct ScramServerAuthWaitingForClientFinal {
     server_cert_sig: Option<Arc<String>>,
-    expected_password: Password,
+    secret: ScramSecret,
     channel_binding: Gs2Header,
     client_first_message_bare: ClientFirstBare,
     server_first_message: ServerFirst,
@@ -248,24 +492,74 @@ impl ScramServerAuthWaitingForClientFinal {
             ));
         }
 
-        let computed_client_proof = compute_client_proof(
-            self.expected_password.password(),
-            &self.client_first_message_bare,
-            &self.server_first_message,
-            &client_final.without_proof,
-        );
-        if computed_client_proof == client_final.proof {
-            let verifier = compute_server_signature(
-                self.expected_password.password(),
-                &self.client_first_message_bare,
-                &self.server_first_message,
-                &client_final.without_proof,
-            );
-            Ok(ServerFinal::Success { verifier }.to_string())
-        } else {
-            Err(PgWireError::InvalidPassword(
-                self.client_first_message_bare.username.clone(),
-            ))
+        if client_final.without_proof.nonce != self.server_first_message.nonce {
+            return Err(PgWireError::InvalidScramMessage(
+                "Nonce mismatch".to_owned(),
+            ));
+        }
+
+        match &self.secret {
+            ScramSecret::SaltedPassword {
+                salted_password, ..
+            } => {
+                let computed_client_proof = compute_client_proof(
+                    salted_password,
+                    &self.client_first_message_bare,
+                    &self.server_first_message,
+                    &client_final.without_proof,
+                );
+                if computed_client_proof == client_final.proof {
+                    let verifier = compute_server_signature(
+                        salted_password,
+                        &self.client_first_message_bare,
+                        &self.server_first_message,
+                        &client_final.without_proof,
+                    );
+                    Ok(ServerFinal::Success { verifier }.to_string())
+                } else {
+                    Err(PgWireError::InvalidPassword(
+                        self.client_first_message_bare.username.clone(),
+                    ))
+                }
+            }
+            ScramSecret::Verifier {
+                stored_key,
+                server_key,
+                ..
+            } => {
+                let auth_message = format!(
+                    "{},{},{}",
+                    self.client_first_message_bare,
+                    self.server_first_message,
+                    client_final.without_proof
+                );
+                let client_proof = STANDARD
+                    .decode(&client_final.proof)
+                    .map_err(|e| PgWireError::InvalidScramMessage(e.to_string()))?;
+                // ClientProof is exactly one hash output long (32 bytes
+                // for SHA-256): reject short or overlong proofs instead
+                // of letting `xor` silently truncate them.
+                if client_proof.len() != stored_key.len() {
+                    return Err(PgWireError::InvalidScramMessage(format!(
+                        "Invalid client proof length: expected {}, got {}",
+                        stored_key.len(),
+                        client_proof.len()
+                    )));
+                }
+
+                // ClientKey = ClientProof XOR ClientSignature where
+                // ClientSignature = HMAC(StoredKey, AuthMessage)
+                let client_signature = hmac(stored_key, auth_message.as_bytes());
+                let client_key = xor(&client_proof, &client_signature);
+                if h(&client_key) == *stored_key {
+                    let verifier = STANDARD.encode(hmac(server_key, auth_message.as_bytes()));
+                    Ok(ServerFinal::Success { verifier }.to_string())
+                } else {
+                    Err(PgWireError::InvalidPassword(
+                        self.client_first_message_bare.username.clone(),
+                    ))
+                }
+            }
         }
     }
 }
@@ -295,7 +589,12 @@ mod client {
                 .map_err(|e| PgWireClientError::InvalidConfig(format!("Invalid username: {e}")))?
                 .into_owned();
             let nonce = random_nonce();
-            let client_first_message_bare = ClientFirstBare { username, nonce };
+            let raw = format!("n={username},r={nonce}");
+            let client_first_message_bare = ClientFirstBare {
+                raw,
+                username,
+                nonce,
+            };
             let c_bind_flag = CBindFlag::N; // TODO: support channel bindings
             let channel_binding = Gs2Header {
                 c_bind_flag: c_bind_flag.clone(),
@@ -332,7 +631,9 @@ mod client {
             let server_first_message = ServerFirst::from_str(decode_str(server_first_message)?)?;
 
             let channel_binding = compute_channel_binding(None, &self.channel_binding);
+            let raw = format!("c={channel_binding},r={}", server_first_message.nonce);
             let client_final_without_proof = ClientFinalWithoutProof {
+                raw,
                 channel_binding: channel_binding.clone(),
                 nonce: server_first_message.nonce.clone(),
             };
@@ -484,21 +785,14 @@ impl FromStr for ClientFirst {
         };
 
         let authzid = parts.next_required()?;
-        let authzid = if let Some(saslname) = authzid.strip_prefix("a=") {
-            Some(saslname.to_owned())
-        } else if authzid.is_empty() {
-            None
-        } else {
+        if !authzid.is_empty() {
             return Err(PgWireError::InvalidScramMessage(s.to_owned()));
-        };
+        }
 
-        let reserved_mex_or_username = parts.next_required()?;
-        let username = if reserved_mex_or_username.starts_with("m=") {
-            // It's actually reserved-mex, move to next part
-            parts.next_required()?
-        } else {
-            reserved_mex_or_username
-        };
+        let username = parts.next_required()?;
+        if username.starts_with("m=") {
+            return Err(PgWireError::InvalidScramMessage(s.to_owned()));
+        }
         let Some(username) = username.strip_prefix("n=") else {
             return Err(PgWireError::InvalidScramMessage(s.to_owned()));
         };
@@ -507,12 +801,18 @@ impl FromStr for ClientFirst {
             return Err(PgWireError::InvalidScramMessage(s.to_owned()));
         };
 
+        let bare = s
+            .splitn(3, ',')
+            .nth(2)
+            .ok_or_else(|| PgWireError::InvalidScramMessage(s.to_owned()))?;
+
         Ok(Self {
             gs2header: Gs2Header {
                 c_bind_flag,
-                authzid,
+                authzid: None,
             },
             bare: ClientFirstBare {
+                raw: bare.to_owned(),
                 username: username.to_owned(),
                 nonce: nonce.to_owned(),
             },
@@ -567,16 +867,14 @@ impl fmt::Display for CBindFlag {
 
 #[derive(Debug, Clone)]
 struct ClientFirstBare {
+    raw: String,
     username: String,
     nonce: String,
 }
 
 impl fmt::Display for ClientFirstBare {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("n=")?;
-        f.write_str(&self.username)?;
-        f.write_str(",r=")?;
-        f.write_str(&self.nonce)
+        f.write_str(&self.raw)
     }
 }
 
@@ -600,12 +898,10 @@ impl FromStr for ServerFirst {
         let mut parts = ScamMessageChunker::new(s);
 
         let reserved_mex_or_nonce = parts.next_required()?;
-        let nonce = if reserved_mex_or_nonce.starts_with("m=") {
-            // It's actually reserved-mex, move to next part
-            parts.next_required()?
-        } else {
-            reserved_mex_or_nonce
-        };
+        if reserved_mex_or_nonce.starts_with("m=") {
+            return Err(PgWireError::InvalidScramMessage(s.to_owned()));
+        }
+        let nonce = reserved_mex_or_nonce;
         let Some(nonce) = nonce.strip_prefix("r=") else {
             return Err(PgWireError::InvalidScramMessage(s.to_owned()));
         };
@@ -656,7 +952,12 @@ impl FromStr for ClientFinal {
         // nonce = "r=" c-nonce [s-nonce]
         // proof = "p=" base64
 
-        let mut parts = ScamMessageChunker::new(s);
+        let proof_start = s
+            .rfind(",p=")
+            .ok_or_else(|| PgWireError::InvalidScramMessage(s.to_owned()))?;
+        let without_proof_raw = &s[..proof_start];
+
+        let mut parts = ScamMessageChunker::new(without_proof_raw);
 
         let Some(channel_binding) = parts.next_required()?.strip_prefix("c=") else {
             return Err(PgWireError::InvalidScramMessage(s.to_owned()));
@@ -666,12 +967,11 @@ impl FromStr for ClientFinal {
             return Err(PgWireError::InvalidScramMessage(s.to_owned()));
         };
 
-        let Some(proof) = parts.last_required()?.strip_prefix("p=") else {
-            return Err(PgWireError::InvalidScramMessage(s.to_owned()));
-        };
+        let proof = &s[proof_start + 3..];
 
         Ok(Self {
             without_proof: ClientFinalWithoutProof {
+                raw: without_proof_raw.to_owned(),
                 channel_binding: channel_binding.to_owned(),
                 nonce: nonce.to_owned(),
             },
@@ -690,16 +990,14 @@ impl fmt::Display for ClientFinal {
 
 #[derive(Debug, Clone)]
 struct ClientFinalWithoutProof {
+    raw: String,
     channel_binding: String,
     nonce: String,
 }
 
 impl fmt::Display for ClientFinalWithoutProof {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("c=")?;
-        f.write_str(&self.channel_binding)?;
-        f.write_str(",r=")?;
-        f.write_str(&self.nonce)
+        f.write_str(&self.raw)
     }
 }
 
@@ -766,14 +1064,6 @@ impl<'a> ScamMessageChunker<'a> {
             .next()
             .ok_or_else(|| PgWireError::InvalidScramMessage(self.message.to_owned()))
     }
-
-    fn last_required(&mut self) -> PgWireResult<&'a str> {
-        let mut maybe_last = None;
-        for e in &mut self.iter {
-            maybe_last = Some(e);
-        }
-        maybe_last.ok_or_else(|| PgWireError::InvalidScramMessage(self.message.to_owned()))
-    }
 }
 
 fn hi(normalized_password: &[u8], salt: &[u8], iterations: usize) -> Vec<u8> {
@@ -838,8 +1128,45 @@ fn compute_cert_signature(cert: &[u8]) -> PgWireResult<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "client-api")]
-    use super::client::*;
+    #[test]
+    fn test_scram_secret_debug_redacts_key_material() {
+        let salted = ScramSecret::SaltedPassword {
+            salt: vec![1, 2, 3],
+            salted_password: vec![4, 5, 6],
+        };
+        assert_eq!(
+            format!("{salted:?}"),
+            r#"SaltedPassword { salt: [1, 2, 3], salted_password: "<REDACTED>" }"#
+        );
+
+        let verifier = ScramSecret::Verifier {
+            salt: vec![1, 2, 3],
+            iterations: 4096,
+            stored_key: vec![4, 5, 6],
+            server_key: vec![7, 8, 9],
+        };
+        assert_eq!(
+            format!("{verifier:?}"),
+            r#"Verifier { salt: [1, 2, 3], iterations: 4096, stored_key: "<REDACTED>", server_key: "<REDACTED>" }"#
+        );
+    }
+
+    fn bare(raw: &str) -> super::ClientFirstBare {
+        super::ClientFirstBare {
+            raw: raw.to_owned(),
+            username: String::new(),
+            nonce: String::new(),
+        }
+    }
+
+    fn without_proof(raw: &str) -> super::ClientFinalWithoutProof {
+        super::ClientFinalWithoutProof {
+            raw: raw.to_owned(),
+            channel_binding: String::new(),
+            nonce: String::new(),
+        }
+    }
+
     use super::*;
     #[cfg(feature = "client-api")]
     use crate::error::PgWireClientResult;
@@ -871,11 +1198,13 @@ mod tests {
             "p=foo,,n=user,r=fyko+d2lbbFgONRv9qkxdawL"
         );
         assert_eq!(
-            ClientFirst::from_str("n,,m=foo,n=user,r=fyko+d2lbbFgONRv9qkxdawL,foo")
+            ClientFirst::from_str("n,,n=user,r=fyko+d2lbbFgONRv9qkxdawL,foo=bar")
                 .unwrap()
                 .to_string(),
-            "n,,n=user,r=fyko+d2lbbFgONRv9qkxdawL"
+            "n,,n=user,r=fyko+d2lbbFgONRv9qkxdawL,foo=bar"
         );
+        assert!(ClientFirst::from_str("n,,m=foo,n=user,r=fyko+d2lbbFgONRv9qkxdawL").is_err());
+        assert!(ClientFirst::from_str("n,a=user,n=user,r=fyko+d2lbbFgONRv9qkxdawL").is_err());
     }
 
     #[test]
@@ -888,13 +1217,11 @@ mod tests {
             .to_string(),
             "r=fyko+d2lbbFgONRv9qkxdawL3rfcNHYJY1ZVvWVs7j,s=QSXCR+Q6sek8bf92,i=4096"
         );
-        assert_eq!(
+        assert!(
             ServerFirst::from_str(
                 "m=foo,r=fyko+d2lbbFgONRv9qkxdawL3rfcNHYJY1ZVvWVs7j,s=QSXCR+Q6sek8bf92,i=4096"
             )
-            .unwrap()
-            .to_string(),
-            "r=fyko+d2lbbFgONRv9qkxdawL3rfcNHYJY1ZVvWVs7j,s=QSXCR+Q6sek8bf92,i=4096"
+            .is_err()
         );
     }
 
@@ -902,11 +1229,11 @@ mod tests {
     fn test_client_final_roundtrip() {
         assert_eq!(
             ClientFinal::from_str(
-                "c=biws,r=fyko+d2lbbFgONRv9qkxdawL3rfcNHYJY1ZVvWVs7j,p=v0X8v3Bz2T0CJGbJQyF0X+HI4Ts="
+                "c=biws,r=fyko+d2lbbFgONRv9qkxdawL3rfcNHYJY1ZVvWVs7j,foo=bar,p=v0X8v3Bz2T0CJGbJQyF0X+HI4Ts="
             )
             .unwrap()
             .to_string(),
-            "c=biws,r=fyko+d2lbbFgONRv9qkxdawL3rfcNHYJY1ZVvWVs7j,p=v0X8v3Bz2T0CJGbJQyF0X+HI4Ts="
+            "c=biws,r=fyko+d2lbbFgONRv9qkxdawL3rfcNHYJY1ZVvWVs7j,foo=bar,p=v0X8v3Bz2T0CJGbJQyF0X+HI4Ts="
         );
     }
 
@@ -986,5 +1313,475 @@ mod tests {
             PgWireError::InvalidPassword(_)
         ));
         Ok(())
+    }
+
+    #[cfg(feature = "client-api")]
+    #[test]
+    fn test_auth_roundtrip_with_extensions() {
+        let username = "user";
+        let password = "pencil";
+        let salt = b"bar".as_slice();
+        let iterations = 12;
+        let salted_password = gen_salted_password(password, salt, iterations);
+
+        let client = ScramClientAuth::new(username.into(), password.into());
+        let mut server = ScramServerAuth::new();
+        server.set_iterations(iterations);
+
+        let (client_first_message, _) = client.build_client_first().unwrap();
+        let extended_first = format!("{client_first_message},foo=bar");
+        let (server_first_message, server) = server
+            .on_client_first_message(
+                extended_first.as_bytes(),
+                Password::new(Some(salt.into()), salted_password.clone()),
+            )
+            .unwrap();
+
+        let server_first = ServerFirst::from_str(&server_first_message).unwrap();
+        let cb = compute_channel_binding(
+            None,
+            &Gs2Header {
+                c_bind_flag: CBindFlag::N,
+                authzid: None,
+            },
+        );
+        let without_proof_raw = format!("c={cb},r={},foo=bar", server_first.nonce);
+        let bare_raw = extended_first.strip_prefix("n,,").unwrap();
+        let proof = compute_client_proof(
+            &salted_password,
+            &bare(bare_raw),
+            &server_first,
+            &without_proof(&without_proof_raw),
+        );
+        let client_final_message = format!("{without_proof_raw},p={proof}");
+
+        let server_final_message = server
+            .on_client_final_message(client_final_message.as_bytes())
+            .unwrap();
+
+        let expected_verifier = compute_server_signature(
+            &salted_password,
+            &bare(bare_raw),
+            &server_first,
+            &without_proof(&without_proof_raw),
+        );
+        assert_eq!(server_final_message, format!("v={expected_verifier}"));
+    }
+
+    #[cfg(feature = "client-api")]
+    #[test]
+    fn test_client_final_nonce_mismatch_rejected() {
+        let password = "pencil";
+        let salt = b"bar".as_slice();
+        let iterations = 12;
+        let salted_password = gen_salted_password(password, salt, iterations);
+
+        let client = ScramClientAuth::new("user".into(), password.into());
+        let mut server = ScramServerAuth::new();
+        server.set_iterations(iterations);
+        let (client_first_message, _) = client.build_client_first().unwrap();
+        let (server_first_message, server) = server
+            .on_client_first_message(
+                client_first_message.as_bytes(),
+                Password::new(Some(salt.into()), salted_password.clone()),
+            )
+            .unwrap();
+
+        let server_first = ServerFirst::from_str(&server_first_message).unwrap();
+        let cb = compute_channel_binding(
+            None,
+            &Gs2Header {
+                c_bind_flag: CBindFlag::N,
+                authzid: None,
+            },
+        );
+        let without_proof_raw = format!("c={cb},r=tampered-nonce");
+        let bare_raw = client_first_message.strip_prefix("n,,").unwrap();
+        let proof = compute_client_proof(
+            &salted_password,
+            &bare(bare_raw),
+            &server_first,
+            &without_proof(&without_proof_raw),
+        );
+        let client_final_message = format!("{without_proof_raw},p={proof}");
+
+        let error = server
+            .on_client_final_message(client_final_message.as_bytes())
+            .unwrap_err();
+        assert!(error.to_string().contains("Nonce mismatch"));
+    }
+
+    #[tokio::test]
+    async fn test_unsupported_mechanism_name_rejected() {
+        use crate::api::SessionExtensions;
+        use crate::messages::startup::SASLInitialResponse;
+        use async_trait::async_trait;
+        use std::collections::HashMap;
+        use std::net::SocketAddr;
+
+        struct StubClient {
+            metadata: HashMap<String, String>,
+            extensions: SessionExtensions,
+        }
+
+        impl ClientInfo for StubClient {
+            fn socket_addr(&self) -> SocketAddr {
+                "127.0.0.1:5432".parse().unwrap()
+            }
+            fn is_secure(&self) -> bool {
+                false
+            }
+            fn protocol_version(&self) -> crate::messages::ProtocolVersion {
+                crate::messages::ProtocolVersion::PROTOCOL3_0
+            }
+            fn set_protocol_version(&mut self, _v: crate::messages::ProtocolVersion) {}
+            fn pid_and_secret_key(&self) -> (i32, crate::messages::startup::SecretKey) {
+                (0, crate::messages::startup::SecretKey::I32(0))
+            }
+            fn set_pid_and_secret_key(
+                &mut self,
+                _pid: i32,
+                _key: crate::messages::startup::SecretKey,
+            ) {
+            }
+            fn state(&self) -> crate::api::PgWireConnectionState {
+                crate::api::PgWireConnectionState::AuthenticationInProgress
+            }
+            fn set_state(&mut self, _s: crate::api::PgWireConnectionState) {}
+            fn transaction_status(&self) -> crate::messages::response::TransactionStatus {
+                crate::messages::response::TransactionStatus::Idle
+            }
+            fn set_transaction_status(&mut self, _s: crate::messages::response::TransactionStatus) {
+            }
+            fn metadata(&self) -> &HashMap<String, String> {
+                &self.metadata
+            }
+            fn metadata_mut(&mut self) -> &mut HashMap<String, String> {
+                &mut self.metadata
+            }
+            fn session_extensions(&self) -> &SessionExtensions {
+                &self.extensions
+            }
+            #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
+            fn sni_server_name(&self) -> Option<&str> {
+                None
+            }
+            #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
+            fn client_certificates<'a>(&self) -> Option<&[rustls_pki_types::CertificateDer<'a>]> {
+                None
+            }
+        }
+
+        #[derive(Debug)]
+        struct FixedSource;
+
+        #[async_trait]
+        impl AuthSource for FixedSource {
+            async fn get_password(&self, _login: &LoginInfo) -> PgWireResult<Password> {
+                Ok(Password::new(
+                    Some(b"salt".into()),
+                    gen_salted_password("pencil", b"salt", SCRAM_ITERATIONS),
+                ))
+            }
+        }
+
+        let scram = ScramAuth::new(Arc::new(FixedSource));
+        let client = StubClient {
+            metadata: HashMap::from([("user".to_owned(), "foo".to_owned())]),
+            extensions: SessionExtensions::new(),
+        };
+
+        let client_first = "n,,n=foo,r=clientnonce";
+        for method in ["SCRAM-SHA-512", "SCRAM-SHA-256-PLUS", "ANONYMOUS"] {
+            let msg = PasswordMessageFamily::SASLInitialResponse(SASLInitialResponse::new(
+                method.to_owned(),
+                Some(client_first.into()),
+            ));
+            let error = scram
+                .process_scram_message(&client, msg, &SASLState::ScramClientFirstReceived)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, PgWireError::UnsupportedSASLAuthMethod(ref m) if m == method),
+                "expected UnsupportedSASLAuthMethod for {method}, got {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_channel_binding_adds_plus_mechanism() {
+        use crate::api::SessionExtensions;
+        use crate::messages::startup::SASLInitialResponse;
+        use async_trait::async_trait;
+        use std::collections::HashMap;
+        use std::net::SocketAddr;
+
+        struct StubClient {
+            metadata: HashMap<String, String>,
+            extensions: SessionExtensions,
+        }
+
+        impl ClientInfo for StubClient {
+            fn socket_addr(&self) -> SocketAddr {
+                "127.0.0.1:5432".parse().unwrap()
+            }
+            fn is_secure(&self) -> bool {
+                false
+            }
+            fn protocol_version(&self) -> crate::messages::ProtocolVersion {
+                crate::messages::ProtocolVersion::PROTOCOL3_0
+            }
+            fn set_protocol_version(&mut self, _v: crate::messages::ProtocolVersion) {}
+            fn pid_and_secret_key(&self) -> (i32, crate::messages::startup::SecretKey) {
+                (0, crate::messages::startup::SecretKey::I32(0))
+            }
+            fn set_pid_and_secret_key(
+                &mut self,
+                _pid: i32,
+                _key: crate::messages::startup::SecretKey,
+            ) {
+            }
+            fn state(&self) -> crate::api::PgWireConnectionState {
+                crate::api::PgWireConnectionState::AuthenticationInProgress
+            }
+            fn set_state(&mut self, _s: crate::api::PgWireConnectionState) {}
+            fn transaction_status(&self) -> crate::messages::response::TransactionStatus {
+                crate::messages::response::TransactionStatus::Idle
+            }
+            fn set_transaction_status(&mut self, _s: crate::messages::response::TransactionStatus) {
+            }
+            fn metadata(&self) -> &HashMap<String, String> {
+                &self.metadata
+            }
+            fn metadata_mut(&mut self) -> &mut HashMap<String, String> {
+                &mut self.metadata
+            }
+            fn session_extensions(&self) -> &SessionExtensions {
+                &self.extensions
+            }
+            #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
+            fn sni_server_name(&self) -> Option<&str> {
+                None
+            }
+            #[cfg(any(feature = "_ring", feature = "_aws-lc-rs"))]
+            fn client_certificates<'a>(&self) -> Option<&[rustls_pki_types::CertificateDer<'a>]> {
+                None
+            }
+        }
+
+        #[derive(Debug)]
+        struct FixedSource;
+
+        #[async_trait]
+        impl AuthSource for FixedSource {
+            async fn get_password(&self, _login: &LoginInfo) -> PgWireResult<Password> {
+                Ok(Password::new(
+                    Some(b"salt".into()),
+                    gen_salted_password("pencil", b"salt", SCRAM_ITERATIONS),
+                ))
+            }
+        }
+
+        let mut scram = ScramAuth::new(Arc::new(FixedSource));
+        let client = StubClient {
+            metadata: HashMap::from([("user".to_owned(), "foo".to_owned())]),
+            extensions: SessionExtensions::new(),
+        };
+        let client_first = "n,,n=foo,r=clientnonce";
+        let plus = || {
+            PasswordMessageFamily::SASLInitialResponse(SASLInitialResponse::new(
+                crate::api::auth::sasl::SCRAM_SHA_256_PLUS_METHOD.to_owned(),
+                Some(client_first.into()),
+            ))
+        };
+
+        let error = scram
+            .process_scram_message(&client, plus(), &SASLState::ScramClientFirstReceived)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, PgWireError::UnsupportedSASLAuthMethod(_)));
+
+        let cert = std::fs::read("examples/ssl/server.crt").unwrap();
+        scram.configure_certificate(&cert).unwrap();
+
+        scram
+            .process_scram_message(&client, plus(), &SASLState::ScramClientFirstReceived)
+            .await
+            .unwrap();
+    }
+
+    fn configured_scram_server_auth() -> ScramServerAuth {
+        let mut server = ScramServerAuth::new();
+        let cert = std::fs::read("examples/ssl/server.crt").unwrap();
+        server.configure_certificate(&cert).unwrap();
+        server
+    }
+
+    fn scram_password() -> Password {
+        Password::new(
+            Some(b"bar".to_vec()),
+            gen_salted_password("pencil", b"bar", 12),
+        )
+    }
+
+    #[test]
+    fn test_channel_binding_rejected_when_not_configured() {
+        // RFC 5802 section 6: a "p" gs2-cbind-flag must fail when the
+        // server does not support the requested channel binding type.
+        // Without a server certificate no binding is supported at all,
+        // so every "p" client-first must be rejected.
+        let server = ScramServerAuth::new();
+        for client_first in [
+            "p=tls-server-end-point,,n=user,r=clientnonce",
+            "p=tls-unique,,n=user,r=clientnonce",
+            "p=tls-exporter,,n=user,r=clientnonce",
+        ] {
+            let error = server
+                .on_client_first_message(client_first.as_bytes(), scram_password())
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Channel binding requested but not supported by server"),
+                "expected channel binding rejection for {client_first}, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_unknown_channel_binding_type_rejected() {
+        // With channel binding configured, only tls-server-end-point is
+        // supported: unknown binding names must be rejected.
+        let server = configured_scram_server_auth();
+        let error = server
+            .on_client_first_message(
+                "p=tls-unique,,n=user,r=clientnonce".as_bytes(),
+                scram_password(),
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Unsupported channel binding type"),
+            "expected unsupported channel binding type error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn test_y_flag_rejected_when_channel_binding_supported() {
+        // RFC 5802 section 6: a "y" gs2-cbind-flag means the client
+        // believed the server does not support channel binding. If the
+        // server does (a certificate is configured and SCRAM-SHA-256-PLUS
+        // is advertised), this is a downgrade indication and the server
+        // MUST fail the authentication.
+        let server = configured_scram_server_auth();
+        let error = server
+            .on_client_first_message("y,,n=user,r=clientnonce".as_bytes(), scram_password())
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Channel binding downgrade detected"),
+            "expected channel binding downgrade error, got {error:?}"
+        );
+
+        // without a certificate the server indeed does not support
+        // channel binding, so "y" is fine
+        let server = ScramServerAuth::new();
+        server
+            .on_client_first_message("y,,n=user,r=clientnonce".as_bytes(), scram_password())
+            .unwrap();
+    }
+
+    #[test]
+    fn test_n_flag_accepted_with_channel_binding_configured() {
+        // a client that does not support channel binding may still
+        // authenticate with the non-PLUS mechanism
+        let server = configured_scram_server_auth();
+        server
+            .on_client_first_message("n,,n=user,r=clientnonce".as_bytes(), scram_password())
+            .unwrap();
+    }
+
+    fn verifier_secret() -> ScramSecret {
+        let salt = b"bar".as_slice();
+        let iterations = 12;
+        let salted_password = gen_salted_password("pencil", salt, iterations);
+        ScramSecret::verifier_from_salted_password(salt.to_vec(), salted_password, iterations)
+    }
+
+    /// Runs a full exchange against the verifier-based secret, applying
+    /// `tamper_proof` to the decoded proof bytes, and returns the
+    /// `on_client_final_message` result.
+    fn verifier_exchange_with_tampered_proof(
+        tamper_proof: impl FnOnce(Vec<u8>) -> Vec<u8>,
+    ) -> PgWireResult<String> {
+        let server = ScramServerAuth::new();
+        let client_first = "n,,n=user,r=clientnonce";
+        let (server_first_message, server) = server
+            .on_client_first_message_with_secret(client_first.as_bytes(), verifier_secret())?;
+        let server_first = ServerFirst::from_str(&server_first_message)?;
+
+        let bare_raw = client_first.strip_prefix("n,,").unwrap();
+        let cb = compute_channel_binding(
+            None,
+            &Gs2Header {
+                c_bind_flag: CBindFlag::N,
+                authzid: None,
+            },
+        );
+        let without_proof_raw = format!("c={cb},r={}", server_first.nonce);
+        let client_final_without_proof = without_proof(&without_proof_raw);
+
+        // build a valid proof from the client's salted password, then
+        // apply the tampering function
+        let salted_password = gen_salted_password("pencil", b"bar", 12);
+        let client_key = hmac(&salted_password, b"Client Key");
+        let stored_key = h(&client_key);
+        let auth_message = format!(
+            "{},{},{}",
+            bare(bare_raw),
+            server_first,
+            client_final_without_proof
+        );
+        let client_signature = hmac(&stored_key, auth_message.as_bytes());
+        let proof = tamper_proof(xor(&client_key, &client_signature));
+
+        let client_final = format!("{without_proof_raw},p={}", STANDARD.encode(proof));
+        server.on_client_final_message(client_final.as_bytes())
+    }
+
+    #[test]
+    fn test_verifier_auth_roundtrip() {
+        let server_final = verifier_exchange_with_tampered_proof(|proof| proof).unwrap();
+        assert!(
+            server_final.starts_with("v="),
+            "expected successful server-final verifier, got {server_final}"
+        );
+    }
+
+    #[test]
+    fn test_verifier_rejects_overlong_proof() {
+        // appending junk bytes to a valid proof must not verify: `xor`
+        // used to zip-truncate overlong proofs, accepting them
+        let error = verifier_exchange_with_tampered_proof(|mut proof| {
+            proof.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+            proof
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("Invalid client proof length"),
+            "expected proof length error, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn test_verifier_rejects_short_proof() {
+        let error =
+            verifier_exchange_with_tampered_proof(|proof| proof[..31].to_vec()).unwrap_err();
+        assert!(
+            error.to_string().contains("Invalid client proof length"),
+            "expected proof length error, got {error:?}"
+        );
     }
 }

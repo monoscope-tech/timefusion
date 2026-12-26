@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.89"
 name = "pgwire"
-version = "0.41.0"
+version = "0.42.3"
 authors = ["Ning Sun <sunng@pm.me>"]
 build = false
 autolib = false
@@ -148,6 +148,11 @@ path = "examples/cursor.rs"
 required-features = ["server-api-aws-lc-rs"]
 
 [[example]]
+name = "dynamic_auth"
+path = "examples/dynamic_auth.rs"
+required-features = ["server-api-aws-lc-rs"]
+
+[[example]]
 name = "gluesql"
 path = "examples/gluesql.rs"
 required-features = ["server-api-aws-lc-rs"]
@@ -192,6 +197,28 @@ required-features = [
 name = "transaction"
 path = "examples/transaction.rs"
 required-features = ["server-api-aws-lc-rs"]
+
+[[test]]
+name = "copy_in_test"
+path = "tests/copy_in_test.rs"
+required-features = ["server-api"]
+
+[[test]]
+name = "fatal_error_test"
+path = "tests/fatal_error_test.rs"
+required-features = ["server-api"]
+
+[[test]]
+name = "frame_isolation_test"
+path = "tests/frame_isolation_test.rs"
+
+[[test]]
+name = "short_message_length_test"
+path = "tests/short_message_length_test.rs"
+
+[[test]]
+name = "truncated_message_bodies_test"
+path = "tests/truncated_message_bodies_test.rs"
 
 [dependencies.async-trait]
 version = "0.1"
@@ -276,7 +303,7 @@ version = "0.17"
 optional = true
 
 [dependencies.rsa]
-version = "0.9"
+version = "0.10"
 optional = true
 
 [dependencies.rust_decimal]
@@ -358,10 +385,10 @@ version = "0.13"
 features = ["json"]
 
 [dev-dependencies.rsa]
-version = "0.9"
+version = "0.10"
 
 [dev-dependencies.rusqlite]
-version = "0.40.0"
+version = "0.41.0"
 features = ["column_decltype"]
 
 [dev-dependencies.rustls-pemfile]
