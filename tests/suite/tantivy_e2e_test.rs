@@ -2376,9 +2376,14 @@ async fn a_body_text_search_routes_through_the_json_index(fillers: i64, narrow: 
         (1, "hit-upper", r#"{"stage":"ready","msg":"upstream TIMEOUT","detail":"FAILED: job retry","err":{"kind":"TIMEOUT","code":504}}"#),
         (2, "hit-nested", r#"{"stage":"ready","detail":"retry failed: job","err":{"kind":"timeout"}}"#),
     ];
+    // Both hold every gram of "quagmire" within one window of a long text; only one holds the word.
+    let [long_hit, long_scattered] =
+        ["a quagmire here", "quagmi then a gmire"].map(|text| format!(r#"{{"stage":"ready","doc":"{} {text}"}}"#, "0123456789 ".repeat(300)));
+    flushed.extend([(1, "long-hit", long_hit.as_str()), (2, "long-scattered", long_scattered.as_str())]);
+    let named = flushed.len();
     flushed.extend((0..fillers).map(|i| (3 + i % 40, "", r#"{"stage":"ready","msg":"ok"}"#)));
     let ids: Vec<String> = (0..fillers).map(|i| format!("ok{i}")).collect();
-    flushed.iter_mut().skip(2).zip(&ids).for_each(|(row, id)| row.1 = id);
+    flushed.iter_mut().skip(named).zip(&ids).for_each(|(row, id)| row.1 = id);
     for db in [&on, &off] {
         db.insert_records_batch(&p, TABLE, vec![batch(&flushed)?], false, None).await?;
         flush_all(db).await?;
@@ -2395,6 +2400,7 @@ async fn a_body_text_search_routes_through_the_json_index(fillers: i64, narrow: 
     }
     for (predicate, expected, routed) in [
         ("body::text ~* 'timeout'", &["hit-buffered", "hit-upper", "hit-nested"][..], true),
+        ("body::text ~* 'quagmire'", &["long-hit"], true),
         ("(body::text ~* 'job re' OR body::text ~* 'job xx')", &["hit-buffered", "hit-upper"], true),
         ("body::text ~* 'failed: job retry'", &["hit-buffered", "hit-upper"], true),
         ("body::text ~ 'failed: job retry'", &["hit-buffered"], true),
@@ -2440,6 +2446,21 @@ async fn a_body_text_search_routes_through_the_json_index(fillers: i64, narrow: 
         assert_eq!(counter_value(PREFILTER_USED), before + u64::from(routed), "{predicate}: routed must be {routed}");
         assert_eq!(ids, expected, "{predicate}");
         assert_eq!(ids, ordered_ids(&ctx_off, &sql).await?);
+    }
+
+    let candidates = on.tantivy_search().unwrap().search_detailed(TABLE, &p, &leaf("body", "quagmire"), 100, None, true).await?;
+    assert!(candidates.is_ok_and(|r| r.hits.len() == 2), "the index must offer the scattered text too, or nothing here tests its rejection");
+    for select in ["count(*)", "time_bucket('1 hour', timestamp), count(*)"] {
+        let grouped = if select.starts_with("time") { "GROUP BY 1" } else { "" };
+        let sql = format!(
+            "SELECT {select} FROM {TABLE} WHERE project_id='{p}' AND timestamp BETWEEN to_timestamp_micros({}) AND to_timestamp_micros({now}) AND body::text ~* 'quagmire' {grouped}",
+            now - 3 * 3_600_000_000
+        );
+        let before = counter_value(PREFILTER_USED);
+        let rows = ctx.sql(&sql).await?.collect().await?;
+        assert_eq!(counter_value(PREFILTER_USED), before + 1, "{select}");
+        let counts = rows.iter().flat_map(|b| b.column(b.num_columns() - 1).as_primitive::<arrow::datatypes::Int64Type>().values().to_vec());
+        assert_eq!(counts.sum::<i64>(), 1, "{select}");
     }
 
     for mins in [5, 10, 15, 59, 60] {
