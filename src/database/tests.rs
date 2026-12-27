@@ -6808,9 +6808,13 @@ async fn hot_packing_pairs_only_within_a_slice_cell() -> Result<()> {
 /// A packing output holds a subset of its inputs' rows, so when slice coverage
 /// witnessed every input the output joins the witnessed set and the proof survives.
 /// Otherwise every packing wave made its own output block the per-file skip (52% of
-/// prod blockers on 11-10 were `packed_output`).
+/// prod blockers on 11-10 were `packed_output`). A whole-day certification is
+/// carried too, or a day compacted after its proof is deduplicated on every read.
+#[test_case::test_case(3_600_000_000, false ; "slice coverage")]
+#[test_case::test_case(crate::maintenance_coordinator::DAY_MICROS, false ; "whole day certification")]
+#[test_case::test_case(crate::maintenance_coordinator::DAY_MICROS, true ; "a duplicate that lands after the proof is not covered by it")]
 #[tokio::test]
-async fn packing_witnessed_inputs_carries_the_slice_witness_to_the_output() -> Result<()> {
+async fn packing_witnessed_inputs_carries_the_slice_witness_to_the_output(proved_micros: i64, late_duplicate: bool) -> Result<()> {
     use crate::maintenance_coordinator::{DAY_MICROS, Operation, TaskKey, TimeSlice};
     let db = Database::with_config(create_test_config("witness-carry")).await?;
     let project = format!("carry_{}", uuid::Uuid::new_v4().simple());
@@ -6819,9 +6823,15 @@ async fn packing_witnessed_inputs_carries_the_slice_witness_to_the_output() -> R
     for (id, minute) in [("a", 1), ("c", 3)] {
         insert_a_span(&db, &project, id, midnight + minute * 60_000_000).await?;
     }
-    assert!(run_dedup_slice(&db, &project, midnight, midnight + 3_600_000_000).await?, "the slice unit must run");
+    assert!(run_dedup_slice(&db, &project, midnight, midnight + proved_micros).await?, "the slice unit must run");
     let key = (project.clone(), "otel_logs_and_spans".to_owned(), today.to_string());
-    let intervals = db.dedup_slice_coverage.get(&key).map(|coverage| coverage.intervals.clone()).expect("the clean slice is banked");
+    let whole_day = proved_micros == DAY_MICROS;
+    assert_eq!(grants_whole_partition(&db, &key), whole_day);
+    let intervals = db.dedup_slice_coverage.get(&key).map(|coverage| coverage.intervals.clone());
+    assert_eq!(intervals.is_none(), whole_day, "a proved day replaces its slice coverage");
+    if late_duplicate {
+        insert_a_span(&db, &project, "a", midnight + 60_000_000).await?;
+    }
 
     db.recover_rollup_coverage("otel_logs_and_spans").await?;
     let source = "otel_logs_and_spans".to_owned();
@@ -6837,6 +6847,11 @@ async fn packing_witnessed_inputs_carries_the_slice_witness_to_the_output() -> R
     let table = db.resolve_table(&project, "otel_logs_and_spans").await?;
     let live = Database::logical_count_partition_snapshot(&*table.read().await, &project, &today.to_string())?.1;
     assert_eq!(live.len(), 1, "the two inputs became one output");
+    let Some(intervals) = intervals else {
+        let window = (midnight, midnight + DAY_MICROS - 1);
+        assert_eq!(db.dedup_window_clean(&*table.read().await, &project, "otel_logs_and_spans", window).granted(), !late_duplicate);
+        return Ok(());
+    };
     let coverage = db.dedup_slice_coverage.get(&key).map(|coverage| coverage.value().clone()).expect("coverage survives the wave");
     assert_eq!(coverage.files, live, "the output replaces its witnessed inputs");
     assert_eq!(coverage.intervals, intervals, "and the proof is kept");
