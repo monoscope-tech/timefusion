@@ -5022,7 +5022,7 @@ impl Database {
         let window = (!moves_rows).then(|| predicate.and_then(crate::rollup::timestamp_window)).flatten();
         {
             let _guard = crate::support::lock_off_worker(&self.rollup_journal_lock);
-            self.journal().forget_built(project_id, source, window);
+            self.journal().forget_built(project_id, source, window, |_| true);
         }
         let Some(masks) = window.and_then(|(lo, hi)| window_hour_masks(lo, hi)) else { return self.invalidate_rollup_source(project_id, source) };
         for (date, hours) in masks {
@@ -5669,6 +5669,7 @@ impl Database {
         if !keys.is_empty() {
             self.persist_carried_witnesses(keys);
         }
+        self.forget_unheld_builds(project_id, table_name, day_start);
         if carried > 0 {
             crate::observability::maintenance_stats().rollup_witness_carried.fetch_add(carried, std::sync::atomic::Ordering::Relaxed);
             debug!(table_name, project_id, date, dropped, carried, event = "rollup_witness_carried_across_dedup");
@@ -5715,6 +5716,7 @@ impl Database {
         let mut sides: HashMap<String, Option<(FileRows, FileRows, FileRows)>> = HashMap::new();
         let mut carried = 0u64;
         let mut keys = Vec::new();
+        let mut aliased = Vec::new();
         for mut entry in self.rollup_slice_coverage.iter_mut() {
             let (project, held_source, tier, start, _) = entry.key();
             if project != project_id || held_source != source || !day.contains(start) {
@@ -5736,10 +5738,18 @@ impl Database {
             let bound = coverage.covered_through;
             let before = carried;
             for (held, bound) in [(&mut coverage.source_rows, i64::MAX), (&mut coverage.source_rows_below, bound)] {
-                if let Some(rows) = held.and_then(|held| crate::rollup::carried_witness(held, live, inputs, outputs, bound)).filter(|rows| Some(*rows) != *held)
-                {
-                    *held = Some(rows);
-                    carried += 1;
+                let Some(rows) = *held else { continue };
+                match crate::rollup::carried_witness(rows, live, inputs, outputs, bound) {
+                    Some(now) if now != rows => {
+                        *held = Some(now);
+                        carried += 1;
+                    }
+                    // Stale before the rewrite, equal only by coincidence after it.
+                    None if crate::rollup::rows_below(live, bound) == Some(rows) => {
+                        *held = None;
+                        aliased.push(key.clone());
+                    }
+                    _ => {}
                 }
             }
             if carried > before {
@@ -5749,8 +5759,52 @@ impl Database {
         if !keys.is_empty() {
             self.persist_carried_witnesses(keys);
         }
+        for key in &aliased {
+            self.rollup_slice_coverage.remove(key);
+        }
+        self.forget_unheld_builds(project_id, source, day_start);
         crate::observability::maintenance_stats().rollup_witness_carried.fetch_add(carried, std::sync::atomic::Ordering::Relaxed);
         debug!(source, project_id, date, carried, event = "rollup_witness_carried_across_rewrite");
+    }
+
+    /// After a rewrite dropped rows from a day: forget the durable claims of slices that no
+    /// longer hold coverage (the journal's built output and the ledger's ranges). A change took
+    /// that coverage away, and the rewrite can return the partition to the row count they
+    /// recorded, so a restart would trust them again.
+    fn forget_unheld_builds(&self, project_id: &str, source: &str, day_start: i64) {
+        use crate::storage::CoverageLedger as _;
+        let day = day_start..day_start.saturating_add(DAY_MICROS);
+        let held: HashSet<(String, i64, i64)> = self
+            .rollup_slice_coverage
+            .keys_in(project_id, source, |(start, ..)| day.contains(start))
+            .into_iter()
+            .map(|(_, _, tier, start, end)| (tier, start, end))
+            .collect();
+        let forgotten = {
+            let _guard = crate::support::lock_off_worker(&self.rollup_journal_lock);
+            self.journal().forget_built(project_id, source, Some((day.start, day.end)), |key| {
+                !held.contains(&(key.physical_table.clone(), key.slice.start_micros, key.slice.end_micros))
+            })
+        };
+        if forgotten > 0
+            && let Err(error) = self.commit_journal()
+        {
+            warn!(%error, project_id, source, event = "rollup_forget_built_failed");
+        }
+        let claims =
+            self.coverage_ledger.cells().into_iter().filter(|cell| cell.0 == source && cell.1 == project_id && date_start_micros(&cell.3) == Some(day.start));
+        let trimmed = claims
+            .filter_map(|cell| {
+                let ranges = held.iter().filter(|(tier, ..)| *tier == cell.2).map(|(_, start, end)| (*start, *end)).collect_vec();
+                let (kept, unheld): (Vec<_>, Vec<_>) = self
+                    .coverage_ledger
+                    .coverage(&cell)
+                    .into_iter()
+                    .partition(|entry| crate::rollup::ranges_cover(&ranges, (entry.start_micros, entry.end_micros - 1)));
+                (!unheld.is_empty()).then_some((cell, kept))
+            })
+            .collect_vec();
+        self.coverage_ledger.replace_many(trimmed);
     }
 
     /// Write the carried witnesses of `keys` through to the sidecar recovery applies over
@@ -12504,7 +12558,7 @@ mod rollup_noop_skip_tests {
                 }
                 "no_proof" => {
                     let mut journal = db.journal();
-                    journal.forget_built(&project, source, None);
+                    journal.forget_built(&project, source, None, |_| true);
                     journal.checkpoint()?;
                 }
                 _ => {}
@@ -13296,6 +13350,64 @@ mod rollup_noop_skip_tests {
         let (routed, served, after) = answer(&db).await?;
         assert!(routed, "the slice must still route after a restart");
         assert_eq!((served, after), (raw.clone(), raw), "and answer exactly as raw");
+        Ok(())
+    }
+
+    /// An update appends a version and a later compaction drops the old one, so the partition
+    /// returns to the row count the rollup recorded before the update. A restart must not
+    /// trust that count and serve the pre-update dimension.
+    #[test_case::test_case(false ; "updated then compacted before the restart")]
+    #[test_case::test_case(true ; "restarted between the update and the compaction")]
+    #[serial]
+    #[tokio::test]
+    async fn an_updated_slice_is_not_trusted_again_after_compaction(restart_first: bool) -> Result<()> {
+        let cfg = rollup_cfg("aliased_witness_restart");
+        let mut db = Arc::new(Database::with_config(Arc::clone(&cfg)).await?);
+        db.get_or_create_unified_table("otel_logs_and_spans").await?;
+        db.reconcile_maintenance_task_cursors().await?;
+        let project_id = format!("proj_{}", &uuid::Uuid::new_v4().to_string()[..8]);
+        let at = pin_tomorrow_noon().and_hms_opt(0, 1, 0).expect("valid minute").and_utc().timestamp_micros();
+        let span = |id: &str, kind: &str, at: i64| {
+            let mut span = test_span_ts(id, "op", &project_id, at);
+            span["kind"] = kind.into();
+            span
+        };
+        let insert = async |db: &Arc<Database>, rows| db.insert_records_batch(&project_id, "otel_logs_and_spans", vec![json_to_batch(rows)?], true, None).await;
+        insert(&db, vec![span("a", "before", at), span("b", "other", at + 1)]).await?;
+        db.reconcile_maintenance_task_cursors().await?;
+        assert!(advance_and_drain(&db).await? > 0, "today's slice must build");
+        db.recover_rollup_coverage("otel_logs_and_spans").await?;
+        insert(&db, vec![span("a", "after", at)]).await?;
+        let reopen = async || {
+            let db = Arc::new(Database::with_config(Arc::clone(&cfg)).await?);
+            db.get_or_create_unified_table("otel_logs_and_spans").await?;
+            db.seed_routing_from_ledger();
+            db.recover_rollup_coverage("otel_logs_and_spans").await?;
+            anyhow::Ok(db)
+        };
+        if restart_first {
+            drop(db);
+            db = reopen().await?;
+        }
+        dedup_unified(&db).await?;
+        db.plan_compaction_debt().await?;
+        assert!(db.run_coordinator_compaction_once(Operation::HotPacking).await?, "today's DV file is hot-packing debt");
+        let (lo, hi) = (at - 60_000_000, at + 3_540_000_000);
+        let sql = format!(
+            "SELECT kind, COUNT(*) AS c FROM otel_logs_and_spans WHERE project_id='{project_id}' AND timestamp >= to_timestamp_micros({lo}) \
+             AND timestamp < to_timestamp_micros({hi}) GROUP BY kind ORDER BY kind"
+        );
+        for restarted in [false, true] {
+            if restarted {
+                drop(db);
+                db = reopen().await?;
+            }
+            let mut ctx = Arc::clone(&db).create_session_context();
+            db.setup_session_context(&mut ctx)?;
+            let render = |batches: Vec<RecordBatch>| arrow::util::pretty::pretty_format_batches(&batches).map(|table| table.to_string());
+            let served = render(ctx.sql(&sql).await?.collect().await?)?;
+            assert!(served.contains("after") && !served.contains("before"), "restarted={restarted}: {served}");
+        }
         Ok(())
     }
 
