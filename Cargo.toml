@@ -34,7 +34,7 @@ regex = "1.11.1"
 # push, which busts cargo-chef's recipe.json and forces a full dependency
 # recompile in CI. Bump deliberately to pick up fork changes:
 #   cargo update -p deltalake --precise <new-sha>   (then update this rev)
-deltalake = { git = "https://github.com/tonyalaribe/delta-rs-timefusion.git", rev = "58e047ba84a5b140fdd2782c7ed4115aa98decc5", features = [
+deltalake = { git = "https://github.com/tonyalaribe/delta-rs-timefusion.git", rev = "ce10d020771138e846a943c3c8b758ee8422a086", features = [
   "datafusion",
   "s3",
 ] }
@@ -280,40 +280,40 @@ datafusion-postgres = { git = "https://github.com/apitoolkit/datafusion-postgres
 # DataFusion 56 with shared sort-buffer reservations, positional Parquet scan protection, SQL DEALLOCATE ALL,
 # a Boolean interleave fast path in the sort-merge builder, limits kept above windows (apache#26719), and the existing UPDATE FROM support.
 # Keep the workspace crates on one source so their public Rust types agree.
-datafusion = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-catalog = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-catalog-listing = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-common = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-common-runtime = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-datasource = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-datasource-arrow = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-datasource-csv = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-datasource-json = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-datasource-parquet = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-doc = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-execution = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-expr = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-expr-common = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-functions = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-functions-aggregate = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-functions-aggregate-common = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-functions-nested = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-functions-table = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-functions-window = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-functions-window-common = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-macros = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-optimizer = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-physical-expr = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-physical-expr-adapter = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-physical-expr-common = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-physical-optimizer = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-physical-plan = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-proto = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-proto-common = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-pruning = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-session = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-sql = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
-datafusion-proto-models = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "8d1d1b19d7ebd4e6dd9fe0cce7e8ba261511c639" }
+datafusion = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-catalog = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-catalog-listing = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-common = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-common-runtime = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-datasource = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-datasource-arrow = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-datasource-csv = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-datasource-json = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-datasource-parquet = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-doc = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-execution = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-expr = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-expr-common = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-functions = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-functions-aggregate = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-functions-aggregate-common = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-functions-nested = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-functions-table = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-functions-window = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-functions-window-common = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-macros = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-optimizer = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-physical-expr = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-physical-expr-adapter = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-physical-expr-common = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-physical-optimizer = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-physical-plan = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-proto = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-proto-common = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-pruning = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-session = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-sql = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
+datafusion-proto-models = { git = "https://github.com/tonyalaribe/datafusion.git", rev = "5f239eea88bfcc8fd4c2a9ac95f17eb6c664d7de" }
 # tikv-jemalloc-sys 0.6.1 vendored with a single build.rs delta: honour
 # `JEMALLOC_SYS_PROF_BACKTRACE` so the heap profiler can be built with a working
 # unwinder (`--enable-prof-libunwind`). Upstream passes `--enable-prof` alone and
