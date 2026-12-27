@@ -6996,7 +6996,7 @@ impl Database {
     /// certification, so it cannot have gained duplicates since that zero-drop pass.
     /// Shared by the sweep and the coordinator Dedup unit so the two skips cannot drift.
     fn partition_certified_clean(&self, key: &(String, String, String), files: &[String], visibility: &crate::read::CountFiles) -> bool {
-        !files.is_empty() && self.dedup_clean_fp.get(key).is_some_and(|cert| !cert.stale && cert.fp == partition_file_fp(files) && *cert.files == *visibility)
+        !files.is_empty() && self.dedup_clean_fp.get(key).is_some_and(|cert| !cert.stale && !cert.files.is_empty() && *cert.files == *visibility)
     }
 
     /// Apply the certification rule to one finished dedup pass and record the verdict.
@@ -7022,14 +7022,14 @@ impl Database {
             // Re-certifying at the SAME fingerprint continues the existing
             // certification: keeping the original `since` stops the sweep cadence from
             // capping every dwell at one tick.
-            let prior = self.dedup_clean_fp.get(&key).map(|e| e.value().clone()).filter(|prev| prev.fp == fp_post && *prev.files == post_visibility);
+            let prior = self.dedup_clean_fp.get(&key).map(|e| e.value().clone()).filter(|prev| *prev.files == post_visibility);
             // The file list the pass proved clean, kept so the per-FILE skip can ask
             // which of them are still live after the partition gains one.
             let files = Arc::new(post_visibility);
             if let Some(prev) = self
                 .dedup_clean_fp
                 .insert(key, Certification { fp: fp_post, since: prior.as_ref().map_or_else(std::time::Instant::now, |p| p.since), files, stale: false })
-                && prev.fp != fp_post
+                && prior.is_none()
             {
                 self.scan_metrics.record_cert_dwell(prev.since);
             }
@@ -7108,12 +7108,10 @@ impl Database {
             return (DedupSkipVerdict::Unresolved, HashSet::new());
         };
         for date in dates {
-            let mut by_pid = Self::group_by_pid(by_date.get(&date.to_string()).into_iter().flat_map(|(uris, _)| uris).cloned());
+            let by_pid = Self::group_by_pid(by_date.get(&date.to_string()).into_iter().flat_map(|(uris, _)| uris).cloned());
             // The sweep keys custom-project tables (no project_id= path
             // segment) under "default"; match its grouping exactly.
-            let Some((key_pid, files)) =
-                by_pid.remove(project_id).map(|f| (project_id.to_string(), f)).or_else(|| by_pid.remove("default").map(|f| ("default".to_string(), f)))
-            else {
+            let Some(key_pid) = [project_id, "default"].into_iter().find(|pid| by_pid.contains_key(*pid)).map(str::to_string) else {
                 continue; // no Delta files for this date → nothing to dedup
             };
             let fp_key = (key_pid, table_name.to_string(), date.to_string());
@@ -7154,7 +7152,7 @@ impl Database {
                 // `!cert.stale` is required, not decorative: a slice-derived
                 // certification proves one time window, never the day, and its
                 // fingerprint can still match the live partition.
-                Some(cert) if !cert.stale && cert.fp == partition_file_fp(&files) && *cert.files == visibility => {
+                Some(cert) if !cert.stale && !cert.files.is_empty() && *cert.files == visibility => {
                     certified_any = true;
                     certified_dates.insert(date.to_string());
                     continue;
@@ -7196,7 +7194,7 @@ impl Database {
                     // exactly once, on the transition.
                     match self.config.maintenance.timefusion_read_dedup_skip_per_file {
                         false => {
-                            if self.dedup_clean_fp.remove_if(&fp_key, |_, live| live.fp == cert.fp).is_some() {
+                            if self.dedup_clean_fp.remove_if(&fp_key, |_, live| live.files == cert.files).is_some() {
                                 self.scan_metrics.record_cert_dwell(cert.since);
                             }
                         }
@@ -9451,8 +9449,9 @@ impl Database {
                     // WARM BEFORE EVICT: a wave swaps K bins at once, so
                     // evicting first cold-starts the hottest query window.
                     let live_uris = self.swap_and_refresh_cache(table_ref, new_table, pre_uris.as_ref(), &markers).await;
-                    self.reindex_wave_outputs(table_ref, table_name, &fresh, &live_uris).await;
+                    // Before the slower reindex: a scan that meets the output first marks the proof stale.
                     self.carry_slice_witness(table_name, &fresh);
+                    self.reindex_wave_outputs(table_ref, table_name, &fresh, &live_uris).await;
                     self.record_wave_landed(&fresh, data_change, table_name);
                     self.warm_strip_bodies(table_ref, &fresh);
                     return WaveResult { landed: carried.tap_mut(|landed| landed.extend(fresh)), failed };
@@ -9515,9 +9514,10 @@ impl Database {
     /// A wave output holds a subset of its inputs' rows, so where slice coverage
     /// witnessed every input of a bin (same path and deletion vector), the outputs
     /// replace those inputs in the witnessed set and the coverage keeps its proof.
+    /// A live whole-day certification is carried the same way.
     fn carry_slice_witness(&self, table_name: &str, bins: &[StagedBin]) {
         let date_of = |add: &deltalake::kernel::Add| add.partition_values.get("date").cloned().flatten();
-        let mut carried = 0u64;
+        let (mut carried, mut certified) = (0u64, 0u64);
         for bin in bins {
             let outputs: Vec<&deltalake::kernel::Add> =
                 bin.adds.iter().filter_map(|action| if let deltalake::kernel::Action::Add(add) = action { Some(add) } else { None }).collect();
@@ -9526,24 +9526,33 @@ impl Database {
                 continue;
             }
             let key = (bin.project_id.clone(), table_name.to_string(), date);
-            let Some(mut coverage) = self.dedup_slice_coverage.get_mut(&key) else { continue };
-            if !bin.targets.iter().all(|add| coverage.files.get(&add.path) == Some(&add.deletion_vector)) {
-                continue;
-            }
-            for action in &bin.removes {
-                if let deltalake::kernel::Action::Remove(remove) = action {
-                    coverage.files.remove(&remove.path);
+            let witnessed = |files: &crate::read::CountFiles| bin.targets.iter().all(|add| files.get(&add.path) == Some(&add.deletion_vector));
+            let replace = |files: &mut crate::read::CountFiles| {
+                for action in &bin.removes {
+                    if let deltalake::kernel::Action::Remove(remove) = action {
+                        files.remove(&remove.path);
+                    }
                 }
+                files.extend(outputs.iter().map(|add| (add.path.clone(), add.deletion_vector.clone())));
+            };
+            if let Some(mut cert) = self.dedup_clean_fp.get_mut(&key).filter(|cert| !cert.stale && witnessed(&cert.files)) {
+                replace(Arc::make_mut(&mut cert.files));
+                certified += 1;
             }
-            for add in outputs {
-                coverage.files.insert(add.path.clone(), add.deletion_vector.clone());
+            if let Some(mut coverage) = self.dedup_slice_coverage.get_mut(&key).filter(|coverage| witnessed(&coverage.files)) {
+                replace(&mut coverage.files);
+                coverage.fp = partition_file_fp(&coverage.files.keys().cloned().collect::<Vec<_>>());
+                carried += 1;
             }
-            coverage.fp = partition_file_fp(&coverage.files.keys().cloned().collect::<Vec<_>>());
-            carried += 1;
+        }
+        if carried + certified > 0 {
+            metrics::counter!(scan_metric_names::CERT_WITNESS_CARRIED).increment(carried + certified);
         }
         if carried > 0 {
-            metrics::counter!(scan_metric_names::CERT_WITNESS_CARRIED).increment(carried);
             self.persist_slice_coverage();
+        }
+        if certified > 0 {
+            self.persist_certifications();
         }
     }
 
