@@ -170,7 +170,7 @@ impl Database {
                     && svc.config.is_table_indexed(table_name)
                 {
                     use crate::tantivy::search::{parquet_rel_of_uri, project_id_of_uri};
-                    let delta_store = { table_ref.read().await.log_store().object_store(None) };
+                    let delta_store = { table_ref.read().await.log_store().object_store() };
                     let added: Vec<(String, String, String)> = live_uris
                         .iter()
                         // `None` (file tracking off) behaves as the empty pre-set:
@@ -601,7 +601,7 @@ impl Database {
         // `?endpoint=...` query string `table_url()` may carry but URIs do not.
         let probe_uri = &uris[0];
         let table_prefix = table_uri.split('?').next().unwrap_or(&table_uri).trim_end_matches('/');
-        let object_store = log_store.object_store(None);
+        let object_store = log_store.object_store();
         let probe_tier = Self::probe_footer(&object_store, table_prefix, probe_uri, |pq| {
             pq.file_metadata()
                 .key_value_metadata()
@@ -1353,7 +1353,7 @@ impl Database {
             // already-staged parquet is cleaned so a mid-loop failure leaks nothing.
             let rewrite_permit = self.maintenance_rewrite_sem.acquire().await.map_err(|e| anyhow::anyhow!("maintenance rewrite semaphore closed: {e}"))?;
             let staging_table = { table_ref.read().await.clone() };
-            let stage_store = staging_table.log_store().object_store(None);
+            let stage_store = staging_table.log_store().object_store();
             // Shards have disjoint bucket ranges. The permit bounds concurrent
             // bins; `shard_k` bounds Arrow memory within each bin.
             let shard_k = dedup_shard_concurrency(decoded_budget, self.config.derived.cores).min(limits.map_or(usize::MAX, |l| l.max_concurrent_shards.max(1)));
@@ -1778,7 +1778,7 @@ impl Database {
                 })
                 .collect();
 
-            let stage_store = chunk_log_store.object_store(None);
+            let stage_store = chunk_log_store.object_store();
             let wave_id = uuid::Uuid::new_v4().to_string();
             // Crash-before-commit cleanup: the fresh-UUID `.bin` sidecars. Boot
             // reconcile must treat a COMMITTED `.bin` as live via the descriptor rule.
@@ -2496,7 +2496,10 @@ mod ordered_probe_contract_tests {
     use anyhow::Context;
     use datafusion::{
         common::tree_node::{TreeNode, TreeNodeRecursion},
-        physical_plan::{InputOrderMode, aggregates::AggregateExec, repartition::RepartitionExec},
+        physical_plan::{
+            aggregates::{AggregateExec, GroupClusteringMode},
+            repartition::RepartitionExec,
+        },
     };
     use deltalake::writer::DeltaWriter;
 
@@ -2606,7 +2609,7 @@ mod ordered_probe_contract_tests {
             }
             if let Some(aggregate) = node.downcast_ref::<AggregateExec>() {
                 aggregates += 1;
-                assert_eq!(*aggregate.input_order_mode() != InputOrderMode::Linear, ordered);
+                assert_eq!(*aggregate.group_clustering_mode() != GroupClusteringMode::None, ordered);
             }
             Ok(TreeNodeRecursion::Continue)
         })?;

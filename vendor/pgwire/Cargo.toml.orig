@@ -1,6 +1,6 @@
 [package]
 name = "pgwire"
-version = "0.41.0"
+version = "0.42.3"
 edition = "2024"
 authors = ["Ning Sun <sunng@pm.me>"]
 license = "MIT/Apache-2.0"
@@ -45,7 +45,7 @@ x509-certificate = { version = "0.25", optional = true }
 
 ## oauth
 jsonwebtoken = { version = "11", features = ["aws_lc_rs"], optional = true }
-rsa = { version = "0.9", optional = true }
+rsa = { version = "0.10", optional = true }
 reqwest = { version = "0.13", features = ["json", "rustls-no-provider"], optional = true }
 
 ## types
@@ -129,7 +129,7 @@ tokio = { version = "1.19", features = [
   "time",
 ] }
 rustls-pki-types = { version = "1.10" }
-rusqlite = { version = "0.40.0", features = ["column_decltype"] }
+rusqlite = { version = "0.41.0", features = ["column_decltype"] }
 
 ## for loading custom cert files
 rustls-pemfile = "2.0"
@@ -141,7 +141,7 @@ gluesql = { version = "0.20", default-features = false, features = [
 
 ## oauth
 jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
-rsa = { version = "0.9" }
+rsa = { version = "0.10" }
 reqwest = { version = "0.13", features = ["json"] }
 
 [patch.crates-io]
@@ -206,3 +206,15 @@ required-features = ["server-api-aws-lc-rs"]
 [[example]]
 name = "client"
 required-features = ["client-api"]
+
+[[test]]
+name = "copy_in_test"
+required-features = ["server-api"]
+
+[[test]]
+name = "fatal_error_test"
+required-features = ["server-api"]
+
+[[example]]
+name = "dynamic_auth"
+required-features = ["server-api-aws-lc-rs"]

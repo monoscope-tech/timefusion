@@ -4633,7 +4633,7 @@ impl Database {
             if let Ok(table_ref) = db.resolve_table(&project_id, &table_name).await {
                 let (store, table_uri) = {
                     let t = table_ref.read().await;
-                    (t.log_store().object_store(None), t.table_url().to_string())
+                    (t.log_store().object_store(), t.table_url().to_string())
                 };
                 db.warm_cache_for_uris(store, table_uri, uris, None, true).await;
             }
@@ -4677,7 +4677,7 @@ impl Database {
         tokio::spawn(async move {
             let (store, table_uri) = {
                 let t = table_ref.read().await;
-                (t.log_store().object_store(None), t.table_url().to_string())
+                (t.log_store().object_store(), t.table_url().to_string())
             };
             let table_path = table_path_in_bucket(table_cache_prefix(&table_uri));
             let store = store.as_ref();
@@ -4702,7 +4702,7 @@ impl Database {
             let t = table_ref.read().await;
             let today = Utc::now().date_naive();
             let files = t.snapshot().map(|s| s.log_data().iter().map(|f| (f.path().into_owned(), f.size() as u64)).collect_vec()).unwrap_or_default();
-            (rank_hot_bodies(files, &[today, today - chrono::Days::new(1)], caps.projects), t.log_store().object_store(None), t.table_url().to_string())
+            (rank_hot_bodies(files, &[today, today - chrono::Days::new(1)], caps.projects), t.log_store().object_store(), t.table_url().to_string())
         };
         let table_path = table_path_in_bucket(table_cache_prefix(&table_uri));
         let queue = hot_body_queue(ranked)
@@ -4755,7 +4755,7 @@ impl Database {
                     .filter_map(|(rel, size)| Some((crate::storage::date_partition_of(&rel).filter(|d| *d >= oldest)?, rel, size)))
                     .sorted_by(|a, b| b.0.cmp(&a.0))
                     .collect_vec();
-                (t.log_store().object_store(None), t.table_url().to_string(), files)
+                (t.log_store().object_store(), t.table_url().to_string(), files)
             };
             let table_path = table_path_in_bucket(table_cache_prefix(&table_uri));
             for (_, rel, size) in files {
@@ -4883,7 +4883,7 @@ impl Database {
                                 let (uris, store, table_uri) = {
                                     let table = table_ref.read().await;
                                     let uris: Vec<String> = file_uris(&table);
-                                    (uris, table.log_store().object_store(None), table.table_url().to_string())
+                                    (uris, table.log_store().object_store(), table.table_url().to_string())
                                 };
                                 info!("bootstrap.phase=table_preload table={table_name} files={} elapsed_ms={}", uris.len(), t.elapsed().as_millis());
                                 // Bodies warm too, but paced and skip-if-cached; 0
@@ -4984,7 +4984,7 @@ impl Database {
                 (live_uris.iter().filter(|u| !pre.contains(*u)).cloned().collect(), pre.iter().filter(|u| !live_set.contains(u.as_str())).cloned().collect())
             },
         );
-        let warm_store = new_table.log_store().object_store(None);
+        let warm_store = new_table.log_store().object_store();
         let warm_table_uri = new_table.table_url().to_string();
         self.persist_snapshot(&new_table);
         {
@@ -7473,7 +7473,7 @@ async fn relax_not_null(table_ref: &Arc<RwLock<DeltaTable>>, want: &arrow_schema
     if relaxed.is_empty() {
         return Ok(relaxed);
     }
-    let metadata = snapshot.metadata().clone().with_schema(&schema)?;
+    let metadata = MetadataExt::with_schema(snapshot.metadata().clone(), &schema)?;
     let op = deltalake::protocol::DeltaOperation::Write { mode: deltalake::protocol::SaveMode::Append, partition_by: None, predicate: None };
     let committed = deltalake::kernel::transaction::CommitBuilder::from(base_commit_properties())
         .with_actions(vec![Action::Metadata(metadata)])

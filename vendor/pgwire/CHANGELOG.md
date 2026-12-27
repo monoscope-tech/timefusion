@@ -1,10 +1,106 @@
 # Changelog
-
+10;rgb:cdcd/d6d6/f4f4
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.42.3] - 2026-11-13
+
+### Fixed
+
+- Return errors instead of panicking on truncated frontend and backend message
+  bodies. [#483]
+- Isolate message bodies during decoding so malformed frames cannot consume bytes
+  from subsequent frames. [#484]
+
+## [0.42.2] - 2026-11-09
+
+### Fixed
+
+- Server: refuse the connection when plaintext data arrives between the
+  `SSLRequest` and the TLS handshake, instead of decoding it inside the
+  encrypted session after the handshake completes (CVE-2021-23214 shape).
+  [GHSA-95f6-gpr7-g65r]
+  Previously, a client or an on-path attacker could pipeline a plaintext
+  `Startup` and queries right after the `SSLRequest`; those messages were
+  carried across the TLS upgrade and executed as if the authenticated TLS
+  client had sent them, with `is_secure()` reporting `true`. Introduced in
+  0.34.2.
+
+## [0.42.1] - 2026-10-21
+
+### Fixed
+
+- SCRAM channel binding negotiation and proof validation, aligning with
+  RFC 5802 section 6. [#476]
+  - reject a `p=` gs2 channel binding flag in the client-first message
+    when no server certificate is configured, or when it names a binding
+    type other than `tls-server-end-point`; previously a client could
+    request an unsupported channel binding on the plain `SCRAM-SHA-256`
+    mechanism and still authenticate
+  - reject the `y` gs2 flag when the server supports channel binding,
+    preventing downgrade attacks where a MITM strips the `-PLUS`
+    mechanism from the advertisement
+  - reject overlong or short client proofs on the verifier-based path;
+    the proof must be exactly one hash output long (32 bytes for
+    SHA-256). Previously trailing bytes were silently truncated by the
+    proof verification, so a valid proof with appended junk still
+    authenticated
+
+## [0.42.0] - 2026-10-20
+
+### Added
+
+- Composable startup authentication API. [#469]
+  - `AuthMechanism`: stateful, per-connection authentication state
+    machines, driven by `begin`/`next` until `AuthState::Ok` or
+    `AuthState::Failed`
+  - `AuthMechanismFactory`: creates a fresh mechanism per connection;
+    implemented by `CleartextPasswordAuth`, `Md5PasswordAuth`, the
+    `SaslMechanisms` registry, `ScramAuth` and `Oauth`
+  - `AuthDriver`: reusable mechanism driver for custom `StartupHandler`
+    implementations; runs the mechanism state machine and completes the
+    startup protocol
+- `AuthSource::get_scram_secret` returning `ScramSecret`: servers that
+  only store postgres-style SCRAM verifiers (`stored_key`/`server_key`)
+  can now authenticate without password material. [#469]
+- `PgWireError::NoAuthenticationInProgress`, returned when a
+  password-family message arrives while no authentication handshake is
+  running. [#469]
+- `LoginInfo` now carries the TLS context (`sni_server_name`,
+  `client_certificates`), so `AuthSource` implementations can make
+  certificate-based decisions
+- `AuthSource` is now identity-aware (`AuthSource<I>`):
+  `verify_password` delegates verification to the source and returns
+  the authenticated identity (default: compare against
+  `get_password`); `get_scram_secret` returns the identity alongside
+  the credential.
+
+### Changed
+
+- `CleartextPasswordAuthStartupHandler`, `Md5PasswordAuthStartupHandler`
+  and `SASLAuthStartupHandler` are now implemented over `AuthDriver` and
+  the mechanism API. Per-connection authentication state no longer lives
+  in the shared handler, fixing interleaved authentication state when a
+  single handler serves concurrent connections. [#469]
+- SCRAM parser strictness, aligning with postgres and RFC5802:
+  - reject non-empty `authzid` in the client-first message
+  - reject the reserved `m=` attribute in client-first and server-first
+    messages
+  - reject selections of non-advertised SASL mechanism names
+  - verify the client-final nonce against the server-first nonce
+- SCRAM proofs are now verified against the messages exactly as
+  transmitted, so clients sending optional RFC5802 extensions no longer
+  fail authentication. Both server and client sides.
+
+## [0.41.1] - 2026-09-29
+
+### Changed
+
+- Set `tcp_nodelay` for client socket. `client-api`. [#464]
+- Reject messages other than `Sync` and `Flush` during `COPY FROM STDIN`. [#465],[#466]
 
 ## [0.41.0] - 2026-09-04
 

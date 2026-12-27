@@ -177,7 +177,7 @@ async fn a_staged_bin_whose_inputs_were_rewritten_is_declined_and_reclaimed() ->
     let orphans: Vec<&String> = staged.iter().filter(|p| !after.contains(p)).collect();
     assert!(!orphans.is_empty(), "the twin's output should still be sitting there before reconcile");
     env.db().reconcile_staged_intents(&table_ref, TABLE).await;
-    let store = { table_ref.read().await.log_store().object_store(None) };
+    let store = { table_ref.read().await.log_store().object_store() };
     for orphan in &orphans {
         let head = object_store::ObjectStoreExt::head(store.as_ref(), &object_store::path::Path::from(orphan.as_str())).await;
         assert!(matches!(head, Err(object_store::Error::NotFound { .. })), "reconcile must delete the declined bin's staged parquet: {orphan}");

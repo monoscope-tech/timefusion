@@ -727,7 +727,6 @@ fn parameterize_statement(stmt: &Statement, base: usize, include_strings: bool) 
                     expr: Box::new(placeholder),
                     data_type: SqlDataType::Timestamp(Some(6), TimezoneInfo::Tz),
                     format: None,
-                    array: false,
                 };
             }
             // Every arm BELOW this sentinel requires `include_strings`; the time-fn

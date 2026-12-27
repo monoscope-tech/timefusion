@@ -279,7 +279,7 @@ impl ProjectRoutingTable {
     /// Table columns the in-memory leg must carry: the projection plus the sorting columns and
     /// `timestamp`, ascending. `None` = every column. Copying only these is what makes the leg's
     /// filter and sort cheap on a ~90-column table.
-    fn mem_leg_columns(&self, projection: Option<&Vec<usize>>) -> Option<Vec<usize>> {
+    fn mem_leg_columns(&self, projection: Option<&[usize]>) -> Option<Vec<usize>> {
         let sorting = crate::schema::get_schema(&self.table_name).into_iter().flat_map(|t| t.sorting_columns.iter().map(|c| c.name.as_str()));
         let named = sorting.chain(["timestamp"]).filter_map(|name| self.schema.index_of(name).ok());
         let keep: Vec<usize> = projection?.iter().copied().chain(named).sorted_unstable().dedup().collect();
@@ -294,14 +294,14 @@ impl ProjectRoutingTable {
     /// `keep`: the table columns `partitions` were narrowed to, ascending; `projection` is
     /// still in table-schema indices and is remapped onto them.
     fn create_memory_exec(
-        &self, partitions: &[Vec<RecordBatch>], projection: Option<&Vec<usize>>, keep: Option<&[usize]>, sorted: bool,
+        &self, partitions: &[Vec<RecordBatch>], projection: Option<&[usize]>, keep: Option<&[usize]>, sorted: bool,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let (schema, projection) = match keep {
             Some(keep) => (
                 Arc::new(self.schema.project(keep)?),
                 projection.map(|p| p.iter().map(|i| keep.binary_search(i).expect("keep holds the projection")).collect()),
             ),
-            None => (self.schema.clone(), projection.cloned()),
+            None => (self.schema.clone(), projection.map(<[usize]>::to_vec)),
         };
         let mem_source = MemorySourceConfig::try_new(partitions, schema.clone(), projection).map_err(|e| DataFusionError::External(Box::new(e)))?;
 
@@ -349,7 +349,7 @@ impl ProjectRoutingTable {
     /// compaction cannot shift rows out of it.
     #[allow(clippy::too_many_arguments)]
     async fn scan_delta_table(
-        &self, table: &DeltaTable, state: &dyn Session, projection: Option<&Vec<usize>>, filters: &[Expr], limit: Option<usize>,
+        &self, table: &DeltaTable, state: &dyn Session, projection: Option<&[usize]>, filters: &[Expr], limit: Option<usize>,
         include_files: Option<&HashSet<String>>, row_selections: Option<&HashMap<String, Vec<u64>>>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let project_id = self.project_of(filters);
@@ -588,7 +588,7 @@ impl ProjectRoutingTable {
     /// snapshot—it cannot move a file between the two legs or drop it.
     #[allow(clippy::too_many_arguments)]
     async fn scan_delta_with_tantivy(
-        &self, table: &DeltaTable, state: &dyn Session, projection: Option<&Vec<usize>>, filters: &[Expr], limit: Option<usize>, id_filter: Option<&Expr>,
+        &self, table: &DeltaTable, state: &dyn Session, projection: Option<&[usize]>, filters: &[Expr], limit: Option<usize>, id_filter: Option<&Expr>,
         covered_files: Option<&HashSet<String>>, zero_hit_files: Option<&HashSet<String>>, row_selections: Option<&HashMap<String, Vec<u64>>>,
         query_time_range: Option<(i64, i64)>, bloom_rejected: Option<&HashSet<String>>, date_restrict: Option<&HashSet<String>>,
         file_restrict: Option<&HashSet<String>>,
@@ -660,11 +660,10 @@ impl ProjectRoutingTable {
     /// a granted skip means no MemBuffer leg is in play.
     #[allow(clippy::too_many_arguments)]
     async fn scan_delta_only(
-        &self, state: &dyn Session, projection: Option<&Vec<usize>>, optimized_filters: &[Expr], unstripped_filters: &[Expr], project: Option<&str>,
-        query_time_range: Option<(i64, i64)>, dedup_keys: &[String], clean_projection: Option<&Vec<usize>>, tombstone: &Option<String>,
-        orig_limit: Option<usize>, limit: Option<usize>, readmit_mutable_filters: bool, tantivy_id_filter: Option<&Expr>,
-        tantivy_covered_files: Option<&HashSet<String>>, tantivy_exclude: Option<&HashSet<String>>, tantivy_row_selections: Option<&HashMap<String, Vec<u64>>>,
-        bloom_rejected: Option<&HashSet<String>>,
+        &self, state: &dyn Session, projection: Option<&[usize]>, optimized_filters: &[Expr], unstripped_filters: &[Expr], project: Option<&str>,
+        query_time_range: Option<(i64, i64)>, dedup_keys: &[String], clean_projection: Option<&[usize]>, tombstone: &Option<String>, orig_limit: Option<usize>,
+        limit: Option<usize>, readmit_mutable_filters: bool, tantivy_id_filter: Option<&Expr>, tantivy_covered_files: Option<&HashSet<String>>,
+        tantivy_exclude: Option<&HashSet<String>>, tantivy_row_selections: Option<&HashMap<String, Vec<u64>>>, bloom_rejected: Option<&HashSet<String>>,
     ) -> DFResult<(DedupSkipVerdict, Vec<Arc<dyn ExecutionPlan>>, Vec<Arc<dyn ExecutionPlan>>)> {
         let project_id = project.unwrap_or(&self.default_project);
         let delta_table = self.database.resolve_table(project_id, &self.table_name).await?;
@@ -790,7 +789,7 @@ impl ProjectRoutingTable {
     /// Shared tail of the Delta scan: projection-index translation into the
     /// provider's schema, the provider scan itself, and type coercion.
     async fn scan_via_provider(
-        &self, provider: Arc<dyn TableProvider>, state: &dyn Session, projection: Option<&Vec<usize>>, filters: &[Expr], limit: Option<usize>,
+        &self, provider: Arc<dyn TableProvider>, state: &dyn Session, projection: Option<&[usize]>, filters: &[Expr], limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         // DataFusion passes indices against `ProjectRoutingTable.schema`; the delta
         // provider expects indices against its own schema.
@@ -809,7 +808,7 @@ impl ProjectRoutingTable {
 
         let started = std::time::Instant::now();
         let pushed: Vec<Expr> = filters.iter().map(|f| self.in_list_as_equalities(f)).collect();
-        let delta_plan = provider.scan(state, translated_projection.as_ref(), &pushed, limit).await;
+        let delta_plan = provider.scan(state, translated_projection.as_deref(), &pushed, limit).await;
         metrics::counter!(scan_metric_names::PROVIDER_SCAN_TOTAL).increment(1);
         metrics::counter!(scan_metric_names::PROVIDER_SCAN_US_TOTAL).increment(started.elapsed().as_micros() as u64);
         crate::observability::record_plan_phase(crate::observability::PlanPhase::ScanProvider, started);
@@ -920,9 +919,7 @@ impl ProjectRoutingTable {
 
     /// The scan proper: one plan over the whole window. `scan` calls it directly, or once per
     /// layout run (`scan_layout_runs`), which therefore never splits again.
-    async fn scan_whole(
-        &self, state: &dyn Session, projection: Option<&Vec<usize>>, filters: &[Expr], limit: Option<usize>,
-    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+    async fn scan_whole(&self, state: &dyn Session, projection: Option<&[usize]>, filters: &[Expr], limit: Option<usize>) -> DFResult<Arc<dyn ExecutionPlan>> {
         let span = tracing::Span::current();
         let scan_start = std::time::Instant::now();
         let scan_metrics = self.database.scan_metrics.clone();
@@ -1139,7 +1136,7 @@ impl ProjectRoutingTable {
         let tombstone: Option<String> = table_schema.and_then(|s| s.tombstone_column.clone());
         // Only DedupExec needs keys and the tiebreaker. Both sides need the tombstone
         // until after they are united, including a certified side with no dedup.
-        let mut clean_projection = projection.cloned();
+        let mut clean_projection = projection.map(<[usize]>::to_vec);
         let mut tombstone_keep = None;
         let mut output_projection: Option<Vec<usize>> = None;
         let mut scan_projection = None;
@@ -1156,8 +1153,8 @@ impl ProjectRoutingTable {
             }
             scan_projection = Some(augmented);
         }
-        let projection = scan_projection.as_ref();
-        let clean_projection = clean_projection.as_ref();
+        let projection = scan_projection.as_deref();
+        let clean_projection = clean_projection.as_deref();
         let orig_limit = limit;
         let limit = limit.filter(|_| dedup_keys.is_empty() && tombstone.is_none());
 
@@ -1511,13 +1508,13 @@ impl ProjectRoutingTable {
     /// sharing its timestamp — fall in one run, and each run plans with its own Delta leg's
     /// ordering instead of one union whose legs disagree and drop the whole scan to full-set dedup.
     async fn scan_layout_runs(
-        &self, state: &dyn Session, projection: Option<&Vec<usize>>, filters: &[Expr], limit: Option<usize>, runs: Vec<(i64, i64)>,
+        &self, state: &dyn Session, projection: Option<&[usize]>, filters: &[Expr], limit: Option<usize>, runs: Vec<(i64, i64)>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let time = crate::schema::schema_or_default(&self.table_name).time_column_name();
         let ts = self.schema.index_of(time)?;
         let widened = projection.filter(|p| !p.contains(&ts)).map(|p| p.iter().copied().chain([ts]).collect::<Vec<_>>());
         let at = |micros: i64| lit(ScalarValue::TimestampMicrosecond(Some(micros), Some("UTC".into())));
-        let widened = widened.as_ref();
+        let widened = widened.as_deref();
         let piece = |(start, end): (i64, i64)| async move {
             let range = col(time).gt_eq(at(start)).and(col(time).lt(at(end)));
             let scoped: Vec<Expr> = filters.iter().cloned().chain([range.clone()]).collect();
@@ -2459,7 +2456,7 @@ impl TableProvider for ProjectRoutingTable {
             parquet.selected_row_groups = Empty,
         )
     )]
-    async fn scan(&self, state: &dyn Session, projection: Option<&Vec<usize>>, filters: &[Expr], limit: Option<usize>) -> DFResult<Arc<dyn ExecutionPlan>> {
+    async fn scan(&self, state: &dyn Session, projection: Option<&[usize]>, filters: &[Expr], limit: Option<usize>) -> DFResult<Arc<dyn ExecutionPlan>> {
         let started = std::time::Instant::now();
         let plan = match self.layout_runs(filters).await {
             Some(runs) => self.scan_layout_runs(state, projection, filters, limit, runs).await,

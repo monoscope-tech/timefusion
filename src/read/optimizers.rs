@@ -453,10 +453,6 @@ impl datafusion::optimizer::OptimizerRule for VariantScanSchemaRestore {
         "variant_scan_schema_restore"
     }
 
-    fn supports_rewrite(&self) -> bool {
-        true
-    }
-
     fn rewrite(&self, plan: LogicalPlan, _config: &dyn datafusion::optimizer::OptimizerConfig) -> Result<Transformed<LogicalPlan>> {
         // DML input scans are VariantInsertRewriter's; re-typing them here would
         // mismatch the writer.
@@ -1486,7 +1482,7 @@ pub struct PgCoalesceUdf {
 /// DataFusion version `PgCoalesceUdf`'s method forwarding was last audited
 /// against. A datafusion bump breaks the build here on purpose: re-audit
 /// `ScalarUDFImpl` for new methods, forward them above, then bump this.
-const AUDITED_DATAFUSION_VERSION: &str = "55.1.0";
+const AUDITED_DATAFUSION_VERSION: &str = "56.0.0";
 // Byte loop because `&str` equality isn't const-callable on stable.
 const _: () = {
     let (a, b) = (datafusion::DATAFUSION_VERSION.as_bytes(), AUDITED_DATAFUSION_VERSION.as_bytes());
@@ -1536,6 +1532,12 @@ impl datafusion::logical_expr::ScalarUDFImpl for PgCoalesceUdf {
     }
     fn is_strict(&self) -> bool {
         self.inner.inner().is_strict()
+    }
+    fn should_evaluate_const(&self, args: &[&ScalarValue]) -> bool {
+        self.inner.inner().should_evaluate_const(args)
+    }
+    fn supports_range_key_locality_analysis(&self, argument_types: &[DataType], literal_arguments: &[Option<&ScalarValue>]) -> bool {
+        self.inner.inner().supports_range_key_locality_analysis(argument_types, literal_arguments)
     }
     fn strictly_order_preserving(&self, inputs: &[datafusion::logical_expr::sort_properties::ExprProperties]) -> Result<bool> {
         self.inner.inner().strictly_order_preserving(inputs)
@@ -1718,17 +1720,11 @@ mod pg_array_literal_rewriter_tests {
     fn rewrites_inside_table_scan_filters() {
         use datafusion::{
             arrow::datatypes::{Field, Schema},
-            logical_expr::{
-                col, lit,
-                logical_plan::builder::{LogicalPlanBuilder, LogicalTableSource},
-            },
+            logical_expr::{col, lit, logical_plan::builder::table_scan_with_filters},
         };
         let schema = Schema::new(vec![Field::new("hashes", DataType::List(Field::new("item", DataType::Utf8, true).into()), true)]);
         let coalesce = Expr::ScalarFunction(ScalarFunction::new_udf(datafusion::functions::core::coalesce(), vec![col("hashes"), lit("{}")]));
-        let scan = LogicalPlanBuilder::scan_with_filters("t", Arc::new(LogicalTableSource::new(schema.into())), None, vec![coalesce.eq(col("hashes"))])
-            .unwrap()
-            .build()
-            .unwrap();
+        let scan = table_scan_with_filters(Some("t"), &schema, None, vec![coalesce.eq(col("hashes"))]).unwrap().build().unwrap();
         let analyzed = PgArrayLiteralRewriter.analyze(scan, &ConfigOptions::default()).unwrap();
         let LogicalPlan::TableScan(ts) = analyzed else { panic!("expected TableScan") };
         let Expr::BinaryExpr(be) = &ts.filters[0] else { panic!("expected eq filter") };

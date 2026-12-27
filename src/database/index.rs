@@ -280,7 +280,7 @@ impl Database {
             let t = table_ref.read().await;
             let sizes: HashMap<String, u64> =
                 t.snapshot().map(|s| s.log_data().iter().map(|f| (f.path().into_owned(), f.size() as u64)).collect()).unwrap_or_default();
-            (t.get_file_uris()?.collect::<Vec<String>>(), sizes, t.log_store().object_store(None))
+            (t.get_file_uris()?.collect::<Vec<String>>(), sizes, t.log_store().object_store())
         };
         let by_pid: HashMap<String, Vec<String>> = uris
             .into_iter()
@@ -400,7 +400,7 @@ impl Database {
                     let t = table_ref.read().await;
                     let Ok(snapshot) = t.snapshot() else { continue };
                     let rels: Vec<(String, u64)> = snapshot.log_data().iter().map(|f| (f.path().into_owned(), f.size() as u64)).collect();
-                    (rels, t.log_store().object_store(None))
+                    (rels, t.log_store().object_store())
                 };
                 // Group by (project, date); newest dates first so hot partitions converge first.
                 let mut cells: Vec<_> = rels

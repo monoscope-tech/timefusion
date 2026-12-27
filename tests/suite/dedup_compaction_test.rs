@@ -3309,7 +3309,7 @@ async fn dv_window_filters_before_read_dedup() -> Result<()> {
     let sql = format!("SELECT id FROM mor_dormant WHERE project_id = '{project_id}' AND timestamp >= '{}' AND timestamp < '{}'", at(10), at(15));
     let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
     let scan = rendered(&plan);
-    assert!(scan.contains(" predicate=") && scan.contains("__tf_dv_position"), "masked scan lost Parquet pushdown: {scan}");
+    assert!(scan.contains(" predicate=") && scan.contains("__delta_rs_physical_position"), "masked scan lost Parquet pushdown: {scan}");
     let batches = datafusion::physical_plan::collect(plan.clone(), ctx.task_ctx()).await?;
     let mut ids = col0_strings(&batches);
     ids.sort();

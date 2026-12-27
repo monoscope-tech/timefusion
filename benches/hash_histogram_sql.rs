@@ -232,7 +232,7 @@ async fn main() -> Result<()> {
         db.insert_records_batch(&project, TABLE, vec![json_to_batch_for(TABLE, records)?], true, None).await?;
     }
     let table = db.resolve_table(&project, TABLE).await?;
-    let store = table.read().await.log_store().object_store(None);
+    let store = table.read().await.log_store().object_store();
     for uri in db.list_file_uris(&project, TABLE).await? {
         indexer.build_index_for_file(TABLE, &project, parquet_rel_of_uri(&uri).context("missing Parquet path")?, &uri, store.clone()).await?;
     }

@@ -1353,7 +1353,7 @@ impl TableProvider for StatsTableProvider {
         TableType::View
     }
 
-    async fn scan(&self, state: &dyn Session, projection: Option<&Vec<usize>>, filters: &[Expr], limit: Option<usize>) -> DFResult<Arc<dyn ExecutionPlan>> {
+    async fn scan(&self, state: &dyn Session, projection: Option<&[usize]>, filters: &[Expr], limit: Option<usize>) -> DFResult<Arc<dyn ExecutionPlan>> {
         // Build a fresh batch on every scan — counters move, we want point-in-time.
         let batch = self.snapshot_batch()?;
         let mem = MemTable::try_new(Arc::clone(&*STATS_SCHEMA), vec![vec![batch]])?;

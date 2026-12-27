@@ -474,7 +474,7 @@ mod builder_tests {
             }
             async fn complete(&mut self) -> object_store::Result<object_store::PutResult> {
                 self.done.lock().unwrap().0 = true;
-                Ok(object_store::PutResult { e_tag: None, version: None })
+                Ok(object_store::PutResult { e_tag: None, version: None, extensions: Default::default() })
             }
             async fn abort(&mut self) -> object_store::Result<()> {
                 self.done.lock().unwrap().1 = true;

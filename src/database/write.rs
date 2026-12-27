@@ -1,6 +1,10 @@
 //! Write path: insert/staged-commit machinery, flush-time sort, runtime envs,
 //! per-table locks, staged writes, watermark reconciliation.
 use super::*;
+use deltalake::{
+    kernel::transaction::TransactionError,
+    logstore::{CommitOrBytes, CommitResponse, Committer, PayloadKind},
+};
 
 /// Shared OCC retry budget for the staged and merge commit loops.
 const MAX_COMMIT_RETRIES: u32 = 5;
@@ -16,15 +20,16 @@ fn contains_flush(actions: &[deltalake::kernel::Action], commit_id: &str) -> boo
 /// Observe the publication boundary of WriteBuilder, whose upload and commit
 /// errors otherwise have the same type. Confirm an accepted request retry
 /// before Delta's OCC loop can republish the same flush at another version.
+#[derive(Clone)]
 pub(super) struct FlushPublication {
     inner: deltalake::logstore::LogStoreRef,
-    version: parking_lot::Mutex<Option<deltalake::kernel::Version>>,
+    version: Arc<parking_lot::Mutex<Option<deltalake::kernel::Version>>>,
     journal: Option<(Arc<crate::write::wal::FlushPublicationJournal>, crate::write::wal::FlushPublicationTarget)>,
 }
 
 impl FlushPublication {
     pub(super) fn new(inner: deltalake::logstore::LogStoreRef) -> Self {
-        Self { inner, version: parking_lot::Mutex::new(None), journal: None }
+        Self { inner, version: Arc::default(), journal: None }
     }
 
     fn with_journal(mut self, journal: Option<Arc<crate::write::wal::FlushPublicationJournal>>, table_id: &str) -> Self {
@@ -60,58 +65,20 @@ impl deltalake::logstore::LogStore for FlushPublication {
         self.inner.read_commit_entry(version).await
     }
 
-    async fn write_commit_entry(
-        &self, version: deltalake::kernel::Version, commit: deltalake::logstore::CommitOrBytes, operation_id: uuid::Uuid,
-    ) -> std::result::Result<(), deltalake::kernel::transaction::TransactionError> {
-        if let Some((journal, target)) = &self.journal {
-            let payload = match &commit {
-                deltalake::logstore::CommitOrBytes::LogBytes(bytes) => Some(bytes.as_ref()),
-                deltalake::logstore::CommitOrBytes::TmpCommit(_) => None,
-            };
-            journal.record_version(version, target.clone(), payload).map_err(|source| deltalake::kernel::transaction::TransactionError::LogStoreError {
-                msg: "could not persist flush publication version".to_owned(),
-                source: Box::new(source),
-            })?;
-        }
-        *self.version.lock() = Some(version);
-        let payload = match &commit {
-            deltalake::logstore::CommitOrBytes::LogBytes(bytes) if self.journal.is_some() => Some(bytes.clone()),
-            _ => None,
-        };
-        let result = self.inner.write_commit_entry(version, commit, operation_id).await;
-        if matches!(&result, Err(deltalake::kernel::transaction::TransactionError::VersionAlreadyExists(_)))
-            && let Some(payload) = payload
-        {
-            match self.inner.read_commit_entry(version).await {
-                Ok(Some(landed)) if landed == payload => return Ok(()),
-                Ok(Some(_)) => {} // A foreign immutable payload permits the OCC retry.
-                outcome => {
-                    return Err(deltalake::kernel::transaction::TransactionError::LogStoreError {
-                        msg: format!("could not reconcile an occupied flush publication version: {outcome:?}"),
-                        source: Box::new(InconclusiveCommit),
-                    });
-                }
-            }
-        }
-        result
-    }
-
-    async fn abort_commit_entry(
-        &self, version: deltalake::kernel::Version, commit: deltalake::logstore::CommitOrBytes, operation_id: uuid::Uuid,
-    ) -> std::result::Result<(), deltalake::kernel::transaction::TransactionError> {
-        self.inner.abort_commit_entry(version, commit, operation_id).await
-    }
-
     async fn get_latest_version(&self, start: deltalake::kernel::Version) -> deltalake::DeltaResult<deltalake::kernel::Version> {
         self.inner.get_latest_version(start).await
     }
 
-    fn object_store(&self, operation_id: Option<uuid::Uuid>) -> Arc<dyn object_store::ObjectStore> {
-        self.inner.object_store(operation_id)
+    fn object_store(&self) -> Arc<dyn object_store::ObjectStore> {
+        self.inner.object_store()
     }
 
-    fn root_object_store(&self, operation_id: Option<uuid::Uuid>) -> Arc<dyn object_store::ObjectStore> {
-        self.inner.root_object_store(operation_id)
+    fn root_object_store(&self) -> Arc<dyn object_store::ObjectStore> {
+        self.inner.root_object_store()
+    }
+
+    fn committer(&self) -> Arc<dyn Committer> {
+        Arc::new(PublicationCommitter { publication: self.clone(), inner: self.inner.committer() })
     }
 
     fn config(&self) -> &deltalake::logstore::LogStoreConfig {
@@ -121,9 +88,54 @@ impl deltalake::logstore::LogStore for FlushPublication {
     fn root_url(&self) -> &url::Url {
         self.inner.root_url()
     }
+}
 
-    fn transaction_url(&self, operation_id: Option<uuid::Uuid>) -> deltalake::DeltaResult<url::Url> {
-        self.inner.transaction_url(operation_id)
+/// Records each attempted version in the [`FlushPublication`] before the inner committer sees it.
+struct PublicationCommitter {
+    publication: FlushPublication,
+    inner: Arc<dyn Committer>,
+}
+
+#[async_trait]
+impl Committer for PublicationCommitter {
+    async fn commit(&self, version: deltalake::kernel::Version, commit: CommitOrBytes) -> std::result::Result<CommitResponse, TransactionError> {
+        let FlushPublication { inner: store, version: attempted, journal } = &self.publication;
+        let payload = match &commit {
+            CommitOrBytes::LogBytes(bytes) => Some(bytes.clone()),
+            _ => None,
+        };
+        if let Some((journal, target)) = journal {
+            journal.record_version(version, target.clone(), payload.as_deref()).map_err(|source| TransactionError::LogStoreError {
+                msg: "could not persist flush publication version".to_owned(),
+                source: Box::new(source),
+            })?;
+        }
+        *attempted.lock() = Some(version);
+        let result = self.inner.commit(version, commit).await;
+        if matches!(&result, Ok(CommitResponse::Conflict { .. }) | Err(TransactionError::VersionAlreadyExists(_)))
+            && journal.is_some()
+            && let Some(payload) = payload
+        {
+            match store.read_commit_entry(version).await {
+                Ok(Some(landed)) if landed == payload => return Ok(CommitResponse::Committed),
+                Ok(Some(_)) => {} // A foreign immutable payload permits the OCC retry.
+                outcome => {
+                    return Err(TransactionError::LogStoreError {
+                        msg: format!("could not reconcile an occupied flush publication version: {outcome:?}"),
+                        source: Box::new(InconclusiveCommit),
+                    });
+                }
+            }
+        }
+        result
+    }
+
+    async fn abort(&self, version: deltalake::kernel::Version, commit: CommitOrBytes) -> std::result::Result<(), TransactionError> {
+        self.inner.abort(version, commit).await
+    }
+
+    fn payload_kind(&self) -> PayloadKind {
+        self.inner.payload_kind()
     }
 }
 
@@ -561,7 +573,7 @@ impl Database {
                 // A missing log is the normal first open of a new table; loading it anyway makes
                 // the kernel log an ERROR (filing a critical issue) before we create it.
                 let probe = builder()?.build()?;
-                anyhow::ensure!(has_delta_log(probe.log_store().object_store(None).as_ref()).await, "table at '{storage_uri}' has no _delta_log yet");
+                anyhow::ensure!(has_delta_log(probe.log_store().object_store().as_ref()).await, "table at '{storage_uri}' has no _delta_log yet");
                 builder()?.load().await.map_err(|e| anyhow::anyhow!("Failed to load table: {}", e))?
             }
         };
@@ -678,7 +690,7 @@ impl Database {
         let writer_properties = self.create_writer_properties(schema, self.config.parquet.timefusion_zstd_compression_level, sorted);
 
         let staging_table = { table_ref.read().await.clone() };
-        let stage_store = staging_table.log_store().object_store(None);
+        let stage_store = staging_table.log_store().object_store();
         let staged_writer = deltalake::writer::RecordBatchWriter::for_table(&staging_table)
             .inspect_err(|e| debug!("RecordBatchWriter::for_table failed, using merge path: {}", e))
             .ok()
@@ -1296,7 +1308,7 @@ impl Database {
         }
         // Capture the store off the committed handle so the warm task never
         // re-resolves the table.
-        let (warm_store, warm_table_uri) = (new_table.log_store().object_store(None), new_table.table_url().to_string());
+        let (warm_store, warm_table_uri) = (new_table.log_store().object_store(), new_table.table_url().to_string());
         self.persist_snapshot(&new_table);
         // Brief write lock for the swap only. Version-guarded: a concurrent
         // maintenance commit may have advanced the shared handle past ours.
@@ -1421,7 +1433,7 @@ impl Database {
             let mut adds = 0;
             for action in &actions {
                 if let deltalake::kernel::Action::Add(add) = action {
-                    let meta = store.object_store(None).head(&object_store::path::Path::parse(&add.path)?).await?;
+                    let meta = store.object_store().head(&object_store::path::Path::parse(&add.path)?).await?;
                     anyhow::ensure!(u64::try_from(add.size).ok() == Some(meta.size), "flush {} staged file size changed: {}", record.commit_id, add.path);
                     // Flush-generated Adds currently have no deletion vectors.
                     // A future writer with external DV objects needs separate proof.
@@ -1430,7 +1442,7 @@ impl Database {
                 }
             }
             anyhow::ensure!(adds > 0, "flush {} payload has no staged data files", record.commit_id);
-            let result = store.write_commit_entry(version, deltalake::logstore::CommitOrBytes::LogBytes(bytes), record.commit_id).await;
+            let result = store.committer().commit(version, CommitOrBytes::LogBytes(bytes)).await;
             if let Err(error) = result {
                 warn!(event = "flush_recovery_publication_unconfirmed", commit_id = %record.commit_id, version, %error,
                     "same-version conditional PUT failed; checking the immutable version before deciding its outcome");

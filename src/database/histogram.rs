@@ -1097,7 +1097,7 @@ mod tests {
             |id: &str, deleted: bool| serde_json::json!({"project_id": project, "timestamp": ts, "date": date, "id": id, "name": "op", "deleted": deleted});
         db.insert_records_batch(&project, table, vec![json_to_batch_for(table, vec![row("original", false)])?], true, None).await?;
         let source = db.resolve_table(&project, table).await?;
-        let object_store = source.read().await.log_store().object_store(None);
+        let object_store = source.read().await.log_store().object_store();
         for uri in db.list_file_uris(&project, table).await? {
             indexer.build_index_for_file(table, &project, parquet_rel_of_uri(&uri).context("missing relative path")?, &uri, object_store.clone()).await?;
         }
@@ -1166,7 +1166,7 @@ mod tests {
         insert(records).await?;
         let build_indexes = || async {
             let table_ref = db.resolve_table(&project, table).await?;
-            let store = table_ref.read().await.log_store().object_store(None);
+            let store = table_ref.read().await.log_store().object_store();
             for uri in db.list_file_uris(&project, table).await? {
                 indexer.build_index_for_file(table, &project, parquet_rel_of_uri(&uri).context("missing relative path")?, &uri, store.clone()).await?;
             }

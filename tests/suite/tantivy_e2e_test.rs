@@ -433,7 +433,7 @@ async fn mutable_index_filter_cannot_resurrect_an_uncovered_version() -> Result<
     );
     assert!(db.indexed_histogram(&project, table, window, None, 0, ctx.task_ctx()).await.is_err(), "snapshot capture must enforce its decoded budget");
     // Index the direct write too: SQL takes the histogram path only over a fully indexed window.
-    let store = db.resolve_table(&project, table).await?.read().await.log_store().object_store(None);
+    let store = db.resolve_table(&project, table).await?.read().await.log_store().object_store();
     let covered = timefusion::tantivy::load_manifest(svc.object_store.as_ref(), table, &project)
         .await?
         .entries
@@ -561,7 +561,7 @@ async fn replay_index_queue_retires_only_replaced_files_and_completed_builds() -
     assert_eq!(layer.deferred_tantivy_files().len(), 2);
 
     // A missing object is not proof of replacement while Delta still references it.
-    let store = db.resolve_table(&project, TABLE).await?.read().await.log_store().object_store(None);
+    let store = db.resolve_table(&project, TABLE).await?.read().await.log_store().object_store();
     let path = object_store::path::Path::from(parquet_rel_of_uri(&live).unwrap());
     let bytes = store.get(&path).await?.bytes().await?;
     store.delete(&path).await?;
@@ -1889,7 +1889,7 @@ async fn mutable_candidate_fixture(complete: bool, cold_disk: bool, contract: Pa
             .into_values()
             .flat_map(|entry| entry.covered_files)
             .collect::<std::collections::HashSet<_>>();
-        let delta_store = on.resolve_table(&p, table).await?.read().await.log_store().object_store(None);
+        let delta_store = on.resolve_table(&p, table).await?.read().await.log_store().object_store();
         for uri in &uris {
             if !covered.contains(uri) {
                 let rel = timefusion::tantivy::search::parquet_rel_of_uri(uri).expect("relative parquet path");

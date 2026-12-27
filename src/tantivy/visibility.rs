@@ -115,7 +115,6 @@ impl SnapshotFile {
             .map(|values| {
                 values
                     .fields()
-                    .iter()
                     .zip(values.values())
                     .map(|(field, value)| (field.name().to_owned(), (!value.is_null()).then(|| deltalake::kernel::scalars::ScalarExt::serialize(value))))
                     .collect()
@@ -222,7 +221,7 @@ impl PreparedFileRows {
         use deltalake::datafusion::parquet::arrow::arrow_reader::ArrowReaderMetadata;
         use object_store::ObjectStoreExt;
 
-        let store = log_store.object_store(None);
+        let store = log_store.object_store();
         let path = object_store::path::Path::from(add.path.as_str());
         let meta = store.head(&path).await?;
         ensure!(i64::try_from(meta.size)? == add.size, "Parquet object size differs from snapshot Add");
@@ -309,11 +308,12 @@ pub async fn deletion_vector_mask(
         StorageType::UuidRelativePath => DeletionVectorStorageType::PersistedRelative,
         StorageType::Inline => DeletionVectorStorageType::Inline,
         StorageType::AbsolutePath => DeletionVectorStorageType::PersistedAbsolute,
+        other => anyhow::bail!("unsupported deletion vector storage {other:?}"),
     };
     let descriptor =
         DeletionVectorDescriptor::try_new(storage_type, &descriptor.path_or_inline_dv, descriptor.offset, descriptor.size_in_bytes, descriptor.cardinality)?;
     tokio::task::spawn_blocking(move || {
-        let deleted = descriptor.read(log_store.engine(None).storage_handler(), log_store.root_url())?;
+        let deleted = descriptor.read(log_store.engine().storage_handler(), log_store.root_url())?;
         ensure!(i64::try_from(deleted.len())? == descriptor.cardinality, "deletion vector cardinality differs from its snapshot descriptor");
         let mut live = filled_mask(rows, true);
         for row in deleted.iter() {

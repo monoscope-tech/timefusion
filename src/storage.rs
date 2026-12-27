@@ -970,6 +970,7 @@ impl FoyerObjectStoreCache {
             meta,
             attributes,
             range: start..start + data_len,
+            extensions: Default::default(),
         }
     }
 
