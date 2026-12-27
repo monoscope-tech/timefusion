@@ -19,7 +19,7 @@ arrow-ipc = "60"
 arrow-json = "60"
 uuid = { version = "1.17", features = ["v4", "serde"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1.0.141", features = ["raw_value"] }
+serde_json = { version = "1.0.141", features = ["raw_value", "preserve_order"] }
 ciborium = "0.2"
 hex = "0.4"
 serde_with = "3.14"

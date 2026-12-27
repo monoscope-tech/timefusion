@@ -2418,6 +2418,14 @@ mod tests {
     /// The timestamp every `to_char` parity case is captured against.
     const TS: &str = "TIMESTAMP '2026-06-10 08:10:52.422355'";
 
+    /// JSON attributes are stored in the order they arrive. serde_json sorts keys unless
+    /// `preserve_order` is on, which grew a sampled attributes column by 19%.
+    #[test]
+    fn json_keys_keep_their_order() {
+        let json = r#"{"n":1,"f":2,"a":3}"#;
+        assert_eq!(serde_json::from_str::<serde_json::Value>(json).unwrap().to_string(), json);
+    }
+
     /// `::` binds tighter than `->>`, so a cast can land on the PATH literal. Both
     /// spellings must address the same field.
     #[test_case::test_case(false ; "bare path literal")]
