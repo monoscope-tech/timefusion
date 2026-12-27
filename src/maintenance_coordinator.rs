@@ -2823,13 +2823,14 @@ impl TaskJournal {
     /// Drop the built proofs of `project_id`'s rollup units over `source` overlapping
     /// `window` (all when `None`). For changes the row witness cannot see (DML rewrites,
     /// deletion vectors), whose output must not be re-adopted at boot.
-    pub fn forget_built(&mut self, project_id: &str, source: &str, window: Option<(i64, i64)>) -> usize {
+    pub fn forget_built(&mut self, project_id: &str, source: &str, window: Option<(i64, i64)>, stale: impl Fn(&TaskKey) -> bool) -> usize {
         self.edit_tasks(
             |task| {
                 task.built.is_some()
                     && task.key.project_id == project_id
                     && task.key.source == source
                     && window.is_none_or(|(start, end)| task.key.slice.overlaps(start, end))
+                    && stale(&task.key)
             },
             |task| task.built = None,
         )
